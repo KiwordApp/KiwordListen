@@ -1,9 +1,19 @@
 import React from "react";
 import { cn } from "../../utils/cn";
 
-const brandLogoUrl = "/icon.ico";
+// Bundled brand icon asset (copied from handy_core/src-tauri/icons/icon.png).
+import brandLogoUrl from "../../assets/icon.png";
+// Brand wordmark; intentionally not translated.
+const brandName = "Kiword";
 
-export const KiwordLogo = ({ className }: { className?: string }) => {
+export const KiwordLogo = ({
+  className,
+  size = 40,
+}: {
+  className?: string;
+  /** Icon box side length in px; the wordmark scales proportionally. */
+  size?: number;
+}) => {
   return (
     <div
       className={cn(
@@ -11,14 +21,22 @@ export const KiwordLogo = ({ className }: { className?: string }) => {
         className,
       )}
     >
-      <div className="grid h-10 w-10 shrink-0 place-items-center overflow-hidden rounded-kw-lg bg-kw-primary-500 shadow-kw-sm">
+      <div
+        className="grid shrink-0 place-items-center overflow-hidden rounded-kw-lg bg-kw-primary-500 shadow-kw-sm"
+        style={{ width: size, height: size }}
+      >
         <img
           src={brandLogoUrl}
-          alt="Kiword"
+          alt={brandName}
           className="h-full w-full object-contain"
         />
       </div>
-      <span className="text-[16px] text-kw-text-primary">Kiword</span>
+      <span
+        className="text-kw-text-primary"
+        style={{ fontSize: size * 0.4 }}
+      >
+        {brandName}
+      </span>
     </div>
   );
 };

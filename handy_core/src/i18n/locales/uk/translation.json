@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Потрібні дозволи",
-      "description": "Handy потребує деяких дозволів для коректної роботи.",
+      "description": "Listen потребує деяких дозволів для коректної роботи.",
       "microphone": {
         "title": "Доступ до мікрофона",
         "description": "Потрібен для прослуховування вашого голосу для транскрипції."
@@ -226,7 +226,7 @@
       "searchPlaceholder": "Пошук моделей за назвою…",
       "rescan": {
         "label": "Пересканувати",
-        "tooltip": "Пересканувати моделі, додані до папки моделей або кешу Hugging Face поза межами Handy"
+        "tooltip": "Пересканувати моделі, додані до папки моделей або кешу Hugging Face поза межами Listen"
       }
     },
     "sound": {
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "Запуск при старті системи",
-        "description": "Автоматично запускати Handy при вході в систему"
+        "description": "Автоматично запускати Listen при вході в систему"
       },
       "showTrayIcon": {
         "label": "Показати значок у треї",
-        "description": "Відображати значок Handy у системному треї."
+        "description": "Відображати значок Listen у системному треї."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "Перевірка оновлень",
-        "description": "Автоматично перевіряти наявність нових версій Handy",
+        "description": "Автоматично перевіряти наявність нових версій Listen",
         "lockedDescription": "Вимкнено системною конфігурацією (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -570,7 +570,7 @@
       },
       "keyboardDiagnostic": {
         "title": "Діагностика клавіатури",
-        "description": "Перевіряє, чи доходять події клавіатури до Handy. Записується лише кількість подій — ніколи те, які клавіші ви натискаєте.",
+        "description": "Перевіряє, чи доходять події клавіатури до Listen. Записується лише кількість подій — ніколи те, які клавіші ви натискаєте.",
         "run": "Запустити 10-секундну діагностику",
         "running": "Прослуховування… натисніть свою комбінацію кілька разів (наприклад, Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -584,7 +584,7 @@
         "mouse": "Миша",
         "verdictBlocked": "Secure Input блокує події клавіш — комбінації зі звичайною клавішею не працюватимуть, доки це не буде усунуто.",
         "verdictSuspicious": "Події модифікаторів надходять, а події клавіш — ні: щось пригнічує клавіші, хоча Secure Input позначено як вимкнений. Будь ласка, повідомте про це на GitHub.",
-        "verdictOk": "Події клавіш надходять до Handy нормально.",
+        "verdictOk": "Події клавіш надходять до Listen нормально.",
         "verdictNoEvents": "Подій не зафіксовано — ви натискали клавіші під час тесту?",
         "failed": "Не вдалося виконати діагностику: {{error}}"
       },
@@ -607,11 +607,11 @@
       "title": "Інфо",
       "version": {
         "title": "Версія",
-        "description": "Поточна версія Handy"
+        "description": "Поточна версія Listen"
       },
       "appDataDirectory": {
         "title": "Папка даних програми",
-        "description": "Розташування даних Handy"
+        "description": "Розташування даних Listen"
       },
       "sourceCode": {
         "title": "Вихідний код",
@@ -620,7 +620,7 @@
       },
       "supportDevelopment": {
         "title": "Підтримати розробку",
-        "description": "Допоможіть нам продовжувати розвивати Handy",
+        "description": "Допоможіть нам продовжувати розвивати Listen",
         "button": "Підтримати"
       },
       "acknowledgments": {
@@ -628,12 +628,12 @@
         "ggml": {
           "title": "ggml",
           "description": "Високопродуктивний інференс моделі автоматичного розпізнавання мовлення Whisper від OpenAI",
-          "details": "Handy використовує ggml для швидкої локальної обробки мовлення в текст. Дякуємо за чудову роботу Георгію Герганову та контриб'юторам."
+          "details": "Listen використовує ggml для швидкої локальної обробки мовлення в текст. Дякуємо за чудову роботу Георгію Герганову та контриб'юторам."
         }
       },
       "whatsNewUpdates": {
         "label": "Показувати новини",
-        "description": "Показувати примітки до випуску після оновлень Handy"
+        "description": "Показувати примітки до випуску після оновлень Listen"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "Опцій не знайдено"
   },
   "accessibility": {
-    "permissionsDescription": "Handy потребує дозволи доступності для введення транскрибованого тексту.",
+    "permissionsDescription": "Listen потребує дозволи доступності для введення транскрибованого тексту.",
     "openSettings": "Відкрити Системні налаштування"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "Мова інтерфейсу",
-    "description": "Змінити мову інтерфейсу Handy"
+    "description": "Змінити мову інтерфейсу Listen"
   },
   "theme": {
     "title": "Тема застосунку",
-    "description": "Виберіть, чи має Handy слідувати темі системи, чи залишатися світлою або темною",
+    "description": "Виберіть, чи має Listen слідувати темі системи, чи залишатися світлою або темною",
     "options": {
       "system": "Системна",
       "light": "Світла",
@@ -701,7 +701,7 @@
     "processing": "Постобробка..."
   },
   "whatsNew": {
-    "title": "Нове в Handy v{{version}}"
+    "title": "Нове в Listen v{{version}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} може блокувати 1 комбінацію клавіш",
@@ -713,5 +713,139 @@
     "learnMore": "Як це виправити",
     "recorderBlocked": "Зараз неможливо записати комбінацію — Secure Input у macOS блокує події клавіш. Спершу усуньте попередження про Secure Input.",
     "dismiss": "Приховати"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "Запис",
+      "paused": "Пауза",
+      "finalizing": "Завершення…",
+      "modeMeeting": "Зустріч",
+      "modeLecture": "Лекція",
+      "modeDictation": "Диктування"
+    },
+    "app": {
+      "nav": {
+        "meeting": "Зустріч",
+        "lecture": "Лекція",
+        "dictation": "Диктування",
+        "history": "Історія",
+        "speakers": "Доповідачі",
+        "settings": "Налаштування"
+      },
+      "comingSoon": "Цей модуль перебуває в розробці.",
+      "navAriaLabel": "Навігація"
+    },
+    "history": {
+      "searchPlaceholder": "Пошук сесій…",
+      "searchAriaLabel": "Пошук сесій",
+      "empty": "Сесій ще немає.",
+      "noResults": "Сесій за запитом не знайдено.",
+      "loadError": "Не вдалося завантажити історію.",
+      "segmentsCount": "{{count}} сегментів",
+      "unknownSpeaker": "Невідомий спікер",
+      "overlapping": "Перекриття",
+      "delete": "Видалити",
+      "deleteConfirmTitle": "Видалити сесію",
+      "deleteConfirmBody": "Видалити «{{title}}»? Транскрипт буде видалено безповоротно.",
+      "deleteConfirmAction": "Видалити",
+      "cancel": "Скасувати",
+      "back": "Назад",
+      "noSegments": "У цій сесії немає транскрипту."
+    },
+    "speakers": {
+      "empty": "Доповідачів ще немає. Імена, розпізнані на зустрічах, з'являться тут автоматично.",
+      "unknownSpeaker": "Невідомий доповідач",
+      "unknownHint": "Системний варіант для неатрибутованих реплік.",
+      "add": "Додати доповідача",
+      "rename": "Перейменувати",
+      "delete": "Видалити",
+      "nameLabel": "Ім'я",
+      "namePlaceholder": "Ім'я доповідача",
+      "createAction": "Додати",
+      "renameAction": "Зберегти",
+      "createError": "Не вдалося додати доповідача.",
+      "renameError": "Не вдалося перейменувати доповідача.",
+      "deleteConfirmTitle": "Видалити доповідача",
+      "deleteConfirmBody": "Видалити «{{name}}»? Репліки буде віднесено до невідомого доповідача.",
+      "deleteConfirmAction": "Видалити",
+      "cancel": "Скасувати",
+      "loadError": "Не вдалося завантажити доповідачів."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "Додає kiword Listen до конфігурації MCP Claude Desktop одним кліком. Локальний MCP-сервер запускає Claude Desktop за потреби; kiword ніколи не запускає його у фоновому режимі.",
+      "action": "Підключити Claude Desktop",
+      "connected": "Підключено. Перезапустіть Claude Desktop, щоб застосувати зміни.",
+      "configPath": "Конфігурацію записано до {{path}}",
+      "restart": "Перезапустити Claude Desktop",
+      "restartPending": "Перезапуск Claude Desktop…",
+      "restartWarning": "Усі процеси Claude Desktop буде примусово закрито; незбережені розмови буде перервано. Перезапустити зараз?",
+      "restartConfirm": "Перезапустити зараз",
+      "cancel": "Скасувати",
+      "restarted": "Claude Desktop перезапущено; конфігурацію вже застосовано.",
+      "restartNotRunning": "Claude Desktop не запущено; конфігурацію буде застосовано під час наступного запуску.",
+      "errorRestartKill": "Не вдалося закрити Claude Desktop: {{message}}. Закрийте його вручну та відкрийте знову, щоб застосувати конфігурацію.",
+      "errorRestartLaunch": "Claude Desktop було закрито, але не вдалося запустити повторно: {{message}}. Відкрийте його вручну.",
+      "errorRestartUnsupported": "Автоматичний перезапуск підтримується лише у Windows. Перезапустіть Claude Desktop вручну.",
+      "errorMissingServerExecutable": "Виконуваний файл MCP-сервера kiword не знайдено: {{exePath}}. Перевстановіть kiword Listen і спробуйте ще раз.",
+      "errorInvalidConfig": "Не вдалося прочитати конфігурацію Claude Desktop ({{configPath}}): {{message}}",
+      "errorConfigWriteFailed": "Не вдалося записати конфігурацію Claude Desktop ({{configPath}}): {{message}}",
+      "errorUnexpected": "Неочікувана помилка: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "Програма для запису",
+      "pickPlaceholder": "Виберіть програму…",
+      "loading": "Завантаження…",
+      "refresh": "Оновити список програм",
+      "empty": "Не знайдено програм для запису. Відкрийте програму для зустрічей і оновіть список.",
+      "start": "Почати зустріч",
+      "pause": "Пауза",
+      "resume": "Продовжити",
+      "stop": "Зупинити й зберегти",
+      "discard": "Відхилити",
+      "discardConfirmTitle": "Відхилити цю зустріч?",
+      "discardConfirmBody": "Усе записане досі буде вилучено. Цю дію неможливо скасувати.",
+      "discardConfirmAction": "Відхилити",
+      "keepRecording": "Продовжити запис",
+      "recordingFrom": "Запис із {{source}}",
+      "pausedFrom": "Пауза — {{source}}",
+      "finalizing": "Завершення… ваш транскрипт зберігається.",
+      "processLoadError": "Не вдалося отримати список програм.",
+      "startError": "Не вдалося почати сеанс.",
+      "pauseError": "Не вдалося призупинити сеанс.",
+      "resumeError": "Не вдалося відновити сеанс.",
+      "stopError": "Не вдалося зберегти сеанс.",
+      "cancelError": "Не вдалося відхилити сеанс.",
+      "staleProcess": "Програма «{{name}}» більше недоступна. Виберіть іншу.",
+      "sessionAria": "Стан сеансу зустрічі"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "Версія",
+          "description": "Поточна версія Listen"
+        },
+        "supportDevelopment": {
+          "title": "Підтримати розробку",
+          "description": "Допоможіть нам продовжувати розробку Listen",
+          "button": "Пожертвувати"
+        },
+        "sourceCode": {
+          "title": "Вихідний код",
+          "description": "Перегляньте вихідний код і зробіть внесок",
+          "button": "Відкрити на GitHub"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "Безкоштовна програма з відкритим кодом для розпізнавання мовлення, що повністю працює офлайн.",
+            "details": "Listen побудовано на основі Handy. Подяка cjpais та учасникам проєкту Handy за їхню чудову роботу."
+          },
+          "ggml": {
+            "details": "Локальне розпізнавання мовлення в Listen побудоване на transcribe.cpp та ggml. Подяка Георгі Ґерганову та учасникам за їхню визначну роботу."
+          }
+        }
+      }
+    }
   }
 }

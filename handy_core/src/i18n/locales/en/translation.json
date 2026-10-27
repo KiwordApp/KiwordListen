@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Permissions Required",
-      "description": "Handy needs a couple of permissions to work properly.",
+      "description": "Listen needs a couple of permissions to work properly.",
       "microphone": {
         "title": "Microphone Access",
         "description": "Required to hear your voice for transcription."
@@ -161,7 +161,7 @@
     "general": {
       "title": "General",
       "shortcut": {
-        "title": "Handy Shortcuts",
+        "title": "Listen Shortcuts",
         "description": "Configure keyboard shortcuts to trigger speech-to-text recording",
         "loading": "Loading shortcuts...",
         "none": "No shortcuts configured",
@@ -225,7 +225,7 @@
       },
       "rescan": {
         "label": "Rescan",
-        "tooltip": "Rescan for models added to the models folder or Hugging Face cache outside Handy"
+        "tooltip": "Rescan for models added to the models folder or Hugging Face cache outside Listen"
       },
       "noModelsMatch": "No models match this filter."
     },
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "Launch on Startup",
-        "description": "Automatically start Handy when you log in to your computer."
+        "description": "Automatically start Listen when you log in to your computer."
       },
       "showTrayIcon": {
         "label": "Show Tray Icon",
-        "description": "Display the Handy icon in the system tray."
+        "description": "Display the Listen icon in the system tray."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "Check for Updates",
-        "description": "Automatically check for new versions of Handy",
+        "description": "Automatically check for new versions of Listen",
         "lockedDescription": "Disabled by system configuration (HANDY_DISABLE_UPDATER)"
       },
       "whatsNewPreview": {
@@ -584,7 +584,7 @@
       },
       "keyboardDiagnostic": {
         "title": "Keyboard Diagnostic",
-        "description": "Checks whether keyboard events reach Handy. Only event counts are recorded — never which keys you press.",
+        "description": "Checks whether keyboard events reach Listen. Only event counts are recorded — never which keys you press.",
         "run": "Run 10s diagnostic",
         "running": "Listening… press your shortcut a few times (e.g. Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -598,7 +598,7 @@
         "mouse": "Mouse",
         "verdictBlocked": "Secure Input is blocking key events — keyed shortcuts cannot work until it is resolved.",
         "verdictSuspicious": "Modifier events arrived but no key events — something is suppressing keys even though Secure Input reports disabled. Please report this on GitHub.",
-        "verdictOk": "Key events are reaching Handy normally.",
+        "verdictOk": "Key events are reaching Listen normally.",
         "verdictNoEvents": "No events captured — did you press any keys during the test?",
         "failed": "Diagnostic failed: {{error}}"
       }
@@ -607,15 +607,15 @@
       "title": "About",
       "version": {
         "title": "Version",
-        "description": "Current version of Handy"
+        "description": "Current version of Listen"
       },
       "whatsNewUpdates": {
         "label": "Show What's New",
-        "description": "Show release notes after Handy updates"
+        "description": "Show release notes after Listen updates"
       },
       "appDataDirectory": {
         "title": "App Data Directory",
-        "description": "Location where Handy stores its data"
+        "description": "Location where Listen stores its data"
       },
       "sourceCode": {
         "title": "Source Code",
@@ -624,7 +624,7 @@
       },
       "supportDevelopment": {
         "title": "Support Development",
-        "description": "Help us continue building Handy",
+        "description": "Help us continue building Listen",
         "button": "Donate"
       },
       "acknowledgments": {
@@ -632,7 +632,7 @@
         "ggml": {
           "title": "ggml",
           "description": "High-performance tensor library for on-device machine learning inference",
-          "details": "Handy's local speech-to-text is built on transcribe.cpp and ggml. Thanks to the amazing work by Georgi Gerganov and contributors."
+          "details": "Listen's local speech-to-text is built on transcribe.cpp and ggml. Thanks to the amazing work by Georgi Gerganov and contributors."
         }
       }
     }
@@ -653,7 +653,7 @@
     "portableUpdateBrowseButton": "Open GitHub Releases"
   },
   "whatsNew": {
-    "title": "New in Handy v{{version}}"
+    "title": "New in Listen v{{version}}"
   },
   "common": {
     "loading": "Loading...",
@@ -665,7 +665,7 @@
     "noOptionsFound": "No options found"
   },
   "accessibility": {
-    "permissionsDescription": "Handy needs accessibility permissions to type transcribed text.",
+    "permissionsDescription": "Listen needs accessibility permissions to type transcribed text.",
     "openSettings": "Open System Settings"
   },
   "errors": {
@@ -688,11 +688,11 @@
   },
   "appLanguage": {
     "title": "Application Language",
-    "description": "Change the language of the Handy interface"
+    "description": "Change the language of the Listen interface"
   },
   "theme": {
     "title": "Application Theme",
-    "description": "Choose whether Handy follows your system theme or stays light or dark",
+    "description": "Choose whether Listen follows your system theme or stays light or dark",
     "options": {
       "system": "System",
       "light": "Light",
@@ -713,5 +713,203 @@
     "learnMore": "How to fix",
     "recorderBlocked": "Can't record shortcuts right now — macOS Secure Input is blocking key events. Resolve the Secure Input warning first.",
     "dismiss": "Dismiss"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "Recording",
+      "paused": "Paused",
+      "finalizing": "Finalizing…",
+      "starting": "Starting…",
+      "modeMeeting": "Meeting",
+      "modeLecture": "Lecture",
+      "modeDictation": "Dictation",
+      "expandTranscript": "Expand transcript",
+      "collapseTranscript": "Collapse transcript",
+      "transcriptEmpty": "Listening… transcript will appear here",
+      "meetingDetected": "Meeting detected",
+      "startTranscription": "Start transcription",
+      "dismiss": "Dismiss",
+      "meetingEnded": "Meeting ended",
+      "stopTranscription": "Stop & finalize",
+      "continueRecording": "Continue recording",
+      "micRecording": "Speaking in meeting: microphone is being recorded, click to pause",
+      "micSuspended": "Microphone recording paused, click to resume",
+      "micAutoSuspended": "Meeting mute detected, microphone recording paused, click to resume"
+    },
+    "app": {
+      "nav": {
+        "meeting": "Meeting",
+        "lecture": "Lecture",
+        "dictation": "Dictation",
+        "history": "History",
+        "speakers": "Speakers",
+        "settings": "Settings"
+      },
+      "comingSoon": "This module is under construction.",
+      "navAriaLabel": "Navigation"
+    },
+    "meeting": {
+      "modeLabel": "Capture mode",
+      "modeHelp": "The three modes differ only in which audio tracks they capture. Recording length, database storage, and MCP readability are identical across all three.",
+      "modeMeeting": "Meeting",
+      "modeLecture": "Lecture",
+      "modeDictation": "Dictation",
+      "modeMeetingDesc": "Records both your microphone and the application audio, and tries to name each speaker.",
+      "modeLectureDesc": "Records the application audio only. Will not capture your voice or ambient noise. Great for classes / streams / replays.",
+      "modeDictationDesc": "Records your microphone, and optionally captures a picked meeting app (e.g. Teams participants) alongside.",
+      "modeMeetingScenarios": "Lark · DingTalk · Zoom · Tencent Meeting",
+      "modeLectureScenarios": "Online classes · Podcasts · YouTube · Local videos",
+      "modeDictationScenarios": "Voice memo · Meeting notes · Dictated writing",
+      "signalMic": "Microphone",
+      "signalLoopback": "System audio",
+      "signalOff": "Off",
+      "requiresProcess": "Pick the application to record (system audio will be captured from this process's speaker output).",
+      "requiresMicHint": "Dictation always captures the system default microphone (make sure Windows microphone permission is on). Pick a meeting app below to transcribe its participants alongside your voice.",
+      "pickLabel": "Application to capture",
+      "optionalProcess": "Optional: pick a meeting app to also capture — its audio is transcribed alongside your microphone.",
+      "pickLabelOptional": "App to also capture (optional)",
+      "pickPlaceholder": "Select an application…",
+      "loading": "Loading…",
+      "refresh": "Refresh application list",
+      "empty": "No capture-ready applications found. Open your meeting app, then refresh.",
+      "startMeeting": "Start meeting",
+      "startLecture": "Start lecture capture",
+      "startDictation": "Start dictation",
+      "pause": "Pause",
+      "resume": "Resume",
+      "stop": "Stop and save",
+      "discard": "Discard",
+      "discardConfirmTitle": "Discard this session?",
+      "discardConfirmBody": "Everything recorded so far will be thrown away. This cannot be undone.",
+      "discardConfirmAction": "Discard",
+      "keepRecording": "Keep recording",
+      "recordingFrom": "Recording from {{source}}",
+      "pausedFrom": "Paused — {{source}}",
+      "recordingDictation": "Recording — mic only",
+      "pausedDictation": "Paused — mic only",
+      "finalizing": "Finishing up… your transcript is being saved.",
+      "processLoadError": "Failed to list applications.",
+      "startError": "Failed to start the session.",
+      "pauseError": "Failed to pause the session.",
+      "resumeError": "Failed to resume the session.",
+      "stopError": "Failed to save the session.",
+      "cancelError": "Failed to discard the session.",
+      "staleProcess": "\"{{name}}\" is no longer available. Pick another application.",
+      "sessionAria": "Session status",
+      "transcriptTitle": "Live transcript",
+      "transcriptWaiting": "Listening… recognized text will appear here.",
+      "transcriptErrorTitle": "A segment could not be transcribed.",
+      "transcriptErrorHint": "Recording continues; this part may be missing from the saved transcript.",
+      "loopbackSilentTitle": "Can't capture this app's call audio",
+      "loopbackSilentHint": "Windows keeps call audio (such as Teams meetings) out of per-app capture, so the other participants are not transcribed. Your microphone is still transcribed."
+    },
+    "record": {
+      "tabs": {
+        "transcript": "Transcript",
+        "myNote": "My Note",
+        "aiSummary": "AI Summary",
+        "todoList": "Todo List"
+      },
+      "notePlaceholder": "Start writing your notes…",
+      "noteSaved": "Saved",
+      "noteSaveError": "Failed to save.",
+      "summarySaved": "Saved",
+      "summaryReloaded": "Reloaded",
+      "summarySaveError": "Failed to save.",
+      "summaryEmpty": "No AI summary yet. It will appear here once generated.",
+      "todoEmpty": "No action items yet. They will appear here once generated."
+    },
+    "history": {
+      "searchPlaceholder": "Search sessions…",
+      "searchAriaLabel": "Search sessions",
+      "empty": "No sessions yet.",
+      "noResults": "No sessions match your search.",
+      "loadError": "Failed to load history.",
+      "segmentsCount": "{{count}} segments",
+      "unknownSpeaker": "Unknown Speaker",
+      "overlapping": "Overlap",
+      "delete": "Delete",
+      "deleteConfirmTitle": "Delete session",
+      "deleteConfirmBody": "Delete \"{{title}}\"? Its transcript will be permanently removed.",
+      "deleteConfirmAction": "Delete",
+      "cancel": "Cancel",
+      "back": "Back",
+      "noSegments": "No transcript in this session."
+    },
+    "speakers": {
+      "empty": "No speakers yet. Names captured from meetings appear here automatically.",
+      "unknownSpeaker": "Unknown Speaker",
+      "unknownHint": "System fallback for unattributed speech.",
+      "add": "Add speaker",
+      "rename": "Rename",
+      "delete": "Delete",
+      "nameLabel": "Name",
+      "namePlaceholder": "Speaker name",
+      "createAction": "Add",
+      "renameAction": "Save",
+      "createError": "Failed to add the speaker.",
+      "renameError": "Failed to rename the speaker.",
+      "deleteConfirmTitle": "Delete speaker",
+      "deleteConfirmBody": "Delete \"{{name}}\"? Their transcript segments will be re-attributed to the Unknown Speaker.",
+      "deleteConfirmAction": "Delete",
+      "cancel": "Cancel",
+      "loadError": "Failed to load speakers."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "Adds kiword Listen to Claude Desktop's MCP config in one click. The local MCP server is launched on demand by Claude Desktop; kiword never runs it in the background.",
+      "action": "Connect Claude Desktop",
+      "connected": "Connected. Restart Claude Desktop to apply.",
+      "configPath": "Config written to {{path}}",
+      "restart": "Restart Claude Desktop",
+      "restartPending": "Restarting Claude Desktop…",
+      "restartWarning": "This will force-close all Claude Desktop processes; unsaved conversations will be interrupted. Restart now?",
+      "restartConfirm": "Restart now",
+      "cancel": "Cancel",
+      "restarted": "Claude Desktop has been restarted; the config is now active.",
+      "restartNotRunning": "Claude Desktop is not running; the config applies on next launch.",
+      "errorRestartKill": "Could not close Claude Desktop: {{message}}. Close it manually and reopen it to apply the config.",
+      "errorRestartLaunch": "Claude Desktop was closed but could not be relaunched: {{message}}. Please open it manually.",
+      "errorRestartUnsupported": "Automatic restart is only supported on Windows. Please restart Claude Desktop manually.",
+      "errorMissingServerExecutable": "kiword's MCP server executable was not found at {{exePath}}. Reinstall kiword Listen and try again.",
+      "errorInvalidConfig": "The Claude Desktop config at {{configPath}} could not be read: {{message}}",
+      "errorConfigWriteFailed": "The Claude Desktop config at {{configPath}} could not be written: {{message}}",
+      "errorUnexpected": "Unexpected error: {{message}}"
+    },
+    "settings": {
+      "meeting": {
+        "title": "Meeting Detection"
+      },
+      "auto_detect_meetings": {
+        "title": "Detect meetings automatically",
+        "description": "When enabled, Listen watches for supported conferencing apps and offers to start or stop transcription via the status overlay. Turning this off stops all meeting prompts without affecting the Meeting picker filter."
+      },
+      "about": {
+        "version": {
+          "title": "Version",
+          "description": "Current version of Listen"
+        },
+        "supportDevelopment": {
+          "title": "Support Development",
+          "description": "Help us continue building Listen",
+          "button": "Donate"
+        },
+        "sourceCode": {
+          "title": "Source Code",
+          "description": "View source code and contribute",
+          "button": "View on GitHub"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "A free, open source, and extensible speech-to-text application that works completely offline.",
+            "details": "Listen is built on top of Handy. Thanks to cjpais and the Handy contributors for their outstanding work."
+          },
+          "ggml": {
+            "details": "Listen's local speech-to-text is built on transcribe.cpp and ggml. Thanks to the amazing work by Georgi Gerganov and contributors."
+          }
+        }
+      }
+    }
   }
 }

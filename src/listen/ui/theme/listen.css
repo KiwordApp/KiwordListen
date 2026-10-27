@@ -1,0 +1,152 @@
+/* kiword (Listen) Tailwind v4 integration.
+ *
+ * Imported from handy_core/src/App.css. This file:
+ *   1. Loads the kw-* design tokens (variables.css: fonts, colors, dark mode).
+ *   2. Adds the repo-root business tree (src/listen) to Tailwind's class
+ *      scanning — automatic detection only covers handy_core's own sources.
+ *   3. Registers the kw-* tokens as Tailwind utilities ("bg-kw-primary-500",
+ *      "rounded-kw-xl", "shadow-kw-sm", ...) via the @theme inline block.
+ *      "inline" keeps the generated utilities pointing at the CSS variables,
+ *      so light/dark theme switching keeps working at runtime.
+ */
+
+@import "./variables.css";
+
+@source "../../";
+
+@theme inline {
+  /* Primary - Indigo */
+  --color-kw-primary-50: var(--kw-color-primary-50);
+  --color-kw-primary-100: var(--kw-color-primary-100);
+  --color-kw-primary-200: var(--kw-color-primary-200);
+  --color-kw-primary-300: var(--kw-color-primary-300);
+  --color-kw-primary-400: var(--kw-color-primary-400);
+  --color-kw-primary-500: var(--kw-color-primary-500);
+  --color-kw-primary-600: var(--kw-color-primary-600);
+  --color-kw-primary-700: var(--kw-color-primary-700);
+  --color-kw-primary-800: var(--kw-color-primary-800);
+  --color-kw-primary-900: var(--kw-color-primary-900);
+
+  /* Secondary - Amber */
+  --color-kw-secondary-50: var(--kw-color-secondary-50);
+  --color-kw-secondary-100: var(--kw-color-secondary-100);
+  --color-kw-secondary-200: var(--kw-color-secondary-200);
+  --color-kw-secondary-300: var(--kw-color-secondary-300);
+  --color-kw-secondary-400: var(--kw-color-secondary-400);
+  --color-kw-secondary-500: var(--kw-color-secondary-500);
+  --color-kw-secondary-600: var(--kw-color-secondary-600);
+  --color-kw-secondary-700: var(--kw-color-secondary-700);
+  --color-kw-secondary-800: var(--kw-color-secondary-800);
+  --color-kw-secondary-900: var(--kw-color-secondary-900);
+
+  /* Accent - Warm orange */
+  --color-kw-accent-50: var(--kw-color-accent-50);
+  --color-kw-accent-100: var(--kw-color-accent-100);
+  --color-kw-accent-200: var(--kw-color-accent-200);
+  --color-kw-accent-300: var(--kw-color-accent-300);
+  --color-kw-accent-400: var(--kw-color-accent-400);
+  --color-kw-accent-500: var(--kw-color-accent-500);
+  --color-kw-accent-600: var(--kw-color-accent-600);
+  --color-kw-accent-700: var(--kw-color-accent-700);
+  --color-kw-accent-800: var(--kw-color-accent-800);
+  --color-kw-accent-900: var(--kw-color-accent-900);
+
+  /* Neutral - Warm grays */
+  --color-kw-white: var(--kw-color-white);
+  --color-kw-black: var(--kw-color-black);
+  --color-kw-gray-50: var(--kw-color-gray-50);
+  --color-kw-gray-100: var(--kw-color-gray-100);
+  --color-kw-gray-200: var(--kw-color-gray-200);
+  --color-kw-gray-300: var(--kw-color-gray-300);
+  --color-kw-gray-400: var(--kw-color-gray-400);
+  --color-kw-gray-500: var(--kw-color-gray-500);
+  --color-kw-gray-600: var(--kw-color-gray-600);
+  --color-kw-gray-700: var(--kw-color-gray-700);
+  --color-kw-gray-800: var(--kw-color-gray-800);
+  --color-kw-gray-900: var(--kw-color-gray-900);
+
+  /* Status */
+  --color-kw-success: var(--kw-color-success);
+  --color-kw-warning: var(--kw-color-warning);
+  --color-kw-error: var(--kw-color-error);
+  --color-kw-info: var(--kw-color-info);
+
+  /* Semantic surfaces & text (theme-switchable) */
+  --color-kw-bg-input: var(--kw-bg-input);
+  --color-kw-bg-page: var(--kw-bg-page);
+  --color-kw-bg-card: var(--kw-bg-card);
+  --color-kw-bg-hover: var(--kw-bg-hover);
+  --color-kw-text-primary: var(--kw-text-primary);
+  --color-kw-text-secondary: var(--kw-text-secondary);
+  --color-kw-text-muted: var(--kw-text-muted);
+  --color-kw-border: var(--kw-border);
+
+  /* Radius */
+  --radius-kw-sm: var(--kw-radius-sm);
+  --radius-kw: var(--kw-radius);
+  --radius-kw-md: var(--kw-radius-md);
+  --radius-kw-lg: var(--kw-radius-lg);
+  --radius-kw-xl: var(--kw-radius-xl);
+  --radius-kw-2xl: var(--kw-radius-2xl);
+  --radius-kw-3xl: var(--kw-radius-3xl);
+  --radius-kw-full: var(--kw-radius-full);
+
+  /* Shadows */
+  --shadow-kw-sm: var(--kw-shadow-sm);
+  --shadow-kw: var(--kw-shadow);
+  --shadow-kw-md: var(--kw-shadow-md);
+  --shadow-kw-lg: var(--kw-shadow-lg);
+  --shadow-kw-xl: var(--kw-shadow-xl);
+  --shadow-kw-2xl: var(--kw-shadow-2xl);
+
+  /* Font families */
+  --font-kw-display: var(--kw-font-display);
+  --font-kw-body: var(--kw-font-body);
+}
+
+/* ===== Shared component layer ===== */
+
+/* TranscriptLine enter animation. Disabled under reduced motion. */
+@keyframes kw-transcript-line-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.kw-transcript-line-in {
+  animation: kw-transcript-line-in 150ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kw-transcript-line-in {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Capsule marquee fade swap. Reduced motion keeps a hard cut. */
+@keyframes kw-marquee-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.kw-marquee-fade {
+  animation: kw-marquee-fade-in 120ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kw-marquee-fade {
+    animation: none;
+    opacity: 1;
+  }
+}

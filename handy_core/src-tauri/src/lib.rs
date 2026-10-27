@@ -1,6 +1,7 @@
 mod actions;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod apple_intelligence;
+mod adapters;
 mod audio_feedback;
 pub mod audio_toolkit;
 mod autostart;
@@ -10,6 +11,7 @@ mod clipboard;
 mod commands;
 mod helpers;
 mod input;
+mod listen;
 mod llm_client;
 mod managers;
 mod memory;
@@ -189,9 +191,9 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // after onboarding completes. This avoids triggering permission dialogs
     // on macOS before the user is ready.
 
-    // Initialize the managers. The audio recorder receives the streaming router
-    // explicitly, so always-on microphone startup can wire live-preview frames
-    // even before Tauri state is populated.
+    // Initialize the managers. The audio recorder receives both frame routers
+    // explicitly, so always-on microphone startup can wire live-preview and
+    // segmented-dictation frames even before Tauri state is populated.
     let model_manager =
         Arc::new(ModelManager::new(app_handle).expect("Failed to initialize model manager"));
     let transcription_manager = Arc::new(
@@ -199,8 +201,12 @@ fn initialize_core_logic(app_handle: &AppHandle) {
             .expect("Failed to initialize transcription manager"),
     );
     let recording_manager = Arc::new(
-        AudioRecordingManager::new(app_handle, transcription_manager.stream_router())
-            .expect("Failed to initialize recording manager"),
+        AudioRecordingManager::new(
+            app_handle,
+            transcription_manager.stream_router(),
+            transcription_manager.dictation_router(),
+        )
+        .expect("Failed to initialize recording manager"),
     );
     let history_manager =
         Arc::new(HistoryManager::new(app_handle).expect("Failed to initialize history manager"));
@@ -218,6 +224,15 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
     app_handle.manage(tray::TrayState::new());
+
+    // Wire the kiword Listen module: its own manager, registered as managed
+    // state (design §5.2).
+    listen::init(app_handle);
+
+    // Meeting auto-detection (design §3): poll meeting apps and prompt via
+    // the status overlay. Windows-only until other platforms ship a probe.
+    #[cfg(windows)]
+    crate::adapters::meeting_detection::win_monitor::spawn(app_handle.clone());
 
     // Note: Shortcuts are NOT initialized here.
     // The frontend is responsible for calling the `initialize_shortcuts` command
@@ -764,20 +779,60 @@ pub fn run(cli_args: CliArgs) {
             commands::history::update_history_limit,
             commands::history::update_recording_retention_period,
             helpers::clamshell::is_laptop,
+            listen::commands::list_listen_meetings,
+            listen::commands::get_listen_meeting,
+            listen::commands::search_listen_meetings,
+            listen::commands::delete_listen_meeting,
+            listen::commands::update_listen_meeting_scratchpad,
+            listen::commands::update_listen_meeting_summary,
+            listen::commands::list_listen_speakers,
+            listen::commands::create_listen_speaker,
+            listen::commands::rename_listen_speaker,
+            listen::commands::delete_listen_speaker,
+            listen::claude_connect::connect_listen_claude_desktop,
+            listen::claude_connect::restart_listen_claude_desktop,
+            listen::commands::list_listen_capture_processes,
+            listen::commands::start_listen_session,
+            listen::commands::pause_listen_session,
+            listen::commands::resume_listen_session,
+            listen::commands::stop_listen_session,
+            listen::commands::cancel_listen_session,
+            listen::commands::get_listen_session_state,
+            listen::commands::set_listen_mic_gate,
+            listen::status_overlay::set_listen_status_overlay_expanded,
+            listen::commands::dismiss_meeting_prompt,
+            listen::commands::change_auto_detect_meetings_setting,
         ])
         .events(collect_events![
             managers::history::HistoryUpdatePayload,
             managers::transcription::StreamTextEvent,
+            managers::transcription::StreamCaptionEvent,
             managers::transcription::StreamPhaseEvent,
+            listen::status_overlay::ListenSessionStateEvent,
+            listen::session::ListenTranscriptEvent,
+            listen::session::ListenTranscriptFailed,
+            listen::session::ListenSpeakerActiveEvent,
+            listen::session::ListenMicGateEvent,
+            listen::loopback_silence::ListenLoopbackSilentEvent,
+            crate::adapters::meeting_detection::win_monitor::MeetingDetectedEvent,
+            crate::adapters::meeting_detection::win_monitor::MeetingEndedEvent,
         ]);
 
     #[cfg(debug_assertions)] // <- Only export on non-release builds
-    specta_builder
-        .export(
-            Typescript::default().bigint(BigIntExportBehavior::Number),
-            "../src/bindings.ts",
-        )
-        .expect("Failed to export typescript bindings");
+    {
+        specta_builder
+            .export(
+                Typescript::default().bigint(BigIntExportBehavior::Number),
+                "../src/bindings.ts",
+            )
+            .expect("Failed to export typescript bindings");
+
+        // One-shot export mode: the bindings are written above, exit before
+        // the GUI starts (`cargo run -- --export-bindings`).
+        if cli_args.export_bindings {
+            return;
+        }
+    }
 
     let invoke_handler = specta_builder.invoke_handler();
 
@@ -942,7 +997,7 @@ pub fn run(cli_args: CliArgs) {
             // for portable mode (redirects WebView2 cache to portable Data dir)
             let mut win_builder =
                 tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("/".into()))
-                    .title("Handy")
+                    .title("Listen")
                     .inner_size(680.0, 570.0)
                     .min_inner_size(680.0, 570.0)
                     .resizable(true)
@@ -1106,6 +1161,14 @@ pub fn run(cli_args: CliArgs) {
                 tray::recreate_tray_icon(app);
             }
             show_main_window(app);
+        }
+        // Quitting mid-recording must not drop the Listen transcript: hold the
+        // exit until the live session is finalized; the listen module then
+        // re-requests it, so the teardown below runs last.
+        tauri::RunEvent::ExitRequested { code, api, .. } => {
+            if listen::session::hold_exit_for_finalize(app, *code) {
+                api.prevent_exit();
+            }
         }
         // Teardown transcribe.cpp before exit
         tauri::RunEvent::Exit => {

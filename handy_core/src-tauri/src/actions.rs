@@ -515,6 +515,22 @@ impl ShortcutAction for TranscribeAction {
         };
         if model_supports_streaming {
             tm.start_stream();
+            // Streaming is the only active transcribe path. Cancel the
+            // segmented-dictation route so the audio callback does not feed
+            // idle route state (cheap, but keeps hot path deterministic).
+            tm.cancel_dictation();
+        } else if settings.vad_enabled {
+            // Blocking on a cold model load here is the price for never losing
+            // the first spoken segment; once loaded this returns immediately.
+            // A failed session start falls back to plain batch transcription.
+            if let Err(e) = tm.start_dictation_session() {
+                warn!("Segmented dictation unavailable, falling back to batch: {e:#}");
+            }
+        } else {
+            // Pure batch recording: neither path consumes routed frames, so
+            // tear down any residual dictation route that a prior recording
+            // may have left.
+            tm.cancel_dictation();
         }
         let plan_elapsed = plan_started.elapsed();
 
@@ -603,6 +619,7 @@ impl ShortcutAction for TranscribeAction {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
             tm.cancel_stream();
+            tm.cancel_dictation();
             utils::hide_recording_overlay(app);
             set_tray_state(app, TrayIconState::Idle);
             if let Some(err) = recording_error {
@@ -689,6 +706,7 @@ impl ShortcutAction for TranscribeAction {
                 if rm.was_cancelled_since(cancel_generation) {
                     debug!("Transcription operation cancelled after recording stop");
                     tm.cancel_stream();
+                    tm.cancel_dictation();
                     utils::hide_recording_overlay(&ah);
                     set_tray_state(&ah, TrayIconState::Idle);
                     return;
@@ -699,6 +717,7 @@ impl ShortcutAction for TranscribeAction {
                     // Tear down any streaming worker so its channel doesn't leak
                     // and block the next start_stream.
                     tm.cancel_stream();
+                    tm.cancel_dictation();
                     utils::hide_recording_overlay(&ah);
                     set_tray_state(&ah, TrayIconState::Idle);
                 } else {
@@ -712,19 +731,28 @@ impl ShortcutAction for TranscribeAction {
                         crate::audio_toolkit::save_wav_file(&wav_path, &samples_for_wav)
                     });
 
-                    // Transcribe concurrently with WAV save. If a live stream was
-                    // running, finalize it and use its text (all audio was already
-                    // fed to the stream); otherwise batch-transcribe the samples.
+                    // Transcribe concurrently with WAV save. A segmented dictation
+                    // session finalizes first (every closed segment was already
+                    // transcribed while recording, so only the tail flushes here);
+                    // with no such session a live stream is finalized; otherwise
+                    // the samples go through one batch pass.
                     let transcription_time = Instant::now();
-                    let transcription_result = match tm.finalize_stream() {
-                        // A finalized stream with usable text wins. An empty result
-                        // (no active stream, produced nothing, or a finalize error
-                        // after the engine was returned) falls back to a full batch
-                        // transcription of the same audio. A finalize timeout is
-                        // surfaced instead — the worker may still hold the engine,
-                        // so a batch fallback would contend with it.
+                    let transcription_result = match tm.finalize_dictation().await {
+                        // Usable segmented text wins. An empty result (no active
+                        // session, or every segment failed) falls through to the
+                        // live-stream / batch paths below.
                         Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
-                        Ok(_) => tm.transcribe(samples),
+                        Ok(_) => match tm.finalize_stream() {
+                            // A finalized stream with usable text wins. An empty result
+                            // (no active stream, produced nothing, or a finalize error
+                            // after the engine was returned) falls back to a full batch
+                            // transcription of the same audio. A finalize timeout is
+                            // surfaced instead — the worker may still hold the engine,
+                            // so a batch fallback would contend with it.
+                            Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
+                            Ok(_) => tm.transcribe(samples),
+                            Err(err) => Err(err),
+                        },
                         Err(err) => Err(err),
                     };
 
@@ -877,6 +905,7 @@ impl ShortcutAction for TranscribeAction {
                 debug!("No samples retrieved from recording stop");
                 // Tear down any streaming worker so its channel doesn't leak.
                 tm.cancel_stream();
+                tm.cancel_dictation();
                 utils::hide_recording_overlay(&ah);
                 set_tray_state(&ah, TrayIconState::Idle);
             }

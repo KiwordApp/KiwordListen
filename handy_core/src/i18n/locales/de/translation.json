@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Berechtigungen erforderlich",
-      "description": "Handy benötigt einige Berechtigungen, um richtig zu funktionieren.",
+      "description": "Listen benötigt einige Berechtigungen, um richtig zu funktionieren.",
       "microphone": {
         "title": "Mikrofonzugriff",
         "description": "Erforderlich, um deine Stimme für die Transkription zu hören."
@@ -175,13 +175,13 @@
       "searchPlaceholder": "Modelle nach Namen suchen…",
       "rescan": {
         "label": "Neu scannen",
-        "tooltip": "Erneut nach Modellen scannen, die außerhalb von Handy zum Modellordner oder Hugging-Face-Cache hinzugefügt wurden"
+        "tooltip": "Erneut nach Modellen scannen, die außerhalb von Listen zum Modellordner oder Hugging-Face-Cache hinzugefügt wurden"
       }
     },
     "general": {
       "title": "Allgemein",
       "shortcut": {
-        "title": "Handy-Tastenkürzel",
+        "title": "Listen-Tastenkürzel",
         "description": "Tastenkürzel für die Sprachaufnahme konfigurieren",
         "loading": "Tastenkürzel werden geladen...",
         "none": "Keine Tastenkürzel konfiguriert",
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "Beim Start ausführen",
-        "description": "Handy automatisch beim Anmelden starten."
+        "description": "Listen automatisch beim Anmelden starten."
       },
       "showTrayIcon": {
         "label": "Taskleistensymbol anzeigen",
-        "description": "Das Handy-Symbol in der Taskleiste anzeigen."
+        "description": "Das Listen-Symbol in der Taskleiste anzeigen."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "Nach Updates suchen",
-        "description": "Automatisch nach neuen Versionen von Handy suchen",
+        "description": "Automatisch nach neuen Versionen von Listen suchen",
         "lockedDescription": "Durch Systemkonfiguration deaktiviert (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -570,7 +570,7 @@
       },
       "keyboardDiagnostic": {
         "title": "Tastatur-Diagnose",
-        "description": "Prüft, ob Tastaturereignisse Handy erreichen. Es wird nur die Anzahl der Ereignisse erfasst — niemals, welche Tasten du drückst.",
+        "description": "Prüft, ob Tastaturereignisse Listen erreichen. Es wird nur die Anzahl der Ereignisse erfasst — niemals, welche Tasten du drückst.",
         "run": "10-Sekunden-Diagnose starten",
         "running": "Lauscht… drücke dein Tastenkürzel ein paar Mal (z. B. Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -584,7 +584,7 @@
         "mouse": "Maus",
         "verdictBlocked": "Secure Input blockiert Tastenereignisse — Tastenkürzel mit einer normalen Taste können erst wieder funktionieren, wenn das behoben ist.",
         "verdictSuspicious": "Es kamen Modifikator-Ereignisse an, aber keine Tastenereignisse — irgendetwas unterdrückt Tasten, obwohl Secure Input als deaktiviert gemeldet wird. Bitte melde das auf GitHub.",
-        "verdictOk": "Tastenereignisse erreichen Handy normal.",
+        "verdictOk": "Tastenereignisse erreichen Listen normal.",
         "verdictNoEvents": "Keine Ereignisse erfasst — hast du während des Tests Tasten gedrückt?",
         "failed": "Diagnose fehlgeschlagen: {{error}}"
       },
@@ -607,11 +607,11 @@
       "title": "Info",
       "version": {
         "title": "Version",
-        "description": "Aktuelle Version von Handy"
+        "description": "Aktuelle Version von Listen"
       },
       "appDataDirectory": {
         "title": "App-Datenverzeichnis",
-        "description": "Speicherort der Handy-Daten"
+        "description": "Speicherort der Listen-Daten"
       },
       "sourceCode": {
         "title": "Quellcode",
@@ -620,7 +620,7 @@
       },
       "supportDevelopment": {
         "title": "Entwicklung unterstützen",
-        "description": "Hilf uns, Handy weiterzuentwickeln",
+        "description": "Hilf uns, Listen weiterzuentwickeln",
         "button": "Spenden"
       },
       "acknowledgments": {
@@ -628,12 +628,12 @@
         "ggml": {
           "title": "ggml",
           "description": "Hochleistungs-Inferenz des Whisper-Spracherkennungsmodells von OpenAI",
-          "details": "Handy verwendet ggml für schnelle, lokale Sprach-zu-Text-Verarbeitung. Dank an Georgi Gerganov und die Mitwirkenden für ihre großartige Arbeit."
+          "details": "Listen verwendet ggml für schnelle, lokale Sprach-zu-Text-Verarbeitung. Dank an Georgi Gerganov und die Mitwirkenden für ihre großartige Arbeit."
         }
       },
       "whatsNewUpdates": {
         "label": "Neuerungen anzeigen",
-        "description": "Versionshinweise nach Handy-Updates anzeigen"
+        "description": "Versionshinweise nach Listen-Updates anzeigen"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "Keine Optionen gefunden"
   },
   "accessibility": {
-    "permissionsDescription": "Handy benötigt Bedienungshilfen-Berechtigungen, um transkribierten Text einzugeben.",
+    "permissionsDescription": "Listen benötigt Bedienungshilfen-Berechtigungen, um transkribierten Text einzugeben.",
     "openSettings": "Systemeinstellungen öffnen"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "Anwendungssprache",
-    "description": "Sprache der Handy-Oberfläche ändern"
+    "description": "Sprache der Listen-Oberfläche ändern"
   },
   "theme": {
     "title": "Anwendungsdesign",
-    "description": "Wählen Sie, ob Handy dem Systemthema folgt oder hell bzw. dunkel bleibt",
+    "description": "Wählen Sie, ob Listen dem Systemthema folgt oder hell bzw. dunkel bleibt",
     "options": {
       "system": "System",
       "light": "Hell",
@@ -701,7 +701,7 @@
     "processing": "Verarbeite..."
   },
   "whatsNew": {
-    "title": "Neu in Handy v{{version}}"
+    "title": "Neu in Listen v{{version}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} blockiert möglicherweise 1 Tastenkürzel",
@@ -713,5 +713,139 @@
     "learnMore": "So behebst du das",
     "recorderBlocked": "Tastenkürzel können gerade nicht aufgezeichnet werden — macOS Secure Input blockiert Tastenereignisse. Behebe zuerst die Secure-Input-Warnung.",
     "dismiss": "Ausblenden"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "Aufnahme",
+      "paused": "Pausiert",
+      "finalizing": "Finalisieren…",
+      "modeMeeting": "Meeting",
+      "modeLecture": "Vorlesung",
+      "modeDictation": "Diktat"
+    },
+    "app": {
+      "nav": {
+        "meeting": "Meeting",
+        "lecture": "Vorlesung",
+        "dictation": "Diktat",
+        "history": "Verlauf",
+        "speakers": "Sprecher",
+        "settings": "Einstellungen"
+      },
+      "comingSoon": "Dieses Modul befindet sich im Aufbau.",
+      "navAriaLabel": "Navigation"
+    },
+    "history": {
+      "searchPlaceholder": "Sitzungen durchsuchen…",
+      "searchAriaLabel": "Sitzungen durchsuchen",
+      "empty": "Noch keine Sitzungen.",
+      "noResults": "Keine Sitzungen entsprechen der Suche.",
+      "loadError": "Verlauf konnte nicht geladen werden.",
+      "segmentsCount": "{{count}} Segmente",
+      "unknownSpeaker": "Unbekannter Sprecher",
+      "overlapping": "Überlappung",
+      "delete": "Löschen",
+      "deleteConfirmTitle": "Sitzung löschen",
+      "deleteConfirmBody": "\"{{title}}\" löschen? Die Transkription wird dauerhaft entfernt.",
+      "deleteConfirmAction": "Löschen",
+      "cancel": "Abbrechen",
+      "back": "Zurück",
+      "noSegments": "Keine Transkription in dieser Sitzung."
+    },
+    "speakers": {
+      "empty": "Noch keine Sprecher. In Besprechungen erkannte Namen erscheinen automatisch hier.",
+      "unknownSpeaker": "Unbekannter Sprecher",
+      "unknownHint": "Systemausweichung für nicht zuordenbare Beiträge.",
+      "add": "Sprecher hinzufügen",
+      "rename": "Umbenennen",
+      "delete": "Löschen",
+      "nameLabel": "Name",
+      "namePlaceholder": "Name des Sprechers",
+      "createAction": "Hinzufügen",
+      "renameAction": "Speichern",
+      "createError": "Sprecher konnte nicht hinzugefügt werden.",
+      "renameError": "Sprecher konnte nicht umbenannt werden.",
+      "deleteConfirmTitle": "Sprecher löschen",
+      "deleteConfirmBody": "\"{{name}}\" löschen? Die Beiträge werden dem unbekannten Sprecher zugeordnet.",
+      "deleteConfirmAction": "Löschen",
+      "cancel": "Abbrechen",
+      "loadError": "Sprecher konnten nicht geladen werden."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "Fügt kiword Listen mit einem Klick zur MCP-Konfiguration von Claude Desktop hinzu. Der lokale MCP-Server wird bei Bedarf von Claude Desktop gestartet, nicht von kiword im Hintergrund.",
+      "action": "Claude Desktop verbinden",
+      "connected": "Verbunden. Starte Claude Desktop neu, um die Änderung zu übernehmen.",
+      "configPath": "Konfiguration geschrieben nach {{path}}",
+      "restart": "Claude Desktop neu starten",
+      "restartPending": "Claude Desktop wird neu gestartet…",
+      "restartWarning": "Alle Claude Desktop-Prozesse werden erzwungen beendet; nicht gespeicherte Gespräche werden unterbrochen. Jetzt neu starten?",
+      "restartConfirm": "Jetzt neu starten",
+      "cancel": "Abbrechen",
+      "restarted": "Claude Desktop wurde neu gestartet; die Konfiguration ist jetzt aktiv.",
+      "restartNotRunning": "Claude Desktop läuft nicht; die Konfiguration wird beim nächsten Start angewendet.",
+      "errorRestartKill": "Claude Desktop konnte nicht geschlossen werden: {{message}}. Bitte schließen Sie es manuell und öffnen Sie es erneut, um die Konfiguration anzuwenden.",
+      "errorRestartLaunch": "Claude Desktop wurde geschlossen, konnte aber nicht neu gestartet werden: {{message}}. Bitte öffnen Sie es manuell.",
+      "errorRestartUnsupported": "Automatischer Neustart wird nur unter Windows unterstützt. Bitte starten Sie Claude Desktop manuell neu.",
+      "errorMissingServerExecutable": "Die MCP-Server-Datei von kiword wurde unter {{exePath}} nicht gefunden. Bitte installiere kiword Listen neu und versuche es erneut.",
+      "errorInvalidConfig": "Die Claude-Desktop-Konfiguration unter {{configPath}} konnte nicht gelesen werden: {{message}}",
+      "errorConfigWriteFailed": "Die Claude-Desktop-Konfiguration unter {{configPath}} konnte nicht geschrieben werden: {{message}}",
+      "errorUnexpected": "Unerwarteter Fehler: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "Aufzuzeichnende Anwendung",
+      "pickPlaceholder": "Anwendung auswählen…",
+      "loading": "Wird geladen…",
+      "refresh": "Anwendungsliste aktualisieren",
+      "empty": "Keine aufzeichnungsbereiten Anwendungen gefunden. Öffne deine Meeting-App und aktualisiere dann.",
+      "start": "Meeting starten",
+      "pause": "Pausieren",
+      "resume": "Fortsetzen",
+      "stop": "Stoppen und speichern",
+      "discard": "Verwerfen",
+      "discardConfirmTitle": "Dieses Meeting verwerfen?",
+      "discardConfirmBody": "Alles bisher Aufgezeichnete wird gelöscht. Dies kann nicht rückgängig gemacht werden.",
+      "discardConfirmAction": "Verwerfen",
+      "keepRecording": "Aufzeichnung fortsetzen",
+      "recordingFrom": "Aufzeichnung von {{source}}",
+      "pausedFrom": "Pausiert — {{source}}",
+      "finalizing": "Wird abgeschlossen… dein Transkript wird gespeichert.",
+      "processLoadError": "Anwendungen konnten nicht aufgelistet werden.",
+      "startError": "Sitzung konnte nicht gestartet werden.",
+      "pauseError": "Sitzung konnte nicht pausiert werden.",
+      "resumeError": "Sitzung konnte nicht fortgesetzt werden.",
+      "stopError": "Sitzung konnte nicht gespeichert werden.",
+      "cancelError": "Sitzung konnte nicht verworfen werden.",
+      "staleProcess": "„{{name}}“ ist nicht mehr verfügbar. Wähle eine andere Anwendung.",
+      "sessionAria": "Meeting-Sitzungsstatus"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "Version",
+          "description": "Aktuelle Version von Listen"
+        },
+        "supportDevelopment": {
+          "title": "Entwicklung unterstützen",
+          "description": "Hilf uns, Listen weiterzuentwickeln",
+          "button": "Spenden"
+        },
+        "sourceCode": {
+          "title": "Quellcode",
+          "description": "Quellcode ansehen und mitwirken",
+          "button": "Auf GitHub ansehen"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "Eine freie, quelloffene und erweiterbare Sprach-zu-Text-Anwendung, die vollständig offline funktioniert.",
+            "details": "Listen baut auf Handy auf. Dank an cjpais und die Handy-Mitwirkenden für ihre großartige Arbeit."
+          },
+          "ggml": {
+            "details": "Listen lokale Spracherkennung basiert auf transcribe.cpp und ggml. Dank an Georgi Gerganov und Mitwirkende für ihre großartige Arbeit."
+          }
+        }
+      }
+    }
   }
 }

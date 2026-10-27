@@ -24,12 +24,15 @@ import {
   type OnboardingPreviewStep,
 } from "./components/settings";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { Sidebar, SidebarSection, SECTIONS_CONFIG } from "./components/Sidebar";
+import { SidebarSection, SECTIONS_CONFIG } from "./components/Sidebar";
 import { WhatsNewGate } from "./components/whats-new";
 import { useSettings } from "./hooks/useSettings";
 import { useSettingsStore } from "./stores/settingsStore";
 import { commands } from "@/bindings";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
+import { ListenApp } from "@listen/ui/ListenApp";
+import { KiwordAboutSettings } from "@listen/features/settings/KiwordAboutSettings";
+import { MeetingDetectionSettings } from "@listen/features/settings/MeetingDetectionSettings";
 
 type OnboardingStep = "accessibility" | "model" | "done";
 
@@ -42,6 +45,23 @@ const renderSettingsContent = (
 ) => {
   if (section === "debug") {
     return <DebugSettings onPreviewOnboarding={onPreviewOnboarding} />;
+  }
+
+  // kiword shell: the About page is assembled by Listen so the donation and
+  // source-code links plus acknowledgments carry kiword branding.
+  if (section === "about") {
+    return <KiwordAboutSettings />;
+  }
+
+  // The meeting-detection toggle rides along with the General page; a
+  // dedicated section would be overkill for one setting (FR12).
+  if (section === "general") {
+    return (
+      <div className="mx-auto w-full max-w-3xl space-y-6">
+        <SECTIONS_CONFIG.general.component />
+        <MeetingDetectionSettings />
+      </div>
+    );
   }
 
   const ActiveComponent =
@@ -344,41 +364,48 @@ function App() {
   } else if (onboardingStep === "model") {
     content = <Onboarding onModelSelected={handleModelSelected} />;
   } else {
+    // kiword shell: ListenApp owns the top-level navigation and the settings
+    // sub-navigation; this callback renders one section's content (plus the
+    // shared gates and footer) inside ListenApp's kiword-themed wrapper.
     content = (
-      <div
-        dir={direction}
-        className="h-screen flex flex-col select-none cursor-default"
-      >
-        <ErrorBoundary context="What's New">
-          <WhatsNewGate />
-        </ErrorBoundary>
-        {/* Main content area that takes remaining space */}
-        <div className="flex-1 flex overflow-hidden">
-          <Sidebar
-            activeSection={currentSection}
-            onSectionChange={setCurrentSection}
-          />
-          {/* Scrollable content area */}
-          <div className="flex-1 flex flex-col overflow-hidden">
-            <div className="flex-1 overflow-y-auto">
-              <div className="flex flex-col items-center p-4 gap-4">
-                <AccessibilityPermissions />
-                <SecureInputWarning />
-                {renderSettingsContent(currentSection, setOnboardingPreview)}
+      <ListenApp
+        renderSettingsContent={(section) => (
+          <>
+            <ErrorBoundary context="What's New">
+              <WhatsNewGate />
+            </ErrorBoundary>
+            <div
+              dir={direction}
+              className="flex min-h-0 flex-1 flex-col select-none cursor-default"
+            >
+              {/* Scrollable content area */}
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <div className="flex flex-col items-center p-4 gap-4">
+                  <AccessibilityPermissions />
+                  <SecureInputWarning />
+                  {renderSettingsContent(section, setOnboardingPreview)}
+                </div>
               </div>
+              {/* Fixed footer at bottom */}
+              <Footer />
             </div>
-          </div>
-        </div>
-        {/* Fixed footer at bottom */}
-        <Footer />
-      </div>
+          </>
+        )}
+      />
     );
   }
 
   return (
     <>
       {toaster}
-      {content}
+      {/* kiword shell: screens rendered outside ListenApp (the onboarding
+          steps) get Handy's legacy --color-* variables redirected to kw
+          tokens, plus the kw page background. ListenApp carries kiword-theme
+          itself and is unaffected — this re-applies the same redirects it
+          already applies to its embedded settings content (idempotent). */}
+      <div className="kiword-theme kiword-legacy-override h-screen w-full bg-kw-bg-page text-kw-text-primary">
+        {content}
+      </div>
     </>
   );
 }

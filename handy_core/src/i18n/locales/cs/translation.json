@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Vyžadována oprávnění",
-      "description": "Handy potřebuje několik oprávnění pro správné fungování.",
+      "description": "Listen potřebuje několik oprávnění pro správné fungování.",
       "microphone": {
         "title": "Přístup k mikrofonu",
         "description": "Potřebný pro zachycení vašeho hlasu k přepisu."
@@ -175,13 +175,13 @@
       "searchPlaceholder": "Hledat modely podle názvu…",
       "rescan": {
         "label": "Znovu prohledat",
-        "tooltip": "Znovu prohledat modely přidané do složky modelů nebo mezipaměti Hugging Face mimo Handy"
+        "tooltip": "Znovu prohledat modely přidané do složky modelů nebo mezipaměti Hugging Face mimo Listen"
       }
     },
     "general": {
       "title": "Obecné",
       "shortcut": {
-        "title": "Zkratky Handy",
+        "title": "Zkratky Listen",
         "description": "Nastavte klávesové zkratky pro spuštění nahrávání řeči na text",
         "loading": "Načítám zkratky...",
         "none": "Žádné zkratky nejsou nastavené",
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "Spouštět při startu",
-        "description": "Automaticky spustit Handy po přihlášení do počítače."
+        "description": "Automaticky spustit Listen po přihlášení do počítače."
       },
       "showTrayIcon": {
         "label": "Zobrazit ikonu v systémové liště",
-        "description": "Zobrazit ikonu Handy v systémové liště."
+        "description": "Zobrazit ikonu Listen v systémové liště."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "Kontrolovat aktualizace",
-        "description": "Automaticky kontrolovat nové verze Handy",
+        "description": "Automaticky kontrolovat nové verze Listen",
         "lockedDescription": "Zakázáno systémovou konfigurací (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -570,7 +570,7 @@
       },
       "keyboardDiagnostic": {
         "title": "Diagnostika klávesnice",
-        "description": "Ověří, zda události klávesnice dorazí do Handy. Zaznamenává se pouze počet událostí — nikdy to, které klávesy stisknete.",
+        "description": "Ověří, zda události klávesnice dorazí do Listen. Zaznamenává se pouze počet událostí — nikdy to, které klávesy stisknete.",
         "run": "Spustit 10s diagnostiku",
         "running": "Naslouchání… několikrát stiskněte svou zkratku (např. Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -584,7 +584,7 @@
         "mouse": "Myš",
         "verdictBlocked": "Secure Input blokuje události kláves — zkratky obsahující běžnou klávesu nemohou fungovat, dokud se to nevyřeší.",
         "verdictSuspicious": "Dorazily události modifikátorů, ale žádné události kláves — něco klávesy potlačuje, přestože Secure Input hlásí, že je vypnutý. Nahlaste to prosím na GitHubu.",
-        "verdictOk": "Události kláves dorazí do Handy normálně.",
+        "verdictOk": "Události kláves dorazí do Listen normálně.",
         "verdictNoEvents": "Nebyly zachyceny žádné události — stiskli jste během testu nějaké klávesy?",
         "failed": "Diagnostika selhala: {{error}}"
       },
@@ -607,11 +607,11 @@
       "title": "O aplikaci",
       "version": {
         "title": "Verze",
-        "description": "Aktuální verze Handy"
+        "description": "Aktuální verze Listen"
       },
       "appDataDirectory": {
         "title": "Adresář dat aplikace",
-        "description": "Umístění, kde Handy ukládá data"
+        "description": "Umístění, kde Listen ukládá data"
       },
       "sourceCode": {
         "title": "Zdrojový kód",
@@ -620,7 +620,7 @@
       },
       "supportDevelopment": {
         "title": "Podpořte vývoj",
-        "description": "Pomozte nám pokračovat ve vývoji Handy",
+        "description": "Pomozte nám pokračovat ve vývoji Listen",
         "button": "Přispět"
       },
       "acknowledgments": {
@@ -628,12 +628,12 @@
         "ggml": {
           "title": "ggml",
           "description": "Vysoce výkonné inferenční zpracování modelu automatického rozpoznávání řeči Whisper od OpenAI",
-          "details": "Handy používá ggml pro rychlé lokální zpracování řeči na text. Díky skvělé práci Georgiho Gerganova a přispěvatelů."
+          "details": "Listen používá ggml pro rychlé lokální zpracování řeči na text. Díky skvělé práci Georgiho Gerganova a přispěvatelů."
         }
       },
       "whatsNewUpdates": {
         "label": "Zobrazovat novinky",
-        "description": "Zobrazovat poznámky k vydání po aktualizacích Handy"
+        "description": "Zobrazovat poznámky k vydání po aktualizacích Listen"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "Nenalezeny žádné možnosti"
   },
   "accessibility": {
-    "permissionsDescription": "Handy potřebuje oprávnění usnadnění přístupu, aby mohlo psát přepsaný text.",
+    "permissionsDescription": "Listen potřebuje oprávnění usnadnění přístupu, aby mohlo psát přepsaný text.",
     "openSettings": "Otevřít Nastavení systému"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "Jazyk aplikace",
-    "description": "Změňte jazyk rozhraní Handy"
+    "description": "Změňte jazyk rozhraní Listen"
   },
   "theme": {
     "title": "Motiv aplikace",
-    "description": "Zvolte, zda má Handy sledovat motiv systému, nebo zůstat světlý či tmavý",
+    "description": "Zvolte, zda má Listen sledovat motiv systému, nebo zůstat světlý či tmavý",
     "options": {
       "system": "Systém",
       "light": "Světlý",
@@ -701,7 +701,7 @@
     "processing": "Zpracovávám..."
   },
   "whatsNew": {
-    "title": "Novinky v Handy v{{version}}"
+    "title": "Novinky v Listen v{{version}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} může blokovat 1 zkratku",
@@ -713,5 +713,139 @@
     "learnMore": "Jak to vyřešit",
     "recorderBlocked": "Zkratky teď nelze nahrát — Secure Input v macOS blokuje události kláves. Nejprve vyřešte upozornění na Secure Input.",
     "dismiss": "Zavřít"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "Nahrávání",
+      "paused": "Pozastaveno",
+      "finalizing": "Dokončování…",
+      "modeMeeting": "Schůzka",
+      "modeLecture": "Přednáška",
+      "modeDictation": "Diktát"
+    },
+    "app": {
+      "nav": {
+        "meeting": "Schůzka",
+        "lecture": "Přednáška",
+        "dictation": "Diktát",
+        "history": "Historie",
+        "speakers": "Řečníci",
+        "settings": "Nastavení"
+      },
+      "comingSoon": "Tento modul je ve výstavbě.",
+      "navAriaLabel": "Navigace"
+    },
+    "history": {
+      "searchPlaceholder": "Hledat relace…",
+      "searchAriaLabel": "Hledat relace",
+      "empty": "Zatím žádné relace.",
+      "noResults": "Žádné relace neodpovídají hledání.",
+      "loadError": "Načtení historie se nezdařilo.",
+      "segmentsCount": "{{count}} segmentů",
+      "unknownSpeaker": "Neznámý řečník",
+      "overlapping": "Překrývání",
+      "delete": "Smazat",
+      "deleteConfirmTitle": "Smazat relaci",
+      "deleteConfirmBody": "Smazat \"{{title}}\"? Přepis bude trvale odstraněn.",
+      "deleteConfirmAction": "Smazat",
+      "cancel": "Zrušit",
+      "back": "Zpět",
+      "noSegments": "V této relaci není žádný přepis."
+    },
+    "speakers": {
+      "empty": "Zatím žádní řečníci. Jména zachycená na schůzkách se zde zobrazí automaticky.",
+      "unknownSpeaker": "Neznámý řečník",
+      "unknownHint": "Systémová náhrada pro nepřiřazené projevy.",
+      "add": "Přidat řečníka",
+      "rename": "Přejmenovat",
+      "delete": "Odstranit",
+      "nameLabel": "Jméno",
+      "namePlaceholder": "Jméno řečníka",
+      "createAction": "Přidat",
+      "renameAction": "Uložit",
+      "createError": "Řečníka se nepodařilo přidat.",
+      "renameError": "Řečníka se nepodařilo přejmenovat.",
+      "deleteConfirmTitle": "Odstranit řečníka",
+      "deleteConfirmBody": "Odstranit „{{name}}“? Jeho segmenty budou přiřazeny neznámému řečníkovi.",
+      "deleteConfirmAction": "Odstranit",
+      "cancel": "Zrušit",
+      "loadError": "Řečníky se nepodařilo načíst."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "Jedním kliknutím přidá kiword Listen do konfigurace MCP aplikace Claude Desktop. Místní MCP server spouští Claude Desktop podle potřeby; kiword ho na pozadí nespouští.",
+      "action": "Připojit Claude Desktop",
+      "connected": "Připojeno. Změna se projeví po restartování Claude Desktop.",
+      "configPath": "Konfigurace zapsána do {{path}}",
+      "restart": "Restartovat Claude Desktop",
+      "restartPending": "Restartuje se Claude Desktop…",
+      "restartWarning": "Všechny procesy Claude Desktop budou násilně ukončeny; neuložené konverzace se přeruší. Restartovat nyní?",
+      "restartConfirm": "Restartovat nyní",
+      "cancel": "Zrušit",
+      "restarted": "Claude Desktop byl restartován; konfigurace je nyní aktivní.",
+      "restartNotRunning": "Claude Desktop neběží; konfigurace se použije při příštím spuštění.",
+      "errorRestartKill": "Nepodařilo se ukončit Claude Desktop: {{message}}. Ukončete jej ručně a znovu otevřete pro použití konfigurace.",
+      "errorRestartLaunch": "Claude Desktop byl ukončen, ale nepodařilo se jej spustit: {{message}}. Otevřete jej prosím ručně.",
+      "errorRestartUnsupported": "Automatický restart je podporován pouze ve Windows. Restartujte Claude Desktop prosím ručně.",
+      "errorMissingServerExecutable": "Spustitelný soubor MCP serveru kiword nebyl nalezen v {{exePath}}. Přeinstalujte kiword Listen a zkuste to znovu.",
+      "errorInvalidConfig": "Konfiguraci Claude Desktop v {{configPath}} nelze přečíst: {{message}}",
+      "errorConfigWriteFailed": "Konfiguraci Claude Desktop v {{configPath}} nelze zapsat: {{message}}",
+      "errorUnexpected": "Neočekávaná chyba: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "Aplikace k zachycení",
+      "pickPlaceholder": "Vyberte aplikaci…",
+      "loading": "Načítání…",
+      "refresh": "Obnovit seznam aplikací",
+      "empty": "Nebyly nalezeny žádné aplikace připravené k zachycení. Otevřete aplikaci pro schůzky a obnovte.",
+      "start": "Zahájit schůzku",
+      "pause": "Pozastavit",
+      "resume": "Pokračovat",
+      "stop": "Zastavit a uložit",
+      "discard": "Zahodit",
+      "discardConfirmTitle": "Zahodit tuto schůzku?",
+      "discardConfirmBody": "Vše doposud nahrané bude zahozeno. Tuto akci nelze vrátit zpět.",
+      "discardConfirmAction": "Zahodit",
+      "keepRecording": "Pokračovat v nahrávání",
+      "recordingFrom": "Nahrávání z aplikace {{source}}",
+      "pausedFrom": "Pozastaveno — {{source}}",
+      "finalizing": "Dokončuje se… váš přepis se ukládá.",
+      "processLoadError": "Nepodařilo se vypsat aplikace.",
+      "startError": "Relaci se nepodařilo spustit.",
+      "pauseError": "Relaci se nepodařilo pozastavit.",
+      "resumeError": "Relaci se nepodařilo obnovit.",
+      "stopError": "Relaci se nepodařilo uložit.",
+      "cancelError": "Relaci se nepodařilo zahodit.",
+      "staleProcess": "Aplikace „{{name}}“ už není k dispozici. Vyberte jinou.",
+      "sessionAria": "Stav relace schůzky"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "Verze",
+          "description": "Aktuální verze Listen"
+        },
+        "supportDevelopment": {
+          "title": "Podpořit vývoj",
+          "description": "Pomozte nám pokračovat ve vývoji Listen",
+          "button": "Přispět"
+        },
+        "sourceCode": {
+          "title": "Zdrojový kód",
+          "description": "Prohlédněte si zdrojový kód a přispějte",
+          "button": "Zobrazit na GitHubu"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "Bezplatná open-source a rozšiřitelná aplikace pro převod řeči na text, která funguje zcela offline.",
+            "details": "Listen je postaven na základě Handy. Poděkování patří cjpaisovi a přispěvatelům Handy za jejich skvělou práci."
+          },
+          "ggml": {
+            "details": "Místní převod řeči na text v Listen je postaven na transcribe.cpp a ggml. Poděkování patří Georgi Gerganovovi a přispěvatelům za jejich úžasnou práci."
+          }
+        }
+      }
+    }
   }
 }

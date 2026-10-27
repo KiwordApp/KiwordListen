@@ -1,0 +1,50 @@
+/*
+ * Unlayered mapping from BlockNote's --bn-* palette to the Listen kw-* design
+ * tokens. Lives outside any @layer so it beats the framework defaults, and
+ * uses selectors at least as specific as `.bn-root[data-color-scheme]` so it
+ * wins in both schemes. Must be imported after `@blocknote/mantine/style.css`
+ * (done in KiwordEditor.tsx).
+ *
+ * Variable names verified against @blocknote/react 0.55 editor/styles.css.
+ */
+
+/* Light scheme */
+.kw-editor .bn-root {
+  --bn-colors-editor-text: var(--kw-text-primary);
+  --bn-colors-editor-background: var(--kw-bg-card);
+  --bn-colors-menu-text: var(--kw-text-primary);
+  --bn-colors-menu-background: var(--kw-bg-card);
+  --bn-colors-tooltip-text: var(--kw-text-primary);
+  --bn-colors-tooltip-background: var(--kw-color-gray-100);
+  --bn-colors-hovered-text: var(--kw-text-primary);
+  --bn-colors-hovered-background: var(--kw-bg-hover);
+  --bn-colors-selected-text: var(--kw-color-white);
+  --bn-colors-selected-background: var(--kw-color-primary-500);
+  --bn-colors-disabled-text: var(--kw-text-muted);
+  --bn-colors-disabled-background: var(--kw-color-gray-100);
+  --bn-colors-shadow: rgba(0, 0, 0, 0.08);
+  --bn-colors-border: var(--kw-border);
+  --bn-colors-side-menu: var(--kw-color-gray-400);
+
+  --bn-font-family: var(--kw-font-body);
+  --bn-border-radius: var(--kw-radius-md);
+}
+
+/* Dark scheme */
+.kw-editor .bn-root[data-color-scheme="dark"] {
+  --bn-colors-editor-text: var(--kw-text-primary);
+  --bn-colors-editor-background: var(--kw-bg-card);
+  --bn-colors-menu-text: var(--kw-text-primary);
+  --bn-colors-menu-background: var(--kw-bg-card);
+  --bn-colors-tooltip-text: var(--kw-text-primary);
+  --bn-colors-tooltip-background: var(--kw-bg-input);
+  --bn-colors-hovered-text: var(--kw-text-primary);
+  --bn-colors-hovered-background: var(--kw-bg-hover);
+  --bn-colors-selected-text: var(--kw-color-white);
+  --bn-colors-selected-background: var(--kw-color-primary-500);
+  --bn-colors-disabled-text: var(--kw-text-muted);
+  --bn-colors-disabled-background: var(--kw-bg-input);
+  --bn-colors-shadow: rgba(0, 0, 0, 0.4);
+  --bn-colors-border: var(--kw-border);
+  --bn-colors-side-menu: var(--kw-color-gray-400);
+}

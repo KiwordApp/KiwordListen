@@ -3,7 +3,7 @@
     "target": "ES2020",
     "useDefineForClassFields": true,
     "lib": ["ES2020", "DOM", "DOM.Iterable"],
-    "types": ["node"],
+    "types": ["node", "bun"],
     "module": "ESNext",
     "skipLibCheck": true,
 
@@ -19,7 +19,8 @@
     "baseUrl": ".",
     "paths": {
       "@/*": ["./src/*"],
-      "@/bindings": ["./src/bindings.ts"]
+      "@/bindings": ["./src/bindings.ts"],
+      "@listen/*": ["../src/listen/*"]
     },
 
     /* Linting */
@@ -28,6 +29,6 @@
     "noUnusedParameters": false,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"],
+  "include": ["src", "../src/listen", "../src/types"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

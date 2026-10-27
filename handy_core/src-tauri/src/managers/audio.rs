@@ -7,7 +7,7 @@ use crate::audio_toolkit::{
     AudioRecorder, SileroVad, VadPolicy, VoiceActivityDetector,
 };
 use crate::helpers::clamshell;
-use crate::managers::transcription::StreamRouter;
+use crate::managers::transcription::{DictationRouter, StreamRouter};
 use crate::settings::{get_settings, write_settings, AppSettings, VadBackend};
 use crate::utils;
 use log::{debug, error, info, trace, warn};
@@ -277,13 +277,13 @@ struct MicrophoneResolution {
 
 /* ──────────────────────────────────────────────────────────────── */
 
-fn create_audio_recorder(
+/// Build the configured VAD detector. Shared by Handy's recorder and the
+/// Listen external-audio session so both honor one backend selection.
+pub(crate) fn create_vad_detector(
     backend: VadBackend,
     app_handle: &tauri::AppHandle,
-    selected_channel: Option<u16>,
-    stream_router: Arc<StreamRouter>,
-) -> Result<AudioRecorder, anyhow::Error> {
-    let detector: Box<dyn VoiceActivityDetector> = match backend {
+) -> Result<Box<dyn VoiceActivityDetector>, anyhow::Error> {
+    match backend {
         VadBackend::Silero => {
             let vad_path = app_handle
                 .path()
@@ -292,16 +292,26 @@ fn create_audio_recorder(
                     tauri::path::BaseDirectory::Resource,
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to resolve VAD path: {e}"))?;
-            Box::new(
+            Ok(Box::new(
                 SileroVad::new(vad_path, SILERO_VAD_THRESHOLD)
                     .map_err(|e| anyhow::anyhow!("Failed to create SileroVad: {e}"))?,
-            )
+            ))
         }
-        VadBackend::Earshot => Box::new(
+        VadBackend::Earshot => Ok(Box::new(
             EarshotVad::new(EARSHOT_VAD_THRESHOLD)
                 .map_err(|e| anyhow::anyhow!("Failed to create EarshotVad: {e}"))?,
-        ),
-    };
+        )),
+    }
+}
+
+fn create_audio_recorder(
+    backend: VadBackend,
+    app_handle: &tauri::AppHandle,
+    selected_channel: Option<u16>,
+    stream_router: Arc<StreamRouter>,
+    dictation_router: Arc<DictationRouter>,
+) -> Result<AudioRecorder, anyhow::Error> {
+    let detector = create_vad_detector(backend, app_handle)?;
 
     // Earshot uses 16 ms frames while Silero uses 30 ms. Convert the existing
     // time-based capture profile to each detector's frame size so selecting a
@@ -343,8 +353,13 @@ fn create_audio_recorder(
         })
         .with_audio_callback({
             let router = stream_router;
+            let dictation_router = dictation_router;
             move |frame| {
                 router.feed(frame);
+                // Batch-path counterpart: with VAD disabled these frames carry
+                // the full (silence included) capture, letting the segmented
+                // dictation session do its own endpointing downstream.
+                dictation_router.feed(frame);
             }
         });
 
@@ -385,6 +400,9 @@ pub struct AudioRecordingManager {
     close_generation: Arc<AtomicU64>,
     cancel_generation: Arc<AtomicU64>,
     stream_router: Arc<StreamRouter>,
+    /// Feeds frames into the active segmented-dictation session; see
+    /// [`DictationRouter`].
+    dictation_router: Arc<DictationRouter>,
     /// Lock-free mirror of "is the state in {Recording, Stopping}",
     /// maintained by `set_state()`. The hot-path `is_recording()` reads THIS
     /// instead of the std `state` mutex, so a UI poll can no longer deadlock
@@ -410,6 +428,7 @@ impl AudioRecordingManager {
     pub fn new(
         app: &tauri::AppHandle,
         stream_router: Arc<StreamRouter>,
+        dictation_router: Arc<DictationRouter>,
     ) -> Result<Self, anyhow::Error> {
         let settings = get_settings(app);
         let mode = if settings.always_on_microphone {
@@ -430,6 +449,7 @@ impl AudioRecordingManager {
             close_generation: Arc::new(AtomicU64::new(0)),
             cancel_generation: Arc::new(AtomicU64::new(0)),
             stream_router,
+            dictation_router,
             recording_active: Arc::new(AtomicBool::new(false)),
             capture_generation: Arc::new(AtomicU64::new(0)),
             cached_device: Arc::new(Mutex::new(None)),
@@ -629,6 +649,7 @@ impl AudioRecordingManager {
                 &self.app_handle,
                 settings.selected_channel,
                 Arc::clone(&self.stream_router),
+                Arc::clone(&self.dictation_router),
             )?);
         }
         Ok(())
@@ -879,6 +900,7 @@ impl AudioRecordingManager {
             &self.app_handle,
             settings.selected_channel,
             Arc::clone(&self.stream_router),
+            Arc::clone(&self.dictation_router),
         )?;
         let was_open = *self.is_open.lock().unwrap();
 

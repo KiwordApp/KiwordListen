@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Требуются разрешения",
-      "description": "Handy требуются некоторые разрешения для корректной работы.",
+      "description": "Listen требуются некоторые разрешения для корректной работы.",
       "microphone": {
         "title": "Доступ к микрофону",
         "description": "Необходим для прослушивания вашего голоса для транскрипции."
@@ -175,13 +175,13 @@
       "searchPlaceholder": "Поиск моделей по имени…",
       "rescan": {
         "label": "Пересканировать",
-        "tooltip": "Пересканировать модели, добавленные в папку моделей или кэш Hugging Face вне Handy"
+        "tooltip": "Пересканировать модели, добавленные в папку моделей или кэш Hugging Face вне Listen"
       }
     },
     "general": {
       "title": "Общие",
       "shortcut": {
-        "title": "Ярлыки Handy",
+        "title": "Ярлыки Listen",
         "description": "Настройте сочетания клавиш для запуска записи речи в текст",
         "loading": "Загрузка ярлыков...",
         "none": "Ярлыки не настроены",
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "Запускать при старте",
-        "description": "Автоматически запускать Handy при входе в систему."
+        "description": "Автоматически запускать Listen при входе в систему."
       },
       "showTrayIcon": {
         "label": "Показать значок в трее",
-        "description": "Отображать значок Handy в системном трее."
+        "description": "Отображать значок Listen в системном трее."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "Проверять наличие обновлений",
-        "description": "Автоматически проверять наличие новых версий Handy",
+        "description": "Автоматически проверять наличие новых версий Listen",
         "lockedDescription": "Отключено системной конфигурацией (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -570,7 +570,7 @@
       },
       "keyboardDiagnostic": {
         "title": "Диагностика клавиатуры",
-        "description": "Проверяет, доходят ли события клавиатуры до Handy. Записывается только количество событий — никогда то, какие клавиши вы нажимаете.",
+        "description": "Проверяет, доходят ли события клавиатуры до Listen. Записывается только количество событий — никогда то, какие клавиши вы нажимаете.",
         "run": "Запустить 10-секундную диагностику",
         "running": "Прослушивание… нажмите своё сочетание клавиш несколько раз (например, Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -584,7 +584,7 @@
         "mouse": "Мышь",
         "verdictBlocked": "Secure Input блокирует события клавиш — сочетания с обычной клавишей не смогут работать, пока это не будет устранено.",
         "verdictSuspicious": "События модификаторов приходят, а события клавиш — нет: что-то подавляет клавиши, хотя Secure Input отмечен как выключенный. Пожалуйста, сообщите об этом на GitHub.",
-        "verdictOk": "События клавиш доходят до Handy нормально.",
+        "verdictOk": "События клавиш доходят до Listen нормально.",
         "verdictNoEvents": "События не зафиксированы — вы нажимали клавиши во время теста?",
         "failed": "Диагностика не удалась: {{error}}"
       },
@@ -607,11 +607,11 @@
       "title": "О программе",
       "version": {
         "title": "Версия",
-        "description": "Текущая версия Handy"
+        "description": "Текущая версия Listen"
       },
       "appDataDirectory": {
         "title": "Каталог данных приложения",
-        "description": "Место, где Handy хранит свои данные"
+        "description": "Место, где Listen хранит свои данные"
       },
       "sourceCode": {
         "title": "Исходный код",
@@ -620,7 +620,7 @@
       },
       "supportDevelopment": {
         "title": "Поддержка развития",
-        "description": "Помогите нам продолжать развитие Handy",
+        "description": "Помогите нам продолжать развитие Listen",
         "button": "Поддержать"
       },
       "acknowledgments": {
@@ -628,12 +628,12 @@
         "ggml": {
           "title": "ggml",
           "description": "Высокопроизводительная модель автоматического распознавания речи OpenAI Whisper",
-          "details": "Handy использует ggml для быстрого локального преобразования речи в текст. Спасибо великолепной работе Георгия Герганова и участников."
+          "details": "Listen использует ggml для быстрого локального преобразования речи в текст. Спасибо великолепной работе Георгия Герганова и участников."
         }
       },
       "whatsNewUpdates": {
         "label": "Показывать новинки",
-        "description": "Показывать примечания к выпуску после обновлений Handy"
+        "description": "Показывать примечания к выпуску после обновлений Listen"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "Вариантов не найдено"
   },
   "accessibility": {
-    "permissionsDescription": "Handy необходимы разрешения на доступ для ввода расшифрованного текста.",
+    "permissionsDescription": "Listen необходимы разрешения на доступ для ввода расшифрованного текста.",
     "openSettings": "Открыть настройки системы"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "Язык приложения",
-    "description": "Изменить язык интерфейса Handy"
+    "description": "Изменить язык интерфейса Listen"
   },
   "theme": {
     "title": "Тема приложения",
-    "description": "Выберите, следует ли Handy системной теме или остаётся светлым либо тёмным",
+    "description": "Выберите, следует ли Listen системной теме или остаётся светлым либо тёмным",
     "options": {
       "system": "Системная",
       "light": "Светлая",
@@ -701,7 +701,7 @@
     "processing": "Обработка..."
   },
   "whatsNew": {
-    "title": "Новое в Handy v{{version}}"
+    "title": "Новое в Listen v{{version}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} может блокировать 1 сочетание клавиш",
@@ -713,5 +713,139 @@
     "learnMore": "Как это исправить",
     "recorderBlocked": "Сейчас нельзя записать сочетание клавиш — Secure Input в macOS блокирует события клавиш. Сначала устраните предупреждение о Secure Input.",
     "dismiss": "Скрыть"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "Запись",
+      "paused": "Пауза",
+      "finalizing": "Завершение…",
+      "modeMeeting": "Встреча",
+      "modeLecture": "Лекция",
+      "modeDictation": "Диктовка"
+    },
+    "app": {
+      "nav": {
+        "meeting": "Встреча",
+        "lecture": "Лекция",
+        "dictation": "Диктовка",
+        "history": "История",
+        "speakers": "Спикеры",
+        "settings": "Настройки"
+      },
+      "comingSoon": "Этот модуль находится в разработке.",
+      "navAriaLabel": "Навигация"
+    },
+    "history": {
+      "searchPlaceholder": "Поиск сессий…",
+      "searchAriaLabel": "Поиск сессий",
+      "empty": "Сессий пока нет.",
+      "noResults": "Сессии по запросу не найдены.",
+      "loadError": "Не удалось загрузить историю.",
+      "segmentsCount": "{{count}} сегментов",
+      "unknownSpeaker": "Неизвестный спикер",
+      "overlapping": "Перекрытие",
+      "delete": "Удалить",
+      "deleteConfirmTitle": "Удалить сессию",
+      "deleteConfirmBody": "Удалить «{{title}}»? Транскрипт будет удалён безвозвратно.",
+      "deleteConfirmAction": "Удалить",
+      "cancel": "Отмена",
+      "back": "Назад",
+      "noSegments": "В этой сессии нет транскрипта."
+    },
+    "speakers": {
+      "empty": "Спикеров пока нет. Имена, распознанные на встречах, появятся здесь автоматически.",
+      "unknownSpeaker": "Неизвестный спикер",
+      "unknownHint": "Системный вариант для неатрибутированных реплик.",
+      "add": "Добавить спикера",
+      "rename": "Переименовать",
+      "delete": "Удалить",
+      "nameLabel": "Имя",
+      "namePlaceholder": "Имя спикера",
+      "createAction": "Добавить",
+      "renameAction": "Сохранить",
+      "createError": "Не удалось добавить спикера.",
+      "renameError": "Не удалось переименовать спикера.",
+      "deleteConfirmTitle": "Удалить спикера",
+      "deleteConfirmBody": "Удалить «{{name}}»? Реплики будут отнесены к неизвестному спикеру.",
+      "deleteConfirmAction": "Удалить",
+      "cancel": "Отмена",
+      "loadError": "Не удалось загрузить спикеров."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "Добавляет kiword Listen в конфигурацию MCP Claude Desktop одним щелчком. Локальный MCP-сервер запускается Claude Desktop по требованию; kiword не запускает его в фоне.",
+      "action": "Подключить Claude Desktop",
+      "connected": "Подключено. Перезапустите Claude Desktop, чтобы применить изменения.",
+      "configPath": "Конфигурация записана в {{path}}",
+      "restart": "Перезапустить Claude Desktop",
+      "restartPending": "Перезапуск Claude Desktop…",
+      "restartWarning": "Все процессы Claude Desktop будут принудительно закрыты; несохранённые беседы будут прерваны. Перезапустить сейчас?",
+      "restartConfirm": "Перезапустить сейчас",
+      "cancel": "Отмена",
+      "restarted": "Claude Desktop перезапущен; конфигурация теперь активна.",
+      "restartNotRunning": "Claude Desktop не запущен; конфигурация применится при следующем запуске.",
+      "errorRestartKill": "Не удалось закрыть Claude Desktop: {{message}}. Закройте его вручную и откройте снова, чтобы применить конфигурацию.",
+      "errorRestartLaunch": "Claude Desktop был закрыт, но не удалось запустить его повторно: {{message}}. Откройте его вручную.",
+      "errorRestartUnsupported": "Автоматический перезапуск поддерживается только в Windows. Перезапустите Claude Desktop вручную.",
+      "errorMissingServerExecutable": "Исполняемый файл MCP-сервера kiword не найден: {{exePath}}. Переустановите kiword Listen и повторите попытку.",
+      "errorInvalidConfig": "Не удалось прочитать конфигурацию Claude Desktop ({{configPath}}): {{message}}",
+      "errorConfigWriteFailed": "Не удалось записать конфигурацию Claude Desktop ({{configPath}}): {{message}}",
+      "errorUnexpected": "Непредвиденная ошибка: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "Приложение для записи",
+      "pickPlaceholder": "Выберите приложение…",
+      "loading": "Загрузка…",
+      "refresh": "Обновить список приложений",
+      "empty": "Приложения для записи не найдены. Откройте приложение для встреч и обновите список.",
+      "start": "Начать встречу",
+      "pause": "Пауза",
+      "resume": "Продолжить",
+      "stop": "Остановить и сохранить",
+      "discard": "Отменить",
+      "discardConfirmTitle": "Отменить эту встречу?",
+      "discardConfirmBody": "Всё записанное будет удалено. Это действие нельзя отменить.",
+      "discardConfirmAction": "Отменить",
+      "keepRecording": "Продолжить запись",
+      "recordingFrom": "Запись из {{source}}",
+      "pausedFrom": "Пауза — {{source}}",
+      "finalizing": "Завершение… транскрипт сохраняется.",
+      "processLoadError": "Не удалось получить список приложений.",
+      "startError": "Не удалось запустить сеанс.",
+      "pauseError": "Не удалось приостановить сеанс.",
+      "resumeError": "Не удалось возобновить сеанс.",
+      "stopError": "Не удалось сохранить сеанс.",
+      "cancelError": "Не удалось отменить сеанс.",
+      "staleProcess": "«{{name}}» больше недоступно. Выберите другое приложение.",
+      "sessionAria": "Статус сеанса встречи"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "Версия",
+          "description": "Текущая версия Listen"
+        },
+        "supportDevelopment": {
+          "title": "Поддержать разработку",
+          "description": "Помогите нам продолжать разрабатывать Listen",
+          "button": "Пожертвовать"
+        },
+        "sourceCode": {
+          "title": "Исходный код",
+          "description": "Посмотреть исходный код и внести вклад",
+          "button": "Открыть на GitHub"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "Бесплатное приложение с открытым исходным кодом для распознавания речи, полностью работающее офлайн.",
+            "details": "Listen построен на основе Handy. Спасибо cjpais и участникам проекта Handy за их превосходную работу."
+          },
+          "ggml": {
+            "details": "Локальное распознавание речи в Listen построено на transcribe.cpp и ggml. Спасибо за потрясающую работу Георги Герганову и участникам проекта."
+          }
+        }
+      }
+    }
   }
 }

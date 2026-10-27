@@ -908,14 +908,220 @@ async updateRecordingRetentionPeriod(period: string) : Promise<Result<null, stri
 }
 },
 /**
- * Checks if the Mac is a laptop by detecting battery presence
- * 
- * This uses pmset to check for battery information.
- * Returns true if a battery is detected (laptop), false otherwise (desktop)
+ * Stub implementation for non-macOS platforms
+ * Always returns false since laptop detection is macOS-specific
  */
 async isLaptop() : Promise<Result<boolean, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("is_laptop") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listListenMeetings() : Promise<Result<MeetingSummary[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_listen_meetings") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getListenMeeting(meetingId: number) : Promise<Result<MeetingDetail | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_listen_meeting", { meetingId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async searchListenMeetings(query: string) : Promise<Result<MeetingSummary[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("search_listen_meetings", { query }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async deleteListenMeeting(meetingId: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_listen_meeting", { meetingId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Set or clear the user scratchpad of a meeting (FR-5): `None` clears it.
+ * Unknown meeting ids surface as an explicit error string.
+ */
+async updateListenMeetingScratchpad(meetingId: number, scratchpad: string | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_listen_meeting_scratchpad", { meetingId, scratchpad }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Compare-and-swap summary write (FR-3). Returns false (nothing written)
+ * when the stored summary no longer equals `base`. Empty `sections`
+ * stores NULL; unknown meeting ids are an error.
+ */
+async updateListenMeetingSummary(meetingId: number, base: SummarySection[], sections: SummarySection[]) : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_listen_meeting_summary", { meetingId, base, sections }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listListenSpeakers() : Promise<Result<ContactEntry[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_listen_speakers") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async createListenSpeaker(name: string) : Promise<Result<number, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("create_listen_speaker", { name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async renameListenSpeaker(speakerId: number, name: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("rename_listen_speaker", { speakerId, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async deleteListenSpeaker(speakerId: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_listen_speaker", { speakerId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async connectListenClaudeDesktop() : Promise<Result<ClaudeConnectResult, ClaudeConnectError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("connect_listen_claude_desktop") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Force-closes Claude Desktop and starts it again so it reloads the freshly
+ * written MCP config. Closing the window only hides Claude (the tray keeps
+ * claude.exe alive), so a plain kill is required. The UI must ask for the
+ * user's confirmation first: the kill interrupts running conversations.
+ */
+async restartListenClaudeDesktop() : Promise<Result<ClaudeRestartResult, ClaudeRestartError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("restart_listen_claude_desktop") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listListenCaptureProcesses(kind: CaptureProcessKind) : Promise<Result<CaptureProcess[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_listen_capture_processes", { kind }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async startListenSession(mode: SessionMode, processId: number | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("start_listen_session", { mode, processId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async pauseListenSession() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("pause_listen_session") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async resumeListenSession() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("resume_listen_session") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async stopListenSession() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("stop_listen_session") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Cancel never fails: it tears the session down and discards the buffer
+ * (P6: safe on every exit path).
+ */
+async cancelListenSession() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_listen_session") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Authoritative session snapshot for UI initialization; afterwards the
+ * `ListenSessionStateEvent` keeps the UI in sync, so no session state is
+ * duplicated in the frontend.
+ */
+async getListenSessionState() : Promise<ListenSessionStateEvent> {
+    return await TAURI_INVOKE("get_listen_session_state");
+},
+/**
+ * Manual mic-gate toggle (the status overlay badge click): `true` drops the
+ * mic track from the mix, `false` resumes it. Only valid while a mixed
+ * (Meeting) session is live.
+ */
+async setListenMicGate(gated: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_listen_mic_gate", { gated }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Toggle the overlay between the compact Pill and the expanded transcript
+ * panel. The bottom edge stays anchored, so the window grows upward
+ * (design D2, FR-2/FR-8).
+ */
+async setListenStatusOverlayExpanded(expanded: boolean) : Promise<void> {
+    await TAURI_INVOKE("set_listen_status_overlay_expanded", { expanded });
+},
+async dismissMeetingPrompt(providerId: string, processId: number) : Promise<void> {
+    await TAURI_INVOKE("dismiss_meeting_prompt", { providerId, processId });
+},
+/**
+ * FR12: enable/disable automatic meeting detection. Persisted in the
+ * regular settings store; the monitor re-reads it every tick (≤3 s), so
+ * the toggle applies without a restart.
+ */
+async changeAutoDetectMeetingsSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_auto_detect_meetings_setting", { enabled }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -928,10 +1134,28 @@ async isLaptop() : Promise<Result<boolean, string>> {
 
 export const events = __makeEvents__<{
 historyUpdatePayload: HistoryUpdatePayload,
+listenLoopbackSilentEvent: ListenLoopbackSilentEvent,
+listenMicGateEvent: ListenMicGateEvent,
+listenSessionStateEvent: ListenSessionStateEvent,
+listenSpeakerActiveEvent: ListenSpeakerActiveEvent,
+listenTranscriptEvent: ListenTranscriptEvent,
+listenTranscriptFailed: ListenTranscriptFailed,
+meetingDetectedEvent: MeetingDetectedEvent,
+meetingEndedEvent: MeetingEndedEvent,
+streamCaptionEvent: StreamCaptionEvent,
 streamPhaseEvent: StreamPhaseEvent,
 streamTextEvent: StreamTextEvent
 }>({
 historyUpdatePayload: "history-update-payload",
+listenLoopbackSilentEvent: "listen-loopback-silent-event",
+listenMicGateEvent: "listen-mic-gate-event",
+listenSessionStateEvent: "listen-session-state-event",
+listenSpeakerActiveEvent: "listen-speaker-active-event",
+listenTranscriptEvent: "listen-transcript-event",
+listenTranscriptFailed: "listen-transcript-failed",
+meetingDetectedEvent: "meeting-detected-event",
+meetingEndedEvent: "meeting-ended-event",
+streamCaptionEvent: "stream-caption-event",
 streamPhaseEvent: "stream-phase-event",
 streamTextEvent: "stream-text-event"
 })
@@ -942,6 +1166,15 @@ streamTextEvent: "stream-text-event"
 
 /** user-defined types **/
 
+/**
+ * One action item derived by the AI agent from a meeting (Granola
+ * `action_items`).
+ */
+export type ActionItem = { task: string; assignee: string | null; status: ActionItemStatus }
+/**
+ * Completion state of one action item (Granola `action_items.status`).
+ */
+export type ActionItemStatus = "open" | "done"
 /**
  * The container-level `serde(default)` (backed by the `Default` impl below)
  * guarantees every field — including ones added in the future — falls back to
@@ -1004,12 +1237,101 @@ vad_backend?: VadBackend;
  * not gated on this — that follows model capability. Migrated from the old
  * `overlay_position` (position `none` → style `None`).
  */
-overlay_style?: OverlayStyle }
+overlay_style?: OverlayStyle; 
+/**
+ * FR12: poll meeting apps and prompt to transcribe via the status
+ * overlay. Off stops the monitor entirely (no prompts, no end hints);
+ * the Meeting picker filter is independent and always applies.
+ */
+auto_detect_meetings?: boolean }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
 export type AvailableAccelerators = { transcribe: string[]; ort: string[]; gpu_devices: GpuDeviceOption[] }
 export type BindingResponse = { success: boolean; binding: ShortcutBinding | null; error: string | null }
+/**
+ * One eligible capture target (FR-1): a visible application window the
+ * user can pick as the Meeting loopback source.
+ */
+export type CaptureProcess = { process_id: number; executable_name: string; window_title: string }
+/**
+ * Picker scope (FR8): Meeting lists only the conferencing apps a provider
+ * claims; Lecture/Dictation keep the full eligible list.
+ */
+export type CaptureProcessKind = "All" | "Meeting"
+/**
+ * Failure kinds the UI maps to localized recovery guidance (FR-16). No
+ * variant is returned after the config file has been modified.
+ */
+export type ClaudeConnectError = 
+/**
+ * The sibling MCP server binary is missing (incomplete install); the
+ * config was left untouched.
+ */
+{ kind: "missingServerExecutable"; detail: { exe_path: string } } | 
+/**
+ * Claude's config file is not a JSON object (or `mcpServers` is
+ * malformed); nothing was modified.
+ */
+{ kind: "invalidConfig"; detail: { config_path: string; message: string } } | 
+/**
+ * The config file could not be written.
+ */
+{ kind: "configWriteFailed"; detail: { config_path: string; message: string } } | 
+/**
+ * Environment failures with no better category.
+ */
+{ kind: "unexpected"; detail: { message: string } }
+/**
+ * Connection metadata for the UI (FR-16): where the entry was merged and
+ * which paths were wired, so feedback can show them and localize guidance.
+ */
+export type ClaudeConnectResult = { 
+/**
+ * Absolute path of claude_desktop_config.json that now holds the entry.
+ */
+configPath: string; 
+/**
+ * Absolute path of the MCP server executable wired into the config.
+ */
+serverExePath: string; 
+/**
+ * Absolute listen.db path passed to the MCP server via --db.
+ */
+dbPath: string }
+/**
+ * Failure kinds of the restart flow. Nothing is relaunched on `KillFailed`.
+ */
+export type ClaudeRestartError = 
+/**
+ * Running Claude processes could not be terminated (e.g. elevated).
+ */
+{ kind: "killFailed"; detail: { message: string } } | 
+/**
+ * Claude was closed but relaunching it failed; the user must open it
+ * manually.
+ */
+{ kind: "launchFailed"; detail: { message: string } } | 
+/**
+ * Automatic restart is only implemented for Windows.
+ */
+{ kind: "unsupported" }
+/**
+ * Outcome of the restart so the UI can report exactly what happened.
+ */
+export type ClaudeRestartResult = { 
+/**
+ * Whether a running Claude Desktop was found and terminated.
+ */
+killed: boolean; 
+/**
+ * Whether Claude Desktop was (re)launched afterwards.
+ */
+launched: boolean }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
+/**
+ * One directory entry as seen by the UI.
+ */
+export type ContactEntry = { id: number; name: string }
 export type CustomSounds = { start: boolean; stop: boolean }
 export type EngineType = 
 /**
@@ -1036,7 +1358,88 @@ export type KeyboardDiagnosticReport = { secure_input_enabled: boolean; culprit_
 key_down: number; key_up: number; flags_changed: number; mouse: number; duration_ms: number }
 export type KeyboardImplementation = "tauri" | "handy_keys"
 export type LLMPrompt = { id: string; name: string; prompt: string }
+/**
+ * Broadcast when the meeting app is audibly playing but its loopback track
+ * stays digitally silent (Teams call audio): the other participants are not
+ * being transcribed.
+ */
+export type ListenLoopbackSilentEvent = { process_id: number }
+/**
+ * Live mic-gate broadcast: whether the mic track is being dropped from the
+ * mix right now (meeting self-mute auto-suspension or a manual toggle).
+ * The status overlay mirrors this as the 🟢/🟡 mic badge.
+ */
+export type ListenMicGateEvent = { 
+/**
+ * True while mic audio is dropped at the mix entry (recording paused).
+ */
+gated: boolean; 
+/**
+ * True when `gated` was triggered by meeting self-mute detection;
+ * false for manual user toggles.
+ */
+auto_suspended: boolean }
+/**
+ * Session state broadcast to the status overlay webview and the main
+ * window; mirrors the shape of upstream `StreamPhaseEvent`.
+ */
+export type ListenSessionStateEvent = { state: SessionState; mode?: SessionMode | null; 
+/**
+ * Mic gate of a mixed (Meeting) session: `Some(true)` while mic audio
+ * is dropped from the mix (auto or manual), `Some(false)` while the
+ * mic records; `None` when the session has no gateable mic track.
+ */
+mic_gated?: boolean | null; 
+/**
+ * True when `mic_gated` came from meeting self-mute auto-suspension.
+ */
+mic_auto_suspended?: boolean | null }
+/**
+ * Live "who is talking right now" broadcast (FR-5 live view). Speaker
+ * attribution is decoupled from the transcript timeline, so the overlay
+ * tracks this event to label the live talker instead of receiving
+ * per-caption speaker stamps from the pipeline.
+ */
+export type ListenSpeakerActiveEvent = { 
+/**
+ * Currently unmuted participant (newest unmute wins); `None` when
+ * nobody is speaking — the UI hides the label.
+ */
+speaker?: string | null }
+/**
+ * Live transcript segment broadcast while a session records; the
+ * Meeting/Lecture UI shows these as they are recognized. Timestamps are
+ * absolute wall-clock epoch ms (the meeting's `started_at` plus the capture
+ * offset), matching what is persisted, so UIs render a real clock time.
+ */
+export type ListenTranscriptEvent = { meeting_id: number; start_ms: number; end_ms: number; text: string; speaker?: string | null }
+/**
+ * Segment transcription failure broadcast (design D4); the Meeting/Lecture
+ * UI shows the latest failure as an inline error strip instead of silence.
+ */
+export type ListenTranscriptFailed = { meeting_id: number; start_ms: number; end_ms: number; error: string }
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
+/**
+ * Detail payload for one meeting: metadata plus its segments on the
+ * capture timeline (P1), sorted by `start_ms` so both tracks interleave
+ * in speaking order. The Granola columns carry the user scratchpad and
+ * the AI-written summary/action items (null when absent or corrupted).
+ */
+export type MeetingDetail = { id: number; mode: string; title: string; started_at: number; ended_at: number | null; user_scratchpad: string | null; enhanced_summary: SummarySection[] | null; action_items: ActionItem[] | null; calendar_event_id: string | null; folder_id: number | null; segments: StoredSegment[] }
+/**
+ * A confirmed meeting was detected (every pipeline layer passed). The
+ * overlay prompt card and the Meetings picker listen for this.
+ */
+export type MeetingDetectedEvent = { provider_id: string; process_id: number; meeting_title: string; user_identity?: string | null }
+/**
+ * The debounced meeting on `process_id` ended (its windows left the
+ * meeting shape for two consecutive polls, or the process exited).
+ */
+export type MeetingEndedEvent = { provider_id: string; process_id: number; meeting_title: string }
+/**
+ * List/search row for the History module (FR-11): one finished session.
+ */
+export type MeetingSummary = { id: number; mode: string; title: string; started_at: number; ended_at: number | null; segment_count: number }
 export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }
 /**
@@ -1111,6 +1514,8 @@ uncovered_bindings: string[];
  * warning banner appears and explains why recording refused.
  */
 recorder_blocked: boolean }
+export type SessionMode = "meeting" | "lecture" | "dictation"
+export type SessionState = "idle" | "recording" | "paused" | "finalizing" | "done"
 /**
  * How the transcribe shortcut's key events drive a recording.
  */
@@ -1131,6 +1536,47 @@ export type ShortcutActivation =
 "hold_or_toggle"
 export type ShortcutBinding = { id: string; name: string; description: string; default_binding: string; current_binding: string }
 export type SoundTheme = "marimba" | "pop" | "custom"
+/**
+ * One stored segment as rendered in the detail view: display name resolved
+ * through the speakers table. `speaker_label` only carries historical
+ * joint labels from older builds; new rows always leave it NULL.
+ */
+export type StoredSegment = { id: number; speaker_name: string | null; speaker_label: string | null; start_ms: number; end_ms: number; text: string; chapter_title: string | null; is_overlapping: boolean }
+/**
+ * Per-line caption event pushed to UIs during a streaming transcription run.
+ * UIs can build a proper "逐句字幕" view by tracking `line_id`:
+ * 
+ * * `is_final == false` → live-updating caption line for `line_id`
+ * (rewrite `text` in place for the same id).
+ * * `is_final == true`  → the line is now stable. Commit it to the transcript
+ * and drop the tentative `line_id` entry so it no longer re-renders.
+ * 
+ * `start_ms` is the absolute wall-clock time (epoch ms) of the line, so the
+ * meeting UI renders a real clock time rather than an offset from start.
+ */
+export type StreamCaptionEvent = { 
+/**
+ * Stable identifier for the currently live line (see type docs above).
+ */
+line_id: number; 
+/**
+ * Speaker label, or empty string if attribution is not available.
+ */
+speaker: string; 
+/**
+ * Caption text for this line. Overwrites in place on the same `line_id`.
+ */
+text: string; 
+/**
+ * Absolute wall-clock epoch ms of this line. UIs format it as a local
+ * clock time.
+ */
+start_ms: number; 
+/**
+ * When true this line is stable; when false it is the currently live
+ * rewriting line.
+ */
+is_final: boolean }
 /**
  * Phase of the streaming overlay card, emitted to drive its UI state.
  */
@@ -1163,6 +1609,11 @@ export type StreamTextEvent = { committed: string; tentative: string }
  * Semantic kind of "working" phase, used to localize the spinner label.
  */
 export type StreamWorkKind = "transcribing" | "polishing"
+/**
+ * One structured section of the AI-generated enhanced summary, written
+ * back through the MCP server (Granola `enhanced_summary` chapters).
+ */
+export type SummarySection = { title: string; content: string }
 /**
  * UI appearance mode. `System` follows the OS `prefers-color-scheme`; `Light`
  * and `Dark` force one of the two palettes Handy already ships.

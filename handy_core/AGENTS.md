@@ -1,3 +1,8 @@
+---
+alwaysApply: false
+description: 
+---
+
 # AGENTS.md
 
 This file provides guidance to AI coding assistants working with code in this repository.

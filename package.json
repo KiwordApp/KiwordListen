@@ -1,0 +1,14 @@
+{
+  "name": "kiword-listen",
+  "private": true,
+  "workspaces": {
+    "packages": [
+      "handy_core"
+    ]
+  },
+  "scripts": {
+    "dev": "cd handy_core && bun run dev",
+    "tauri": "cd handy_core && bun run tauri",
+    "mcp:sync": "cd handy_core && bun run mcp:sync"
+  }
+}

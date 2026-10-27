@@ -2,7 +2,7 @@
 
 ## 核心定位
 
-- 基于 Handy 的离线转写应用，扩展家长任务管理业务
+- 基于 Handy 的本地 AI 听觉智能应用（kiword Listen），面向会议/讲座/听写场景
 - 三层架构：handy_core（上游核心）/ adapters（桥接，规划中）/ Listen（业务）
 
 目录结构
@@ -27,7 +27,7 @@
 
 ## 数据流
 
-- 语音 → handy_core 录音与转写 → adapters 转换（规划中） → Listen 任务提取与存储
+- 语音 → adapters 采集（麦克风 + 进程 loopback 双轨，规划中）→ handy_core 转写与后处理（复用）→ Listen 会议/听写结构化与存储
 
 ## 编码简洁性原则（借鉴 Ponytail，"懒人资深开发者"模式）
 

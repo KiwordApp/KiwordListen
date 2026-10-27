@@ -1,0 +1,946 @@
+// Windows UI Automation implementation of `MeetingObserver`.
+//
+// Listens to the accessibility tree of the meeting window (Microsoft Teams
+// first, per design.md §6.4: one target app end-to-end before widening) and
+// reports speaker activity as `SpeakerEvent`s. Per FR-4 this is a pure UIA
+// resolver: only names the meeting app itself exposes are trusted — no voice
+// matching, no name guessing.
+//
+// Channels wired (docs/tech/speacker_resolver_pipeline.md §4-5):
+// - `UIA_LiveRegionChangedEventId`: Teams announces "Alex Smith is speaking"
+//   live regions from the floating call bar.
+// - `UIA_AriaPropertiesPropertyId` changes: alternative announce channel on
+//   some Teams builds.
+// - Gallery-tile polling: Teams exposes each participant as a MenuItem (the
+//   local user's tile may be an Image) whose name reads "John Chen, video is
+//   on, Unmuted, ..." or, on current builds, "John Chen, Has control of
+//   production tools, ...". The announce channels stay silent in
+//   content-share layouts, so the worker polls the tiles and emits
+//   unmuted/muted transitions as speaker events.
+
+use core::ffi::c_void;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+use windows::core::{implement, Ref};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, IAgileObject,
+    IAgileObject_Impl, SAFEARRAY,
+};
+use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
+use windows::Win32::System::Variant::{VT_I4, VARIANT};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationEventHandler,
+    IUIAutomationEventHandler_Impl, IUIAutomationPropertyChangedEventHandler,
+    IUIAutomationPropertyChangedEventHandler_Impl, TreeScope, TreeScope_Children,
+    TreeScope_Descendants, TreeScope_Subtree, UIA_AriaPropertiesPropertyId,
+    UIA_ControlTypePropertyId, UIA_EVENT_ID, UIA_ImageControlTypeId, UIA_LiveRegionChangedEventId, UIA_MenuItemControlTypeId,
+    UIA_ProcessIdPropertyId, UIA_PROPERTY_ID, UIA_TextControlTypeId,
+};
+
+use super::{MeetingObserver, SpeakerEvent};
+use std::collections::HashMap;
+
+/// How often the observer worker checks whether the session dropped the event
+/// channel; bounds worker shutdown latency.
+const OBSERVER_POLL_MS: u64 = 500;
+
+/// How often the worker polls the gallery tiles for participant state.
+/// Mic state is the only per-participant signal Teams exposes in share
+/// layouts; short polls tighten both the detection latency and the
+/// backdating window of [`roster_transitions`].
+const ROSTER_POLL_MS: u64 = 2000;
+
+/// How often the worker re-runs window discovery while no participant tile
+/// has ever been seen. A listen session typically starts on the pre-join
+/// screen or the Teams main window (both tile-less); the real meeting window
+/// only appears after the user joins, so observation must re-bind to it.
+const WINDOW_RESCAN_MS: u64 = 10_000;
+
+/// Shared state behind the two COM callback interfaces.
+struct HandlerShared {
+    tx: mpsc::Sender<SpeakerEvent>,
+    /// Monotonic origin for `SpeakerEvent::timestamp_ms`. The audio path and
+    /// the observer are both started by the session at the same instant, so
+    /// "ms since observe() started" matches the segment timeline (P1).
+    t0: Instant,
+}
+
+#[implement(
+    IUIAutomationEventHandler,
+    IUIAutomationPropertyChangedEventHandler,
+    IAgileObject
+)]
+struct UiaEventHandler {
+    shared: Arc<HandlerShared>,
+}
+
+// Marker interface: no methods to implement, but the macro still requires the
+// (empty) `_Impl` impl to build the vtable.
+impl IAgileObject_Impl for UiaEventHandler_Impl {}
+
+impl UiaEventHandler_Impl {
+    /// Common body for both callback flavors: read the element's name and
+    /// forward a `SpeakerEvent` when it matches the Teams announce patterns.
+    fn report(&self, sender: Ref<'_, IUIAutomationElement>) {
+        // Runs on a UIA worker thread (never inside the tokio runtime), so
+        // blocking_send is safe. A closed channel means the session ended;
+        // the worker polls the same condition and shuts down.
+        let Ok(element) = sender.ok() else {
+            return;
+        };
+        let Ok(name) = (unsafe { element.CurrentName() }) else {
+            return;
+        };
+        let text = name.to_string();
+        let Some((speaker_name, is_speaking)) = parse_speaker_text(&text) else {
+            // Diagnostic breadcrumbs: seeing raw texts here tells us what the
+            // Teams build actually announces when speaker events stay missing.
+            log::debug!("UIA event text did not match announce patterns: {text:?}");
+            return;
+        };
+        log::info!(
+            "UIA speaker event: {speaker_name} {}",
+            if is_speaking { "started speaking" } else { "stopped speaking" }
+        );
+        let _ = self.shared.tx.blocking_send(SpeakerEvent {
+            timestamp_ms: self.shared.t0.elapsed().as_millis() as u64,
+            speaker_name,
+            is_speaking,
+            // Announce channels never know about the self tile.
+            is_self: false,
+        });
+    }
+}
+
+impl IUIAutomationEventHandler_Impl for UiaEventHandler_Impl {
+    fn HandleAutomationEvent(
+        &self,
+        sender: Ref<'_, IUIAutomationElement>,
+        _eventid: UIA_EVENT_ID,
+    ) -> windows::core::Result<()> {
+        self.report(sender);
+        Ok(())
+    }
+}
+
+impl IUIAutomationPropertyChangedEventHandler_Impl for UiaEventHandler_Impl {
+    fn HandlePropertyChangedEvent(
+        &self,
+        sender: Ref<'_, IUIAutomationElement>,
+        _propertyid: UIA_PROPERTY_ID,
+        _newvalue: &VARIANT,
+    ) -> windows::core::Result<()> {
+        self.report(sender);
+        Ok(())
+    }
+}
+
+/// Announce suffix patterns per locale, longest variants first so e.g.
+/// "已停止发言" is not left partially stripped as "… 已". The English
+/// patterns keep their leading space; Chinese has no separator between the
+/// name and the suffix. `bool` = is_speaking.
+const SPEAKER_SUFFIXES: &[(&[&str], bool)] = &[
+    (&[" is speaking"], true),
+    (&[" stopped speaking"], false),
+    (&["正在发言", "正在说话"], true),
+    (
+        &[
+            "已停止发言",
+            "停止了发言",
+            "已停止说话",
+            "停止了说话",
+            "停止发言",
+            "停止说话",
+        ],
+        false,
+    ),
+];
+
+/// Extract `(speaker, is_speaking)` from a Teams live-region text.
+///
+/// English patterns: "Alex Smith is speaking" / "Alex Smith stopped
+/// speaking". Chinese (zh-CN) patterns: "张三 正在发言" / "张三 已停止发言".
+fn parse_speaker_text(text: &str) -> Option<(String, bool)> {
+    let trimmed = text.trim();
+    for (suffixes, is_speaking) in SPEAKER_SUFFIXES {
+        for suffix in *suffixes {
+            if let Some(name) = trimmed.strip_suffix(suffix) {
+                let name = name.trim();
+                if !name.is_empty() {
+                    return Some((name.to_string(), *is_speaking));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Gallery-tile metadata tokens proving a MenuItem/Image name is a roster
+/// tile rather than an unrelated menu entry. Matched case-insensitively
+/// against comma-separated segments; zh-CN variants mirror the English ones.
+///
+/// Real Teams tile names observed in the wild:
+/// - "John Chen, video is on, Unmuted" (legacy builds)
+/// - "David Zhuang, Has control of production tools, Context menu is
+///   available" (current builds: an unmuted tile carries no mic token at all)
+/// - "Jazz Zhang, Has control of production tools, muted, Context menu is
+///   available" (only muted tiles name their mic state)
+/// - self tile: "Myself video, Kevin Cheng, ..., Muted, Has context menu"
+const TILE_METADATA_TOKENS: &[&str] = &[
+    "video is on",
+    "video is off",
+    "unmuted",
+    "muted",
+    // Odd but confirmed phrasing Teams leaks into tile accessibility names.
+    "has control of production tools",
+    "视频已打开",
+    "视频已关闭",
+    "已取消静音",
+    "已静音",
+];
+
+/// Extract `(participant, mic_open, is_self)` from a Teams gallery-tile
+/// name.
+///
+/// The display name is the first comma-separated segment (after the optional
+/// "Myself video" prefix on the local user's tile — `is_self` reports whether
+/// that prefix was present). A tile is accepted only when a later segment
+/// hits a [`TILE_METADATA_TOKENS`] entry, so unrelated menu items cannot leak
+/// in as participants.
+///
+/// `mic_open` semantics: Teams only labels tiles explicitly
+/// ("Unmuted"/"muted") and current builds mark only the muted ones, so a
+/// roster tile without any mic token counts as open. Note mic open is *not*
+/// speech: [`roster_transitions`] only treats a muted -> open transition as
+/// the start of a speaking span.
+fn parse_tile_speaker(text: &str) -> Option<(String, bool, bool)> {
+    let mut tokens: Vec<&str> = text.trim().split(", ").collect();
+    let mut is_self = false;
+    if let Some(first) = tokens.first() {
+        if first.eq_ignore_ascii_case("myself video") {
+            is_self = true;
+            tokens.remove(0);
+        }
+    }
+    // The display name is always the first segment; every later segment is
+    // Teams metadata (mic/camera state, "Has control of production tools",
+    // "Context menu", ...). (A display name containing ", " would be
+    // truncated — accepted tradeoff, it is how Teams itself delimits tile
+    // metadata.)
+    let name = tokens.first()?.trim().to_string();
+    let mut is_speaking = true;
+    let mut saw_metadata = false;
+    for token in tokens.iter().skip(1) {
+        let lower = token.trim().to_lowercase();
+        if TILE_METADATA_TOKENS.contains(&lower.as_str()) {
+            saw_metadata = true;
+        }
+        match lower.as_str() {
+            "muted" | "已静音" => is_speaking = false,
+            "unmuted" | "已取消静音" => is_speaking = true,
+            _ => {}
+        }
+    }
+    if !saw_metadata || name.is_empty() {
+        return None;
+    }
+    Some((name, is_speaking, is_self))
+}
+
+/// Scan the meeting window subtree for gallery-tile participants, deduped by
+/// display name (gallery and spotlight views duplicate tiles). Participant
+/// tiles are MenuItems, except the local user's own tile which some Teams
+/// builds expose as an Image ("Myself video, ..."). Each entry is
+/// `(name, mic_open, is_self)`.
+unsafe fn scan_tile_roster(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+) -> Result<Vec<(String, bool, bool)>> {
+    let menu_cond = automation
+        .CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_MenuItemControlTypeId.0),
+        )
+        .map_err(|e| anyhow!("CreatePropertyCondition(ControlType) failed: {e}"))?;
+    let image_cond = automation
+        .CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ImageControlTypeId.0),
+        )
+        .map_err(|e| anyhow!("CreatePropertyCondition(ControlType) failed: {e}"))?;
+    let tiles = automation
+        .CreateOrCondition(&menu_cond, &image_cond)
+        .map_err(|e| anyhow!("CreateOrCondition(MenuItem, Image) failed: {e}"))?;
+    let matches = root
+        .FindAll(TreeScope_Descendants, &tiles)
+        .map_err(|e| anyhow!("FindAll(MenuItem) failed: {e}"))?;
+    let mut roster: Vec<(String, bool, bool)> = Vec::new();
+    for i in 0..matches.Length().unwrap_or(0) {
+        let Ok(item) = matches.GetElement(i) else {
+            continue;
+        };
+        let Ok(name) = item.CurrentName() else {
+            continue;
+        };
+        if let Some((speaker, speaking, is_self)) = parse_tile_speaker(&name.to_string()) {
+            match roster.iter_mut().find(|(known, _, _)| known == &speaker) {
+                Some((_, known_speaking, known_self)) => {
+                    *known_speaking |= speaking;
+                    *known_self |= is_self;
+                }
+                None => roster.push((speaker, speaking, is_self)),
+            }
+        }
+    }
+    Ok(roster)
+}
+
+/// Poll the gallery tiles once and emit `SpeakerEvent`s for mic-state
+/// transitions since the previous poll. Returns how many participant tiles
+/// the scan saw (0 also covers scan failures) — the worker uses that as the
+/// "the gallery moved elsewhere" re-bind signal.
+fn emit_roster_transitions(
+    reg: &UiaRegistration,
+    tx: &mpsc::Sender<SpeakerEvent>,
+    t0: Instant,
+    prev_open: &mut HashMap<String, (bool, bool)>,
+) -> usize {
+    let roster = unsafe { scan_tile_roster(&reg.automation, &reg.element) };
+    let Ok(roster) = roster else {
+        return 0;
+    };
+    // Steady-state breadcrumb: without this, "no speaker names" reports
+    // cannot distinguish an empty scan from a zero-transition roster.
+    if !roster.is_empty() {
+        let listed = roster
+            .iter()
+            .map(|(name, open, is_self)| {
+                let state = if *open { "open" } else { "muted" };
+                if *is_self {
+                    format!("{name}=self,{state}")
+                } else {
+                    format!("{name}={state}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::debug!("UIA roster poll: {listed}");
+    }
+    let now_ms = t0.elapsed().as_millis() as u64;
+    for event in roster_transitions(&roster, prev_open, now_ms) {
+        log::info!(
+            "UIA tile event: {} {}",
+            event.speaker_name,
+            if event.is_speaking { "unmuted" } else { "muted or left" }
+        );
+        let _ = tx.blocking_send(event);
+    }
+    roster.len()
+}
+
+/// Pure mic-transition diff (unit-testable). `roster` entries are
+/// `(name, mic_open, is_self)`; `prev_open` maps name -> `(mic_open,
+/// is_self)` from the previous poll, updated in place.
+///
+/// A span may open on a muted -> open transition and on the first sighting
+/// of an open mic: new Teams labels only muted tiles, so most participants
+/// are born "open" and a meeting without any mute toggle would otherwise
+/// never produce a single event — every segment would fall back to Unknown
+/// Speaker. Open events are backdated by one poll interval: the state
+/// actually arose somewhere inside `(last_poll, now]`. The open span is a
+/// candidate, not proof of speech; later transitions and leaves refine
+/// attribution. Close events (muted, or tile left) use the poll time —
+/// trailing silence wrongly attributed is far less harmful than clipping
+/// the span start.
+fn roster_transitions(
+    roster: &[(String, bool, bool)],
+    prev_open: &mut HashMap<String, (bool, bool)>,
+    now_ms: u64,
+) -> Vec<SpeakerEvent> {
+    let started_at = now_ms.saturating_sub(ROSTER_POLL_MS);
+    let mut events = Vec::new();
+    for (name, open, is_self) in roster {
+        match prev_open.get(name) {
+            // First sighting of an open mic: open a backdated span.
+            None if *open => events.push(SpeakerEvent {
+                timestamp_ms: started_at,
+                speaker_name: name.clone(),
+                is_speaking: true,
+                is_self: *is_self,
+            }),
+            Some(&(false, _)) if *open => events.push(SpeakerEvent {
+                timestamp_ms: started_at,
+                speaker_name: name.clone(),
+                is_speaking: true,
+                is_self: *is_self,
+            }),
+            Some(&(true, _)) if !*open => events.push(SpeakerEvent {
+                timestamp_ms: now_ms,
+                speaker_name: name.clone(),
+                is_speaking: false,
+                is_self: *is_self,
+            }),
+            _ => {}
+        }
+        prev_open.insert(name.clone(), (*open, *is_self));
+    }
+    for (name, &(open, is_self)) in prev_open.iter() {
+        if open && !roster.iter().any(|(known, _, _)| known == name) {
+            events.push(SpeakerEvent {
+                timestamp_ms: now_ms,
+                speaker_name: name.clone(),
+                is_speaking: false,
+                is_self,
+            });
+        }
+    }
+    prev_open.retain(|name, _| roster.iter().any(|(known, _, _)| known == name));
+    events
+}
+
+/// Registration state kept alive for the whole observe session so the
+/// handlers stay referenced and can be removed on shutdown.
+struct UiaRegistration {
+    automation: IUIAutomation,
+    element: IUIAutomationElement,
+    event_handler: IUIAutomationEventHandler,
+    prop_handler: IUIAutomationPropertyChangedEventHandler,
+    prop_registered: bool,
+}
+
+/// Runs on a dedicated OS thread: COM setup, meeting window lookup, handler
+/// registration, then waits until the session drops the event receiver.
+/// Sends exactly one message on `ready_tx`: `Ok(())` once observation is
+/// live, or `Err` on any setup failure.
+unsafe fn observe_worker(
+    process_id: u32,
+    tx: mpsc::Sender<SpeakerEvent>,
+    t0: Instant,
+    ready_tx: tokio::sync::oneshot::Sender<Result<()>>,
+) {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+    match register_observation(process_id, tx.clone(), t0) {
+        Ok(mut reg) => {
+            let _ = ready_tx.send(Ok(()));
+            // Stay registered until the session drops its event receiver.
+            // The announce channels stay silent in many layouts, so poll the
+            // gallery tiles meanwhile and emit unmuted/muted transitions.
+            // Seeding the deadline with one full interval makes the first
+            // poll fire immediately.
+            let mut last_roster_poll = Instant::now() - Duration::from_millis(ROSTER_POLL_MS);
+            let mut last_window_rescan = Instant::now();
+            let mut prev_open: HashMap<String, (bool, bool)> = HashMap::new();
+            while !tx.is_closed() {
+                std::thread::sleep(Duration::from_millis(OBSERVER_POLL_MS));
+                if last_roster_poll.elapsed() < Duration::from_millis(ROSTER_POLL_MS) {
+                    continue;
+                }
+                last_roster_poll = Instant::now();
+                let tiles = emit_roster_transitions(&reg, &tx, t0, &mut prev_open);
+                // Two re-bind triggers, both throttled: (a) the session may
+                // start on a tile-less window (pre-join screen or the Teams
+                // main window) before the meeting window exists; (b) once
+                // bound, the bound window loses its tiles when Teams moves
+                // the gallery into a different window (e.g. the compact
+                // floating window Teams pops up while content is shared).
+                // Either way a zero-tile poll means discovery must re-run so
+                // observation follows the gallery's current window.
+                if last_window_rescan.elapsed() < Duration::from_millis(WINDOW_RESCAN_MS)
+                    || tiles > 0
+                {
+                    continue;
+                }
+                last_window_rescan = Instant::now();
+                match find_process_element(&reg.automation, process_id) {
+                    Ok(element) if !same_element(&element, &reg.element) => {
+                        // Register the new window first; only on success
+                        // drop the old handlers (failed migration keeps the
+                        // current registration intact).
+                        match register_on_element(&reg.automation, &element, process_id, tx.clone(), t0) {
+                            Ok(new_reg) => {
+                                log::info!("UIA re-bound observation to the meeting window");
+                                unregister_observation(&reg);
+                                reg = new_reg;
+                                // Fresh window: seed a new tile baseline.
+                                prev_open.clear();
+                            }
+                            Err(e) => log::warn!("UIA window re-bind failed: {e:#}"),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::debug!("UIA window rescan failed: {e:#}"),
+                }
+            }
+            unregister_observation(&reg);
+        }
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+        }
+    }
+}
+
+unsafe fn register_observation(
+    process_id: u32,
+    tx: mpsc::Sender<SpeakerEvent>,
+    t0: Instant,
+) -> Result<UiaRegistration> {
+    let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        .map_err(|e| anyhow!("CoCreateInstance(CUIAutomation) failed: {e}"))?;
+    let element = find_process_element(&automation, process_id)?;
+    register_on_element(&automation, &element, process_id, tx, t0)
+}
+
+/// Register the announce handlers on an already-located window element.
+/// Split from [`register_observation`] so the worker can re-bind to the
+/// meeting window when it appears after the session started.
+unsafe fn register_on_element(
+    automation: &IUIAutomation,
+    element: &IUIAutomationElement,
+    process_id: u32,
+    tx: mpsc::Sender<SpeakerEvent>,
+    t0: Instant,
+) -> Result<UiaRegistration> {
+    let window_name = element
+        .CurrentName()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| "<unnamed>".into());
+    log::info!("UIA observing process {process_id} window {window_name:?}");
+
+    let shared = Arc::new(HandlerShared { tx, t0 });
+    let event_handler: IUIAutomationEventHandler = UiaEventHandler {
+        shared: shared.clone(),
+    }
+    .into();
+    let prop_handler: IUIAutomationPropertyChangedEventHandler = UiaEventHandler { shared }.into();
+
+    automation
+        .AddAutomationEventHandler(
+            UIA_LiveRegionChangedEventId,
+            element,
+            TreeScope_Subtree,
+            None,
+            &event_handler,
+        )
+        .map_err(|e| anyhow!("AddAutomationEventHandler(LiveRegionChanged) failed: {e}"))?;
+
+    // Property-change is best effort: the live region channel is the primary
+    // signal and some Teams builds never touch ARIA properties.
+    let prop_registered = match property_array(&[UIA_AriaPropertiesPropertyId]) {
+        Ok(props) => {
+            let ok = automation
+                .AddPropertyChangedEventHandler(
+                    element,
+                    TreeScope_Subtree,
+                    None,
+                    &prop_handler,
+                    props,
+                )
+                .is_ok();
+            let _ = SafeArrayDestroy(props);
+            ok
+        }
+        Err(_) => false,
+    };
+    log::info!(
+        "UIA channels registered on process {process_id}: LiveRegionChanged=yes, \
+         AriaProperties={}",
+        if prop_registered { "yes" } else { "no" }
+    );
+
+    Ok(UiaRegistration {
+        automation: automation.clone(),
+        element: element.clone(),
+        event_handler,
+        prop_handler,
+        prop_registered,
+    })
+}
+
+/// Remove the announce handlers of a previous registration.
+unsafe fn unregister_observation(reg: &UiaRegistration) {
+    let _ = reg.automation.RemoveAutomationEventHandler(
+        UIA_LiveRegionChangedEventId,
+        &reg.element,
+        &reg.event_handler,
+    );
+    if reg.prop_registered {
+        let _ = reg
+            .automation
+            .RemovePropertyChangedEventHandler(&reg.element, &reg.prop_handler);
+    }
+}
+
+/// Whether two UIA elements point at the same window. Prefers the stable
+/// native window handle; WebView2 hosts do not always expose one, so the
+/// accessible name is the fallback.
+fn same_element(a: &IUIAutomationElement, b: &IUIAutomationElement) -> bool {
+    let handle = |el: &IUIAutomationElement| unsafe { el.CurrentNativeWindowHandle() }.ok();
+    if let (Some(x), Some(y)) = (handle(a), handle(b)) {
+        return x == y;
+    }
+    let name =
+        |el: &IUIAutomationElement| unsafe { el.CurrentName() }.ok().map(|n| n.to_string());
+    match (name(a), name(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Build the VT_I4 SAFEARRAY of property ids that
+/// `IUIAutomation::AddPropertyChangedEventHandler` expects. The caller owns
+/// the returned array and must `SafeArrayDestroy` it.
+unsafe fn property_array(ids: &[UIA_PROPERTY_ID]) -> Result<*mut SAFEARRAY> {
+    let psa = SafeArrayCreateVector(VT_I4, 0, ids.len() as u32);
+    if psa.is_null() {
+        bail!("SafeArrayCreateVector failed");
+    }
+    for (i, id) in ids.iter().enumerate() {
+        let index = i as i32;
+        let value = id.0;
+        let hr = SafeArrayPutElement(psa, &index, &value as *const i32 as *const c_void);
+        if hr.is_err() {
+            let _ = SafeArrayDestroy(psa);
+            bail!("SafeArrayPutElement failed: {hr:?}");
+        }
+    }
+    Ok(psa)
+}
+
+/// Locate the top-level window of the meeting process in the UIA tree.
+unsafe fn find_process_element(
+    automation: &IUIAutomation,
+    process_id: u32,
+) -> Result<IUIAutomationElement> {
+    let root = automation
+        .GetRootElement()
+        .map_err(|e| anyhow!("GetRootElement failed: {e}"))?;
+    let by_pid = automation
+        .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(process_id as i32))
+        .map_err(|e| anyhow!("CreatePropertyCondition(ProcessId) failed: {e}"))?;
+    // A process can own several top-level windows (Teams: meeting window +
+    // main window + Calendar + sharing bar) and neither Z-order nor raw
+    // subtree size identifies the meeting (the Calendar window can dwarf a
+    // compact meeting view). Pick the window that actually hosts gallery
+    // tiles; fall back to the largest subtree when none parses any tile.
+    let true_cond = automation
+        .CreateTrueCondition()
+        .map_err(|e| anyhow!("CreateTrueCondition failed: {e}"))?;
+    // Top-level windows are children of the desktop root; descendants is the
+    // slower fallback for apps that host their window deeper (e.g. WebView2).
+    let mut candidates: Vec<IUIAutomationElement> = Vec::new();
+    let collect = |scope: TreeScope, out: &mut Vec<IUIAutomationElement>| {
+        if let Ok(arr) = root.FindAll(scope, &by_pid) {
+            for i in 0..arr.Length().unwrap_or(0) {
+                if let Ok(el) = arr.GetElement(i) {
+                    out.push(el);
+                }
+            }
+        }
+    };
+    collect(TreeScope_Children, &mut candidates);
+    if candidates.is_empty() {
+        collect(TreeScope_Descendants, &mut candidates);
+    }
+    if candidates.is_empty() {
+        bail!("no window for process {process_id} found in the UIA tree");
+    }
+
+    let mut best: Option<(i32, i32, IUIAutomationElement)> = None;
+    for (i, el) in candidates.into_iter().enumerate() {
+        let name = el
+            .CurrentName()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|_| "<unnamed>".into());
+        let descendants = el
+            .FindAll(TreeScope_Descendants, &true_cond)
+            .and_then(|found| found.Length())
+            .unwrap_or(0);
+        let tiles = unsafe { scan_tile_roster(automation, &el) }
+            .map(|roster| roster.len() as i32)
+            .unwrap_or(0);
+        log::debug!(
+            "UIA window candidate {i} for pid {process_id}: {name:?} descendants={descendants} tiles={tiles}"
+        );
+        if best.as_ref().map_or(true, |(bt, bd, _)| {
+            tiles > *bt || (tiles == *bt && descendants > *bd)
+        }) {
+            best = Some((tiles, descendants, el));
+        }
+    }
+    best.map(|(_, _, el)| el)
+        .ok_or_else(|| anyhow!("no suitable window for process {process_id} found"))
+}
+
+/// Synchronous roster query; runs on a blocking thread because the caller is
+/// async and the current thread may not be COM-initialized.
+unsafe fn query_participants_sync(process_id: u32) -> Result<Vec<String>> {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        .map_err(|e| anyhow!("CoCreateInstance(CUIAutomation) failed: {e}"))?;
+    let element = find_process_element(&automation, process_id)?;
+    let text_only = automation
+        .CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_TextControlTypeId.0),
+        )
+        .map_err(|e| anyhow!("CreatePropertyCondition(ControlType) failed: {e}"))?;
+    let matches = element
+        .FindAll(TreeScope_Descendants, &text_only)
+        .map_err(|e| anyhow!("FindAll(Text) failed: {e}"))?;
+
+    // V1 roster heuristic: announcing speakers from live-region texts plus
+    // currently unmuted gallery tiles (per-app panel parsing per design.md
+    // §6.4).
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..matches.Length().unwrap_or(0) {
+        let Ok(item) = matches.GetElement(i) else {
+            continue;
+        };
+        let Ok(name) = item.CurrentName() else {
+            continue;
+        };
+        if let Some((speaker, true)) = parse_speaker_text(&name.to_string()) {
+            if !names.contains(&speaker) {
+                names.push(speaker);
+            }
+        }
+    }
+    for (name, speaking, _) in unsafe { scan_tile_roster(&automation, &element) }? {
+        if speaking && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// UIA-based [`MeetingObserver`] for Windows.
+pub struct WinUiaObserver;
+
+impl WinUiaObserver {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl MeetingObserver for WinUiaObserver {
+    async fn observe(
+        &self,
+        process_id: u32,
+        event_tx: mpsc::Sender<SpeakerEvent>,
+    ) -> Result<()> {
+        // Ready handshake mirrors the loopback adapter: observe() only
+        // resolves once observation is live (or setup failed), then keeps
+        // running until the session drops `event_tx`, which makes it usable
+        // as the shutdown wait on the session side.
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let t0 = Instant::now();
+
+        let worker = std::thread::Builder::new()
+            .name("listen-uia-observer".into())
+            .spawn(move || unsafe { observe_worker(process_id, event_tx, t0, ready_tx) })
+            .map_err(|e| anyhow!("failed to spawn UIA observer worker: {e}"))?;
+
+        ready_rx
+            .await
+            .map_err(|_| anyhow!("UIA observer worker died before observation started"))??;
+
+        let _ = tokio::task::spawn_blocking(move || worker.join()).await;
+        Ok(())
+    }
+
+    async fn query_visible_participants(&self, process_id: u32) -> Result<Vec<String>> {
+        tokio::task::spawn_blocking(move || unsafe { query_participants_sync(process_id) })
+            .await
+            .map_err(|e| anyhow!("UIA roster query panicked: {e}"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_speaking_suffix() {
+        assert_eq!(
+            parse_speaker_text("Alex Smith is speaking"),
+            Some(("Alex Smith".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn parses_stopped_suffix() {
+        assert_eq!(
+            parse_speaker_text("  Alex Smith stopped speaking "),
+            Some(("Alex Smith".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn parses_chinese_speaking_suffixes() {
+        assert_eq!(
+            parse_speaker_text("张三 正在发言"),
+            Some(("张三".to_string(), true))
+        );
+        assert_eq!(
+            parse_speaker_text("李四正在说话"),
+            Some(("李四".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn parses_gallery_tile() {
+        assert_eq!(
+            parse_tile_speaker("John Chen, video is on, Unmuted"),
+            Some(("John Chen".to_string(), true, false))
+        );
+        assert_eq!(
+            parse_tile_speaker("John Chen, video is off, Muted"),
+            Some(("John Chen".to_string(), false, false))
+        );
+    }
+
+    #[test]
+    fn parses_current_teams_tiles_without_mic_token() {
+        // Real names dumped from a live Teams meeting: unmuted remote tiles
+        // carry no mic token at all, only muted tiles name their state.
+        assert_eq!(
+            parse_tile_speaker(
+                "David Zhuang, Has control of production tools, Context menu is available"
+            ),
+            Some(("David Zhuang".to_string(), true, false))
+        );
+        assert_eq!(
+            parse_tile_speaker(
+                "Jazz Zhang, Has control of production tools, muted, Context menu is available"
+            ),
+            Some(("Jazz Zhang".to_string(), false, false))
+        );
+    }
+
+    #[test]
+    fn parses_self_gallery_tile() {
+        assert_eq!(
+            parse_tile_speaker("Myself video, Kevin Cheng, Unmuted, video is on"),
+            Some(("Kevin Cheng".to_string(), true, true))
+        );
+        assert_eq!(
+            parse_tile_speaker(
+                "Myself video, Kevin Cheng, Has control of production tools, Muted, Has context menu"
+            ),
+            Some(("Kevin Cheng".to_string(), false, true))
+        );
+    }
+
+    #[test]
+    fn drops_metadata_segments_after_name() {
+        assert_eq!(
+            parse_tile_speaker("Kevin Cheng, Has control of production tools, Unmuted"),
+            Some(("Kevin Cheng".to_string(), true, false))
+        );
+    }
+
+    #[test]
+    fn rejects_tile_without_state_tokens() {
+        assert_eq!(parse_tile_speaker("John Chen"), None);
+        assert_eq!(parse_tile_speaker("Unmute mic (Ctrl+Shift+M)"), None);
+    }
+
+    // --- roster_transitions ---
+
+    fn roster(entries: &[(&str, bool)]) -> Vec<(String, bool, bool)> {
+        entries
+            .iter()
+            .map(|(name, open)| (name.to_string(), *open, false))
+            .collect()
+    }
+
+    fn event(name: &str, speaking: bool, at: u64) -> SpeakerEvent {
+        SpeakerEvent {
+            timestamp_ms: at,
+            speaker_name: name.to_string(),
+            is_speaking: speaking,
+            is_self: false,
+        }
+    }
+
+    #[test]
+    fn first_sighting_opens_backdated_span() {
+        // New Teams labels only muted tiles, so an open mic on the first
+        // poll must still open a (backdated) span; a muted tile stays
+        // baseline-only.
+        let mut prev = HashMap::new();
+        let events = roster_transitions(&roster(&[("Kevin", true), ("Jazz", false)]), &mut prev, 5_000);
+        assert_eq!(events, vec![event("Kevin", true, 5_000 - ROSTER_POLL_MS)]);
+        assert_eq!(prev.get("Kevin"), Some(&(true, false)));
+        assert_eq!(prev.get("Jazz"), Some(&(false, false)));
+    }
+
+    #[test]
+    fn muted_to_open_opens_backdated_span() {
+        let mut prev = HashMap::from([("Moon".to_string(), (false, false))]);
+        let events = roster_transitions(&roster(&[("Moon", true)]), &mut prev, 10_000);
+        assert_eq!(events, vec![event("Moon", true, 10_000 - ROSTER_POLL_MS)]);
+    }
+
+    #[test]
+    fn open_to_muted_closes_span_at_poll_time() {
+        let mut prev = HashMap::from([("Moon".to_string(), (true, false))]);
+        let events = roster_transitions(&roster(&[("Moon", false)]), &mut prev, 10_000);
+        assert_eq!(events, vec![event("Moon", false, 10_000)]);
+    }
+
+    #[test]
+    fn steady_open_emits_nothing() {
+        let mut prev = HashMap::from([("Kevin".to_string(), (true, false))]);
+        let events = roster_transitions(&roster(&[("Kevin", true)]), &mut prev, 10_000);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn vanished_open_tile_closes_span() {
+        let mut prev = HashMap::from([
+            ("Moon".to_string(), (true, false)),
+            ("Jazz".to_string(), (false, false)),
+        ]);
+        let events = roster_transitions(&roster(&[("Jazz", false)]), &mut prev, 10_000);
+        assert_eq!(events, vec![event("Moon", false, 10_000)]);
+        assert!(!prev.contains_key("Moon"));
+    }
+
+    #[test]
+    fn backdate_saturates_at_zero() {
+        let mut prev = HashMap::from([("Moon".to_string(), (false, false))]);
+        let events = roster_transitions(&roster(&[("Moon", true)]), &mut prev, 1_000);
+        assert_eq!(events, vec![event("Moon", true, 0)]);
+    }
+
+    #[test]
+    fn parses_chinese_stopped_suffixes() {
+        assert_eq!(
+            parse_speaker_text("张三 已停止发言"),
+            Some(("张三".to_string(), false))
+        );
+        assert_eq!(
+            parse_speaker_text("李四停止了说话"),
+            Some(("李四".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn rejects_unrelated_text() {
+        assert_eq!(parse_speaker_text("Weekly sync"), None);
+        assert_eq!(parse_speaker_text(""), None);
+    }
+
+    #[test]
+    fn rejects_empty_speaker_name() {
+        assert_eq!(parse_speaker_text("is speaking"), None);
+    }
+}

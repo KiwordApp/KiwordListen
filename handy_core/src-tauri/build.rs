@@ -8,15 +8,15 @@ fn main() {
     // backend modules (the `dynamic-backends` posture in Cargo.toml). Bake an
     // $ORIGIN-relative rpath into the `handy` binary so it finds libtranscribe
     // next to it in the package — deb/rpm install into the app-private
-    // `/usr/lib/Handy` (the dir tauri already uses for resources; keeps
-    // Handy's libs out of the ldconfig-scanned `/usr/lib`, issue #1639) while
+    // `/usr/lib/Listen` (the dir tauri already uses for resources; keeps
+    // Listen's libs out of the ldconfig-scanned `/usr/lib`, issue #1639) while
     // the AppImage keeps them in `usr/lib` (linuxdeploy's layout), hence both
     // entries. transcribe's
     // init_backends_default() then loads the ggml modules co-located there.
     // (Windows resolves DLLs from the exe directory, so it needs no rpath;
     // macOS links transcribe-cpp statically via the `metal` feature.)
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/Handy:$ORIGIN/../lib");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/Listen:$ORIGIN/../lib");
     }
 
     // Stage transcribe-cpp's shared runtime libraries (and the dlopen'd ggml
@@ -34,7 +34,82 @@ fn main() {
     // Must run after transcribe staging because that helper recreates transcribe-libs/.
     stage_vc_runtime_dlls();
 
-    tauri_build::build()
+    embed_app_manifest();
+
+    // Windows needs the Common-Controls v6 manifest embedded by ourselves
+    // (see embed_app_manifest); tauri-build must not add its own, or bins
+    // would carry two RT_MANIFEST resources and fail to link (CVT1100).
+    let windows_attributes =
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+            tauri_build::WindowsAttributes::new_without_app_manifest()
+        } else {
+            tauri_build::WindowsAttributes::new()
+        };
+
+    tauri_build::try_build(
+        tauri_build::Attributes::new().windows_attributes(windows_attributes),
+    )
+    .expect("failed to run tauri-build");
+}
+
+/// Embed the application manifest into every link target (Windows only).
+///
+/// Content is identical in effect to tauri-build's default
+/// windows-app-manifest.xml (a Common-Controls v6 dependency).
+///
+/// Why we do it instead of tauri-build: the test harness exe links the same
+/// code as `handy.exe` and therefore statically imports `TaskDialogIndirect`,
+/// which only comctl32 v6 exports. cargo's test binaries would get no
+/// RT_MANIFEST resource (tauri-build scopes its embedding to bins via
+/// `cargo:rustc-link-arg-bins`, and cargo has no linker-arg flavor reaching a
+/// lib target's unit-test binary), so the loader binds comctl32 5.82, fails to
+/// resolve the entry point and aborts with STATUS_ENTRYPOINT_NOT_FOUND
+/// (0xc0000139) before any test runs. The unflavored `rustc-link-arg` reaches
+/// bins, cdylibs, examples and test binaries alike; with tauri's own embedding
+/// disabled there is no duplicate-resource conflict anywhere.
+fn embed_app_manifest() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
+    const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#;
+
+    let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("test.manifest");
+    std::fs::write(&path, MANIFEST).expect("write test binary manifest");
+    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+    println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", path.display());
+}
+
+/// Guard (FR-6): a staged DLL must not be truncated or empty. A 0-byte or
+/// partial copy ships silently and fails at load time with a misleading
+/// loader error. 1 MB is far below every real runtime DLL but far above a
+/// failed copy, so it catches corruption without false positives.
+fn assert_staged_dll_size(source: &std::path::Path, staged: &std::path::Path) {
+    let len = std::fs::metadata(staged)
+        .unwrap_or_else(|e| panic!("stat staged DLL {}: {e}", staged.display()))
+        .len();
+    assert!(
+        len >= 1_000_000,
+        "staged DLL {} is only {len} bytes; the copy from {} likely failed and \
+         the app would crash at load time with a misleading loader error",
+        staged.display(),
+        source.display()
+    );
 }
 
 /// Stage the MSVC runtime DLLs into `transcribe-libs/` for app-local deployment.
@@ -79,8 +154,10 @@ fn stage_vc_runtime_dlls() {
                     || lower.starts_with("vcruntime140")
                     || lower.starts_with("vcomp140"));
             if wanted {
-                std::fs::copy(&src, dest.join(&name))
+                let staged = dest.join(&name);
+                std::fs::copy(&src, &staged)
                     .unwrap_or_else(|e| panic!("copy {}: {e}", src.display()));
+                assert_staged_dll_size(&src, &staged);
                 copied.push(lower);
             }
         }
@@ -141,8 +218,10 @@ fn stage_onnxruntime_dll() {
     let dest_dir =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("transcribe-libs");
     std::fs::create_dir_all(&dest_dir).expect("create transcribe-libs staging dir");
-    std::fs::copy(&src, dest_dir.join("onnxruntime.dll"))
+    let staged = dest_dir.join("onnxruntime.dll");
+    std::fs::copy(&src, &staged)
         .unwrap_or_else(|e| panic!("copy {}: {e}", src.display()));
+    assert_staged_dll_size(&src, &staged);
     println!("cargo:warning=Staged onnxruntime.dll for Windows bundling");
 }
 

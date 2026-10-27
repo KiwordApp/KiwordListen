@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Izin Diperlukan",
-      "description": "Handy memerlukan beberapa izin agar dapat berfungsi dengan baik.",
+      "description": "Listen memerlukan beberapa izin agar dapat berfungsi dengan baik.",
       "microphone": {
         "title": "Akses Mikrofon",
         "description": "Diperlukan untuk menangkap suara Anda agar dapat ditranskripsikan."
@@ -161,7 +161,7 @@
     "general": {
       "title": "Umum",
       "shortcut": {
-        "title": "Pintasan Handy",
+        "title": "Pintasan Listen",
         "description": "Atur pintasan keyboard untuk memulai perekaman ucapan-ke-teks",
         "loading": "Memuat pintasan...",
         "none": "Belum ada pintasan yang diatur",
@@ -225,7 +225,7 @@
       },
       "rescan": {
         "label": "Pindai Ulang",
-        "tooltip": "Pindai ulang model yang ditambahkan ke folder model atau cache Hugging Face dari luar Handy"
+        "tooltip": "Pindai ulang model yang ditambahkan ke folder model atau cache Hugging Face dari luar Listen"
       },
       "noModelsMatch": "Tidak ada model yang cocok dengan kriteria ini."
     },
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "Jalankan saat Komputer Dinyalakan",
-        "description": "Mulai Handy secara otomatis saat Anda masuk ke komputer."
+        "description": "Mulai Listen secara otomatis saat Anda masuk ke komputer."
       },
       "showTrayIcon": {
         "label": "Tampilkan Ikon Baki Sistem",
-        "description": "Tampilkan ikon Handy di baki sistem."
+        "description": "Tampilkan ikon Listen di baki sistem."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "Periksa Pembaruan",
-        "description": "Periksa versi baru Handy secara otomatis",
+        "description": "Periksa versi baru Listen secara otomatis",
         "lockedDescription": "Dinonaktifkan oleh konfigurasi sistem (HANDY_DISABLE_UPDATER)"
       },
       "whatsNewPreview": {
@@ -584,7 +584,7 @@
       },
       "keyboardDiagnostic": {
         "title": "Diagnostik Keyboard",
-        "description": "Memeriksa apakah peristiwa keyboard mencapai Handy. Hanya jumlah peristiwa yang dicatat — bukan tombol yang Anda tekan.",
+        "description": "Memeriksa apakah peristiwa keyboard mencapai Listen. Hanya jumlah peristiwa yang dicatat — bukan tombol yang Anda tekan.",
         "run": "Jalankan diagnostik 10 dtk",
         "running": "Mendengarkan… tekan pintasan Anda beberapa kali (mis. Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -598,7 +598,7 @@
         "mouse": "Mouse",
         "verdictBlocked": "Secure Input memblokir peristiwa tombol — pintasan keyboard tidak dapat berfungsi sampai masalah ini diselesaikan.",
         "verdictSuspicious": "Peristiwa tombol pengubah diterima, tetapi tidak ada peristiwa tombol — sesuatu memblokir input tombol meskipun Secure Input dilaporkan nonaktif. Harap laporkan ini di GitHub.",
-        "verdictOk": "Peristiwa tombol mencapai Handy secara normal.",
+        "verdictOk": "Peristiwa tombol mencapai Listen secara normal.",
         "verdictNoEvents": "Tidak ada peristiwa yang tertangkap — apakah Anda menekan tombol selama pengujian?",
         "failed": "Diagnostik gagal: {{error}}"
       }
@@ -607,15 +607,15 @@
       "title": "Tentang",
       "version": {
         "title": "Versi",
-        "description": "Versi Handy saat ini"
+        "description": "Versi Listen saat ini"
       },
       "whatsNewUpdates": {
         "label": "Tampilkan Yang Baru",
-        "description": "Tampilkan catatan rilis setelah Handy diperbarui"
+        "description": "Tampilkan catatan rilis setelah Listen diperbarui"
       },
       "appDataDirectory": {
         "title": "Direktori Data Aplikasi",
-        "description": "Lokasi Handy menyimpan datanya"
+        "description": "Lokasi Listen menyimpan datanya"
       },
       "sourceCode": {
         "title": "Kode Sumber",
@@ -624,7 +624,7 @@
       },
       "supportDevelopment": {
         "title": "Dukung Pengembangan",
-        "description": "Bantu kami terus mengembangkan Handy",
+        "description": "Bantu kami terus mengembangkan Listen",
         "button": "Donasi"
       },
       "acknowledgments": {
@@ -632,7 +632,7 @@
         "ggml": {
           "title": "ggml",
           "description": "Pustaka tensor berkinerja tinggi untuk inferensi pembelajaran mesin di perangkat",
-          "details": "Fitur ucapan-ke-teks lokal Handy dibangun menggunakan transcribe.cpp dan ggml. Terima kasih kepada Georgi Gerganov dan para kontributor atas karya luar biasa mereka."
+          "details": "Fitur ucapan-ke-teks lokal Listen dibangun menggunakan transcribe.cpp dan ggml. Terima kasih kepada Georgi Gerganov dan para kontributor atas karya luar biasa mereka."
         }
       }
     }
@@ -653,7 +653,7 @@
     "portableUpdateBrowseButton": "Buka GitHub Releases"
   },
   "whatsNew": {
-    "title": "Baru di Handy v{{version}}"
+    "title": "Baru di Listen v{{version}}"
   },
   "common": {
     "loading": "Memuat...",
@@ -665,7 +665,7 @@
     "noOptionsFound": "Tidak ada opsi yang ditemukan"
   },
   "accessibility": {
-    "permissionsDescription": "Handy memerlukan izin aksesibilitas untuk mengetik teks hasil transkripsi.",
+    "permissionsDescription": "Listen memerlukan izin aksesibilitas untuk mengetik teks hasil transkripsi.",
     "openSettings": "Buka Pengaturan Sistem"
   },
   "errors": {
@@ -688,11 +688,11 @@
   },
   "appLanguage": {
     "title": "Bahasa Aplikasi",
-    "description": "Ubah bahasa antarmuka Handy"
+    "description": "Ubah bahasa antarmuka Listen"
   },
   "theme": {
     "title": "Tema Aplikasi",
-    "description": "Pilih apakah Handy mengikuti tema sistem atau selalu menggunakan tema terang atau gelap",
+    "description": "Pilih apakah Listen mengikuti tema sistem atau selalu menggunakan tema terang atau gelap",
     "options": {
       "system": "Sistem",
       "light": "Terang",
@@ -713,5 +713,139 @@
     "learnMore": "Cara memperbaiki",
     "recorderBlocked": "Pintasan tidak dapat direkam saat ini — macOS Secure Input memblokir peristiwa tombol. Selesaikan peringatan Secure Input terlebih dahulu.",
     "dismiss": "Tutup"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "Merekam",
+      "paused": "Dijeda",
+      "finalizing": "Menyelesaikan…",
+      "modeMeeting": "Rapat",
+      "modeLecture": "Kuliah",
+      "modeDictation": "Dikte"
+    },
+    "app": {
+      "nav": {
+        "meeting": "Rapat",
+        "lecture": "Kuliah",
+        "dictation": "Dikte",
+        "history": "Riwayat",
+        "speakers": "Pembicara",
+        "settings": "Pengaturan"
+      },
+      "comingSoon": "Modul ini sedang dibangun.",
+      "navAriaLabel": "Navigasi"
+    },
+    "history": {
+      "searchPlaceholder": "Cari sesi…",
+      "searchAriaLabel": "Cari sesi",
+      "empty": "Belum ada sesi.",
+      "noResults": "Tidak ada sesi yang cocok dengan pencarian.",
+      "loadError": "Gagal memuat riwayat.",
+      "segmentsCount": "{{count}} segmen",
+      "unknownSpeaker": "Pembicara tidak dikenal",
+      "overlapping": "Tumpang tindih",
+      "delete": "Hapus",
+      "deleteConfirmTitle": "Hapus sesi",
+      "deleteConfirmBody": "Hapus \"{{title}}\"? Transkripsinya akan dihapus permanen.",
+      "deleteConfirmAction": "Hapus",
+      "cancel": "Batal",
+      "back": "Kembali",
+      "noSegments": "Tidak ada transkripsi di sesi ini."
+    },
+    "speakers": {
+      "empty": "Belum ada pembicara. Nama yang terdeteksi dalam rapat muncul di sini secara otomatis.",
+      "unknownSpeaker": "Pembicara tidak dikenal",
+      "unknownHint": "Pilihan sistem untuk ucapan yang tidak teratribusi.",
+      "add": "Tambah pembicara",
+      "rename": "Ubah nama",
+      "delete": "Hapus",
+      "nameLabel": "Nama",
+      "namePlaceholder": "Nama pembicara",
+      "createAction": "Tambah",
+      "renameAction": "Simpan",
+      "createError": "Gagal menambahkan pembicara.",
+      "renameError": "Gagal mengubah nama pembicara.",
+      "deleteConfirmTitle": "Hapus pembicara",
+      "deleteConfirmBody": "Hapus \"{{name}}\"? Segmennya akan diatribusikan ulang ke pembicara tidak dikenal.",
+      "deleteConfirmAction": "Hapus",
+      "cancel": "Batal",
+      "loadError": "Gagal memuat pembicara."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "Menambahkan kiword Listen ke konfigurasi MCP Claude Desktop dengan satu klik. Server MCP lokal diluncurkan oleh Claude Desktop sesuai kebutuhan; kiword tidak pernah menjalankannya di latar belakang.",
+      "action": "Hubungkan Claude Desktop",
+      "connected": "Terhubung. Mulai ulang Claude Desktop untuk menerapkan perubahan.",
+      "configPath": "Konfigurasi ditulis ke {{path}}",
+      "restart": "Mulai ulang Claude Desktop",
+      "restartPending": "Memulai ulang Claude Desktop…",
+      "restartWarning": "Semua proses Claude Desktop akan ditutup paksa; percakapan yang belum disimpan akan terputus. Mulai ulang sekarang?",
+      "restartConfirm": "Mulai ulang sekarang",
+      "cancel": "Batal",
+      "restarted": "Claude Desktop telah dimulai ulang; konfigurasi kini aktif.",
+      "restartNotRunning": "Claude Desktop tidak sedang berjalan; konfigurasi akan berlaku saat peluncuran berikutnya.",
+      "errorRestartKill": "Tidak dapat menutup Claude Desktop: {{message}}. Tutup secara manual lalu buka kembali untuk menerapkan konfigurasi.",
+      "errorRestartLaunch": "Claude Desktop telah ditutup tetapi tidak dapat diluncurkan kembali: {{message}}. Silakan buka secara manual.",
+      "errorRestartUnsupported": "Mulai ulang otomatis hanya didukung di Windows. Silakan mulai ulang Claude Desktop secara manual.",
+      "errorMissingServerExecutable": "Executable server MCP kiword tidak ditemukan di {{exePath}}. Instal ulang kiword Listen lalu coba lagi.",
+      "errorInvalidConfig": "Tidak dapat membaca konfigurasi Claude Desktop di {{configPath}}: {{message}}",
+      "errorConfigWriteFailed": "Tidak dapat menulis konfigurasi Claude Desktop di {{configPath}}: {{message}}",
+      "errorUnexpected": "Kesalahan tak terduga: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "Aplikasi yang direkam",
+      "pickPlaceholder": "Pilih aplikasi…",
+      "loading": "Memuat…",
+      "refresh": "Segarkan daftar aplikasi",
+      "empty": "Tidak ada aplikasi yang siap direkam. Buka aplikasi rapat Anda, lalu segarkan.",
+      "start": "Mulai rapat",
+      "pause": "Jeda",
+      "resume": "Lanjutkan",
+      "stop": "Hentikan dan simpan",
+      "discard": "Buang",
+      "discardConfirmTitle": "Buang rapat ini?",
+      "discardConfirmBody": "Semua yang telah direkam akan dibuang. Tindakan ini tidak dapat dibatalkan.",
+      "discardConfirmAction": "Buang",
+      "keepRecording": "Lanjutkan merekam",
+      "recordingFrom": "Merekam dari {{source}}",
+      "pausedFrom": "Dijeda — {{source}}",
+      "finalizing": "Menyelesaikan… transkrip Anda sedang disimpan.",
+      "processLoadError": "Gagal menampilkan daftar aplikasi.",
+      "startError": "Gagal memulai sesi.",
+      "pauseError": "Gagal menjeda sesi.",
+      "resumeError": "Gagal melanjutkan sesi.",
+      "stopError": "Gagal menyimpan sesi.",
+      "cancelError": "Gagal membuang sesi.",
+      "staleProcess": "Aplikasi \"{{name}}\" tidak tersedia lagi. Pilih aplikasi lain.",
+      "sessionAria": "Status sesi rapat"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "Versi",
+          "description": "Versi Listen saat ini"
+        },
+        "supportDevelopment": {
+          "title": "Dukung Pengembangan",
+          "description": "Bantu kami untuk terus mengembangkan Listen",
+          "button": "Donasi"
+        },
+        "sourceCode": {
+          "title": "Kode Sumber",
+          "description": "Lihat kode sumber dan berkontribusi",
+          "button": "Lihat di GitHub"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "Aplikasi speech-to-text gratis, open source, dan dapat diperluas yang berfungsi sepenuhnya offline.",
+            "details": "Listen dibangun di atas Handy. Terima kasih kepada cjpais dan para kontributor Handy atas karya luar biasa mereka."
+          },
+          "ggml": {
+            "details": "Speech-to-text lokal Listen dibangun di atas transcribe.cpp dan ggml. Terima kasih kepada Georgi Gerganov dan para kontributor atas karya mereka yang menakjubkan."
+          }
+        }
+      }
+    }
   }
 }

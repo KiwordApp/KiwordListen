@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "需要权限",
-      "description": "Handy 需要一些权限才能正常工作。",
+      "description": "Listen 需要一些权限才能正常工作。",
       "microphone": {
         "title": "麦克风访问",
         "description": "需要听取您的语音进行转录。"
@@ -175,13 +175,13 @@
       "searchPlaceholder": "按名称搜索模型…",
       "rescan": {
         "label": "重新扫描",
-        "tooltip": "重新扫描在 Handy 之外添加到模型文件夹或 Hugging Face 缓存中的模型"
+        "tooltip": "重新扫描在 Listen 之外添加到模型文件夹或 Hugging Face 缓存中的模型"
       }
     },
     "general": {
       "title": "通用",
       "shortcut": {
-        "title": "Handy 快捷键",
+        "title": "Listen 快捷键",
         "description": "配置启动语音转文字录制的键盘快捷键",
         "loading": "加载快捷键中...",
         "none": "未配置快捷键",
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "开机启动",
-        "description": "登录计算机时自动启动 Handy。"
+        "description": "登录计算机时自动启动 Listen。"
       },
       "showTrayIcon": {
         "label": "显示托盘图标",
-        "description": "在系统托盘中显示 Handy 图标。"
+        "description": "在系统托盘中显示 Listen 图标。"
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "检查更新",
-        "description": "自动检查 Handy 的新版本",
+        "description": "自动检查 Listen 的新版本",
         "lockedDescription": "已被系统配置禁用 (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -570,7 +570,7 @@
       },
       "keyboardDiagnostic": {
         "title": "键盘诊断",
-        "description": "检查键盘事件是否能到达 Handy。仅记录事件数量，绝不记录您按了哪些键。",
+        "description": "检查键盘事件是否能到达 Listen。仅记录事件数量，绝不记录您按了哪些键。",
         "run": "运行 10 秒诊断",
         "running": "正在监听… 请按几次您的快捷键（例如 Option+Space）",
         "secureInputLabel": "Secure Input",
@@ -584,7 +584,7 @@
         "mouse": "鼠标",
         "verdictBlocked": "Secure Input 正在阻止按键事件——在问题解决前，包含普通按键的快捷键无法工作。",
         "verdictSuspicious": "收到了修饰键事件，但没有按键事件——尽管 Secure Input 报告为已禁用，仍有程序在抑制按键。请在 GitHub 上反馈此问题。",
-        "verdictOk": "按键事件正常到达 Handy。",
+        "verdictOk": "按键事件正常到达 Listen。",
         "verdictNoEvents": "未捕获到任何事件——测试期间您按过键吗？",
         "failed": "诊断失败：{{error}}"
       },
@@ -607,11 +607,11 @@
       "title": "关于",
       "version": {
         "title": "版本",
-        "description": "Handy 的当前版本"
+        "description": "Listen 的当前版本"
       },
       "appDataDirectory": {
         "title": "应用数据目录",
-        "description": "Handy 存储数据的位置"
+        "description": "Listen 存储数据的位置"
       },
       "sourceCode": {
         "title": "源代码",
@@ -620,7 +620,7 @@
       },
       "supportDevelopment": {
         "title": "支持开发",
-        "description": "帮助我们继续开发 Handy",
+        "description": "帮助我们继续开发 Listen",
         "button": "捐赠"
       },
       "acknowledgments": {
@@ -628,12 +628,12 @@
         "ggml": {
           "title": "ggml",
           "description": "OpenAI Whisper 自动语音识别模型的高性能推理",
-          "details": "Handy 使用 ggml 进行快速的本地语音转文字处理。感谢 Georgi Gerganov 和贡献者们的出色工作。"
+          "details": "Listen 使用 ggml 进行快速的本地语音转文字处理。感谢 Georgi Gerganov 和贡献者们的出色工作。"
         }
       },
       "whatsNewUpdates": {
         "label": "显示新功能",
-        "description": "Handy 更新后显示发行说明"
+        "description": "Listen 更新后显示发行说明"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "未找到选项"
   },
   "accessibility": {
-    "permissionsDescription": "Handy 需要辅助功能权限才能输入转录的文字。",
+    "permissionsDescription": "Listen 需要辅助功能权限才能输入转录的文字。",
     "openSettings": "打开系统设置"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "应用语言",
-    "description": "更改 Handy 界面的语言"
+    "description": "更改 Listen 界面的语言"
   },
   "theme": {
     "title": "应用主题",
-    "description": "选择 Handy 跟随系统主题，还是保持浅色或深色",
+    "description": "选择 Listen 跟随系统主题，还是保持浅色或深色",
     "options": {
       "system": "跟随系统",
       "light": "浅色",
@@ -701,7 +701,7 @@
     "processing": "处理中..."
   },
   "whatsNew": {
-    "title": "Handy v{{version}} 新功能"
+    "title": "Listen v{{version}} 新功能"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} 可能正在阻止 1 个快捷键",
@@ -713,5 +713,203 @@
     "learnMore": "如何解决",
     "recorderBlocked": "当前无法录制快捷键——macOS 的 Secure Input 正在阻止按键事件。请先解决 Secure Input 警告。",
     "dismiss": "关闭"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "录制中",
+      "paused": "已暂停",
+      "finalizing": "正在收尾…",
+      "starting": "启动中…",
+      "modeMeeting": "会议",
+      "modeLecture": "讲座",
+      "modeDictation": "听写",
+      "expandTranscript": "展开转写",
+      "collapseTranscript": "收起转写",
+      "transcriptEmpty": "正在聆听…转写内容将显示在这里",
+      "meetingDetected": "检测到会议",
+      "startTranscription": "开始转写",
+      "dismiss": "忽略",
+      "meetingEnded": "会议已结束",
+      "stopTranscription": "停止并保存",
+      "continueRecording": "继续录制",
+      "micRecording": "会议发言中：正在收录麦克风，点击暂停",
+      "micSuspended": "麦克风已暂停录制，点击恢复",
+      "micAutoSuspended": "检测到会议已静音，麦克风已暂停录制，点击恢复"
+    },
+    "app": {
+      "nav": {
+        "meeting": "会议",
+        "lecture": "讲座",
+        "dictation": "听写",
+        "history": "历史记录",
+        "speakers": "发言人",
+        "settings": "设置"
+      },
+      "comingSoon": "该模块正在建设中。",
+      "navAriaLabel": "导航"
+    },
+    "meeting": {
+      "modeLabel": "录音模式",
+      "modeHelp": "三种模式只在收录的音源上不同，录制时长、数据库存储、MCP 读取能力完全一致。",
+      "modeMeeting": "会议",
+      "modeLecture": "讲座",
+      "modeDictation": "听写",
+      "modeMeetingDesc": "同时录麦克风和应用声音，尽量识别每个发言人姓名",
+      "modeLectureDesc": "只录应用声音，不收环境音/你的嘴。适合网课/直播/回放",
+      "modeDictationDesc": "录麦克风；可选一个会议应用，同时收录其与会者声音",
+      "modeMeetingScenarios": "飞书 · 钉钉 · Zoom · 腾讯会议",
+      "modeLectureScenarios": "网课 · 播客 · YouTube · 本地视频",
+      "modeDictationScenarios": "口述笔记 · 边开会边记 · 录音笔",
+      "signalMic": "麦克风",
+      "signalLoopback": "系统音频",
+      "signalOff": "关闭",
+      "requiresProcess": "选要录制的应用（系统音频将来自该进程的扬声器输出）",
+      "requiresMicHint": "听写始终收录系统默认麦克风（开始前请确认 Windows 麦克风权限已开启）；在下方选择会议应用后，其与会者声音将一并转写。",
+      "pickLabel": "要采集的应用",
+      "optionalProcess": "可选：选择要同时收录的会议应用，其声音将与你的麦克风一并转写",
+      "pickLabelOptional": "同时收录的应用（可选）",
+      "pickPlaceholder": "选择一个应用…",
+      "loading": "加载中…",
+      "refresh": "刷新应用列表",
+      "empty": "没有找到可采集的应用。请打开目标应用后刷新。",
+      "startMeeting": "开始会议",
+      "startLecture": "开始讲座",
+      "startDictation": "开始听写",
+      "pause": "暂停",
+      "resume": "继续",
+      "stop": "停止并保存",
+      "discard": "放弃",
+      "discardConfirmTitle": "放弃当前会话？",
+      "discardConfirmBody": "已录制的全部内容将被丢弃，此操作无法撤销。",
+      "discardConfirmAction": "放弃",
+      "keepRecording": "继续录制",
+      "recordingFrom": "正在录制：{{source}}",
+      "pausedFrom": "已暂停 — {{source}}",
+      "recordingDictation": "正在听写（仅麦克风）",
+      "pausedDictation": "听写已暂停（仅麦克风）",
+      "finalizing": "正在收尾…转写内容保存中。",
+      "processLoadError": "获取应用列表失败。",
+      "startError": "启动会话失败。",
+      "pauseError": "暂停会话失败。",
+      "resumeError": "恢复会话失败。",
+      "stopError": "保存会话失败。",
+      "cancelError": "放弃会话失败。",
+      "staleProcess": "“{{name}}”已不可用，请重新选择应用。",
+      "sessionAria": "会话状态",
+      "transcriptTitle": "实时识别",
+      "transcriptWaiting": "正在聆听…识别结果将显示在这里。",
+      "transcriptErrorTitle": "部分音频转写失败。",
+      "transcriptErrorHint": "录音仍在继续；该部分可能不会出现在已保存的记录中。",
+      "loopbackSilentTitle": "无法采集该应用的通话声音",
+      "loopbackSilentHint": "Windows 不允许按应用采集通话类音频（例如 Teams 会议），其他参会人的发言不会被转写；你的麦克风仍在正常转写。"
+    },
+    "record": {
+      "tabs": {
+        "transcript": "转写",
+        "myNote": "我的笔记",
+        "aiSummary": "AI 纪要",
+        "todoList": "待办清单"
+      },
+      "notePlaceholder": "开始记录你的笔记…",
+      "noteSaved": "已保存",
+      "noteSaveError": "保存失败。",
+      "summarySaved": "已保存",
+      "summaryReloaded": "已重新加载",
+      "summarySaveError": "保存失败。",
+      "summaryEmpty": "暂无 AI 纪要，生成后将显示在这里。",
+      "todoEmpty": "暂无行动项，生成后将显示在这里。"
+    },
+    "history": {
+      "searchPlaceholder": "搜索会话…",
+      "searchAriaLabel": "搜索会话",
+      "empty": "暂无会话记录。",
+      "noResults": "没有匹配的会话。",
+      "loadError": "加载历史记录失败。",
+      "segmentsCount": "{{count}} 个片段",
+      "unknownSpeaker": "未知发言人",
+      "overlapping": "重叠发言",
+      "delete": "删除",
+      "deleteConfirmTitle": "删除会话",
+      "deleteConfirmBody": "删除“{{title}}”？其转写内容将被永久移除。",
+      "deleteConfirmAction": "删除",
+      "cancel": "取消",
+      "back": "返回",
+      "noSegments": "该会话没有转写内容。"
+    },
+    "speakers": {
+      "empty": "暂无发言人。会议中识别到的名字会自动出现在这里。",
+      "unknownSpeaker": "未知发言人",
+      "unknownHint": "未能归属的发言会归入此处。",
+      "add": "新增发言人",
+      "rename": "重命名",
+      "delete": "删除",
+      "nameLabel": "姓名",
+      "namePlaceholder": "发言人姓名",
+      "createAction": "添加",
+      "renameAction": "保存",
+      "createError": "新增发言人失败。",
+      "renameError": "重命名发言人失败。",
+      "deleteConfirmTitle": "删除发言人",
+      "deleteConfirmBody": "删除“{{name}}”？其发言记录将归入未知发言人。",
+      "deleteConfirmAction": "删除",
+      "cancel": "取消",
+      "loadError": "加载发言人列表失败。"
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "一键将 kiword Listen 写入 Claude Desktop 的 MCP 配置。本地 MCP 服务由 Claude Desktop 按需启动，kiword 不会在后台运行它。",
+      "action": "连接 Claude Desktop",
+      "connected": "已连接。重启 Claude Desktop 后生效。",
+      "configPath": "配置已写入 {{path}}",
+      "restart": "重启 Claude Desktop",
+      "restartPending": "正在重启 Claude Desktop…",
+      "restartWarning": "将强制关闭所有 Claude Desktop 进程，未保存的对话会被中断。确定现在重启吗？",
+      "restartConfirm": "立即重启",
+      "cancel": "取消",
+      "restarted": "Claude Desktop 已重启，配置已生效。",
+      "restartNotRunning": "Claude Desktop 未在运行，配置将在下次启动时生效。",
+      "errorRestartKill": "无法关闭 Claude Desktop：{{message}}。请手动关闭后重新打开以应用配置。",
+      "errorRestartLaunch": "Claude Desktop 已关闭，但自动启动失败：{{message}}。请手动打开。",
+      "errorRestartUnsupported": "自动重启目前仅支持 Windows。请手动重启 Claude Desktop。",
+      "errorMissingServerExecutable": "未找到 kiword 的 MCP 服务程序（{{exePath}}）。请重新安装 kiword Listen 后重试。",
+      "errorInvalidConfig": "无法读取 Claude Desktop 配置（{{configPath}}）：{{message}}",
+      "errorConfigWriteFailed": "无法写入 Claude Desktop 配置（{{configPath}}）：{{message}}",
+      "errorUnexpected": "发生意外错误：{{message}}"
+    },
+    "settings": {
+      "meeting": {
+        "title": "会议检测"
+      },
+      "auto_detect_meetings": {
+        "title": "自动检测会议",
+        "description": "开启后，Listen 会监视支持的会议应用，并通过悬浮提示开始或停止转写。关闭后不再显示任何会议提示，但不影响会议应用筛选。"
+      },
+      "about": {
+        "version": {
+          "title": "版本",
+          "description": "当前 Listen 版本"
+        },
+        "supportDevelopment": {
+          "title": "支持开发",
+          "description": "帮助我们持续构建 Listen",
+          "button": "捐赠"
+        },
+        "sourceCode": {
+          "title": "源代码",
+          "description": "查看源代码并参与贡献",
+          "button": "在 GitHub 上查看"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "一款免费、开源、可扩展的完全离线语音转文字应用。",
+            "details": "Listen 基于 Handy 构建。感谢 cjpais 和 Handy 项目贡献者们的出色工作。"
+          },
+          "ggml": {
+            "details": "Listen 的本地语音转文字基于 transcribe.cpp 与 ggml 构建。感谢 Georgi Gerganov 及各位贡献者的出色工作。"
+          }
+        }
+      }
+    }
   }
 }

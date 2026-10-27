@@ -1,0 +1,1727 @@
+// kiword-mcp-server: Local MCP Server for kiword Listen (FR-13~15).
+//
+// A standalone "MCP stdio <-> SQLite" bridge launched by MCP clients. It
+// shares no code with handy_core and opens `listen.db` with a busy timeout so
+// concurrent main-app writes are never lost. Exactly eight tools are exposed,
+// nothing else:
+//
+// Read (6):
+// - `get_live_transcript`: segments from the meeting in progress, or from
+//   the last N minutes (default 10) of completed meetings
+// - `get_active_participants`: speakers heard in the meeting in progress
+// - `list_meetings`: paginated meeting index with date/status/mode filters
+// - `search_meetings`: FTS5 transcript search plus scratchpad/summary
+//   keyword search with short excerpts
+// - `get_meeting_overview`: metadata, attendees, AI summary, action items
+//   and the user scratchpad (never the raw transcript)
+// - `get_transcript_segment`: filtered transcript slices with wall-clock times
+//
+// Write (2, reserved for the AI agent workflow):
+// - `write_meeting_summary`: replace the whole `enhanced_summary` JSON
+// - `write_meeting_action_items`: replace the whole `action_items` JSON
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rmcp::{
+    ErrorData as McpError, ServerHandler, ServiceExt,
+    handler::server::wrapper::Parameters,
+    model::{
+        CallToolResult, ContentBlock, Implementation, ProtocolVersion, ServerCapabilities,
+        ServerConfig,
+    },
+    schemars, tool, tool_handler, tool_router,
+    transport::stdio,
+};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OpenFlags, params_from_iter};
+
+/// Default query window for `get_live_transcript` (FR-13).
+const DEFAULT_MINUTES: i64 = 10;
+/// Default page size of `list_meetings`.
+const DEFAULT_LIST_LIMIT: i64 = 10;
+/// Default result count of `search_meetings`.
+const DEFAULT_SEARCH_LIMIT: i64 = 5;
+/// Hard cap so a chatty meeting cannot flood the model context.
+const MAX_SEGMENTS: i64 = 500;
+/// One day in milliseconds, for inclusive "YYYY-MM-DD" end bounds.
+const MS_PER_DAY: i64 = 86_400_000;
+/// Concurrent readers must not fail mid-write in the main app (P5).
+const BUSY_TIMEOUT_MS: u64 = 5000;
+/// Install-location identifier of the main Listen app (tauri.conf.json). The
+/// data dir is `%APPDATA%\<identifier>` (Windows) / `~/.config/<identifier>`,
+/// so this must match the app's bundle identifier or the default DB lookup
+/// misses the real `listen.db`.
+const APP_IDENTIFIER: &str = "app.kiword.listen";
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct TranscriptRequest {
+    /// How many minutes back to include; defaults to 10.
+    pub minutes: Option<i64>,
+}
+
+/// Lifecycle filter for `list_meetings`; invalid values are rejected by the
+/// MCP layer during parameter deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MeetingStatusFilter {
+    Completed,
+    Live,
+    All,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ListMeetingsRequest {
+    /// Inclusive lower bound on started_at as "YYYY-MM-DD" (local midnight).
+    pub start_date: Option<String>,
+    /// Inclusive upper bound as "YYYY-MM-DD" (the whole day counts).
+    pub end_date: Option<String>,
+    /// Lifecycle filter; defaults to All.
+    pub status: Option<MeetingStatusFilter>,
+    /// Exact mode match (meeting/dictation/lecture); defaults to excluding
+    /// dictation rows.
+    pub mode: Option<String>,
+    /// Only meetings filed in this folder.
+    pub folder_id: Option<i64>,
+    /// Page size, clamped to 1..=100; defaults to 10.
+    pub limit: Option<i64>,
+    /// Zero-based row offset.
+    pub offset: Option<i64>,
+}
+
+/// Which column `search_meetings` looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchScope {
+    Transcripts,
+    Scratchpad,
+    Summary,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SearchMeetingsRequest {
+    /// Free-text query; multiple words become an FTS AND phrase query.
+    pub query: String,
+    /// Defaults to Transcripts (FTS5); Scratchpad/Summary use LIKE excerpts.
+    pub scope: Option<SearchScope>,
+    /// Max results, at least 1; defaults to 5.
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct OverviewRequest {
+    /// Meeting row id.
+    pub meeting_id: i64,
+}
+
+/// Half-open absolute time filter in epoch milliseconds (wall-clock).
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct TimeRange {
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct TranscriptSegmentRequest {
+    /// Meeting row id.
+    pub meeting_id: i64,
+    /// Case-insensitive LIKE filter on the resolved speaker name.
+    pub speaker_name: Option<String>,
+    /// Absolute wall-clock window (epoch ms); overlapping segments match.
+    pub time_range: Option<TimeRange>,
+    /// Case-insensitive LIKE filter on the segment text.
+    pub keyword: Option<String>,
+}
+
+/// One AI-authored summary block stored inside `enhanced_summary`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct SummarySection {
+    pub title: String,
+    pub content: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct WriteSummaryRequest {
+    pub meeting_id: i64,
+    /// Whole replacement; an empty array clears the stored summary (NULL).
+    pub sections: Vec<SummarySection>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ActionItem {
+    pub task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    pub status: ActionItemStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionItemStatus {
+    Open,
+    Done,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct WriteActionItemsRequest {
+    pub meeting_id: i64,
+    /// Whole replacement; an empty array clears the stored items (NULL).
+    pub items: Vec<ActionItem>,
+}
+
+#[derive(Clone)]
+pub struct ListenServer {
+    db_path: PathBuf,
+}
+
+#[tool_router]
+impl ListenServer {
+    pub fn new(db_path: PathBuf) -> Self {
+        Self { db_path }
+    }
+
+    /// Open `listen.db` read-write with a busy timeout, so read tools never
+    /// fail mid-write of the main app and write tools never corrupt its data.
+    /// A missing database is an explicit error, never a hang or a silent
+    /// empty result (FR-16 AC).
+    fn open_db(&self) -> Result<Connection, McpError> {
+        if !self.db_path.exists() {
+            return Err(McpError::internal_error(
+                format!(
+                    "listen.db not found at {}. Start kiword once so it creates its data, \
+                     or pass --db <path> pointing at listen.db.",
+                    self.db_path.display()
+                ),
+                None,
+            ));
+        }
+        let flags =
+            OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.db_path, flags)
+            .map_err(|e| McpError::internal_error(format!("failed to open listen.db: {e}"), None))?;
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+            .map_err(|e| McpError::internal_error(format!("set busy timeout failed: {e}"), None))?;
+        Ok(conn)
+    }
+
+    #[tool(
+        description = "Get the live transcript of the most recent kiword Listen meeting: \
+                       attributed segments from the meeting in progress, or from the last N \
+                       minutes (default 10) of completed meetings. Each segment carries the \
+                       speaker label (joint attribution when two people spoke at once), \
+                       start/end times in epoch milliseconds, and an is_overlapping flag. \
+                       meetingInProgress is true only while a Meeting is active."
+    )]
+    fn get_live_transcript(
+        &self,
+        Parameters(req): Parameters<TranscriptRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let minutes = req.minutes.unwrap_or(DEFAULT_MINUTES).max(1);
+        let cutoff_ms = now_ms() - minutes * 60_000;
+        let conn = self.open_db()?;
+        let active_meeting = find_active_meeting(&conn).map_err(query_err)?;
+
+        // Live content of the meeting in progress: its whole current timeline
+        // is "recent" regardless of how long the meeting has run (FR-13); the
+        // segment cap still applies. Without an active Meeting, fall back to
+        // recent completed Meeting segments inside the requested window.
+        let segments: Vec<serde_json::Value> = match active_meeting {
+            Some(meeting_id) => {
+                let mut stmt = conn.prepare(SQL_ACTIVE_SEGMENTS).map_err(query_err)?;
+                collect_segments(&mut stmt, rusqlite::params![meeting_id, MAX_SEGMENTS])?
+            }
+            None => {
+                let mut stmt = conn.prepare(SQL_RECENT_SEGMENTS).map_err(query_err)?;
+                collect_segments(&mut stmt, rusqlite::params![cutoff_ms, MAX_SEGMENTS])?
+            }
+        };
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({
+                "meetingInProgress": active_meeting.is_some(),
+                "minutes": minutes,
+                "segments": segments,
+            }))
+            .map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "List the participants kiword Listen has heard in the meeting currently \
+                       in progress. Returns meetingInProgress=false when no Meeting is active; \
+                       an active Meeting with no speech yet returns an empty roster."
+    )]
+    fn get_active_participants(&self) -> Result<CallToolResult, McpError> {
+        let conn = self.open_db()?;
+
+        // Only a Meeting in progress counts; dictation/lecture rows never do.
+        let active_meeting = find_active_meeting(&conn).map_err(query_err)?;
+
+        let participants: Vec<String> = match active_meeting {
+            None => Vec::new(),
+            Some(meeting_id) => {
+                let mut stmt = conn
+                    .prepare(
+                        // Fall back to the segment's inline label when no
+                        // identified speaker row exists, then to Unknown.
+                        "SELECT DISTINCT COALESCE(sp.name, seg.speaker_label, 'Unknown Speaker') AS name \
+                         FROM segments seg \
+                         LEFT JOIN speakers sp ON sp.id = seg.speaker_id \
+                         WHERE seg.meeting_id = ?1 \
+                         ORDER BY name COLLATE NOCASE",
+                    )
+                    .map_err(query_err)?;
+                let names = stmt
+                    .query_map(rusqlite::params![meeting_id], |row| row.get(0))
+                    .map_err(query_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(query_err)?;
+                names
+            }
+        };
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({
+                "meetingInProgress": active_meeting.is_some(),
+                "participants": participants,
+            }))
+            .map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "List kiword Listen meetings, newest first, with segment counts and a \
+                       hasSummary flag. Filter by date range, lifecycle status (completed/live/\
+                       all), exact mode or folder; paginate with limit (default 10, max 100) \
+                       and offset. Dictation rows are excluded unless mode='dictation'."
+    )]
+    fn list_meetings(
+        &self,
+        Parameters(req): Parameters<ListMeetingsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        // "YYYY-MM-DD" is parsed via chrono; end_date includes its whole day.
+        let start_ms = req.start_date.as_deref().map(parse_date_to_ms).transpose()?;
+        let end_exclusive_ms = req
+            .end_date
+            .as_deref()
+            .map(|d| parse_date_to_ms(d).map(|ms| ms + MS_PER_DAY))
+            .transpose()?;
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<SqlValue> = Vec::new();
+        match req.status.unwrap_or(MeetingStatusFilter::All) {
+            MeetingStatusFilter::Completed => clauses.push("m.ended_at IS NOT NULL".into()),
+            MeetingStatusFilter::Live => clauses.push("m.ended_at IS NULL".into()),
+            MeetingStatusFilter::All => {}
+        }
+        match req.mode {
+            Some(mode) => {
+                clauses.push(format!("m.mode = ?{}", params.len() + 1));
+                params.push(SqlValue::Text(mode));
+            }
+            None => clauses.push("m.mode != 'dictation'".into()),
+        }
+        if let Some(start) = start_ms {
+            clauses.push(format!("m.started_at >= ?{}", params.len() + 1));
+            params.push(SqlValue::Integer(start));
+        }
+        if let Some(end) = end_exclusive_ms {
+            clauses.push(format!("m.started_at < ?{}", params.len() + 1));
+            params.push(SqlValue::Integer(end));
+        }
+        if let Some(folder) = req.folder_id {
+            clauses.push(format!("m.folder_id = ?{}", params.len() + 1));
+            params.push(SqlValue::Integer(folder));
+        }
+        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, 100);
+        let offset = req.offset.unwrap_or(0).max(0);
+        let limit_idx = params.len() + 1;
+        let offset_idx = params.len() + 2;
+        params.push(SqlValue::Integer(limit));
+        params.push(SqlValue::Integer(offset));
+
+        let sql = format!(
+            "SELECT m.id, m.title, m.mode, m.started_at, m.ended_at, \
+             (SELECT COUNT(*) FROM segments s WHERE s.meeting_id = m.id) AS segment_count, \
+             (m.enhanced_summary IS NOT NULL AND m.enhanced_summary NOT IN ('', '[]')) \
+               AS has_summary \
+             FROM meetings m WHERE {} \
+             ORDER BY m.started_at DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}",
+            clauses.join(" AND "),
+        );
+
+        let conn = self.open_db()?;
+        let mut stmt = conn.prepare(&sql).map_err(query_err)?;
+        let meetings = stmt
+            .query_map(params_from_iter(params.iter()), meeting_row)
+            .map_err(query_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(query_err)?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({ "meetings": meetings }))
+                .map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "Search kiword Listen content. scope='transcripts' (default) runs a \
+                       full-text search (FTS5) over speech segments and returns the best \
+                       snippet with its wall-clock start time (epoch ms); scope='scratchpad' or 'summary' \
+                       keyword-search the user scratchpad or the AI summary and return a \
+                       short excerpt. Dictation meetings are never searched."
+    )]
+    fn search_meetings(
+        &self,
+        Parameters(req): Parameters<SearchMeetingsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let limit = req.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).max(1);
+        let results = match req.scope.unwrap_or(SearchScope::Transcripts) {
+            SearchScope::Transcripts => self.search_transcripts(&req.query, limit)?,
+            SearchScope::Scratchpad => {
+                self.search_meeting_column(&req.query, "user_scratchpad", limit)?
+            }
+            SearchScope::Summary => {
+                self.search_meeting_column(&req.query, "enhanced_summary", limit)?
+            }
+        };
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({ "results": results }))
+                .map_err(serialize_err)?,
+        )]))
+    }
+
+    /// FTS5 search over speech segments, newest meetings first. Two steps:
+    /// (1) collect distinct hit meetings via MATCH + DISTINCT (auxiliary
+    /// functions like snippet() cannot be combined with grouping), then
+    /// (2) fetch one earliest snippet per meeting in its own FTS5 query.
+    fn search_transcripts(
+        &self,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>, McpError> {
+        let match_expr = fts_match_expr(query);
+        if match_expr.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.open_db()?;
+        let meeting_ids: Vec<i64> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT m.id \
+                     FROM segments_fts f \
+                     JOIN segments s ON s.id = f.rowid \
+                     JOIN meetings m ON m.id = s.meeting_id \
+                     WHERE segments_fts MATCH ?1 AND m.mode != 'dictation' \
+                     ORDER BY m.started_at DESC LIMIT ?2",
+                )
+                .map_err(query_err)?;
+            // Bind to a local first: a tail expression's temporaries live
+            // until the end of the block, which would outlive `stmt`.
+            let ids: Vec<i64> = stmt
+                .query_map(rusqlite::params![match_expr, limit], |row| row.get(0))
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            ids
+        };
+
+        let mut results = Vec::new();
+        for meeting_id in meeting_ids {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.id, m.title, m.mode, m.started_at, m.ended_at, \
+                     s.start_ms, \
+                     snippet(segments_fts, 0, '[', ']', '…', 24) \
+                     FROM segments_fts f \
+                     JOIN segments s ON s.id = f.rowid \
+                     JOIN meetings m ON m.id = s.meeting_id \
+                     WHERE segments_fts MATCH ?1 AND s.meeting_id = ?2 \
+                     ORDER BY s.start_ms ASC LIMIT 1",
+                )
+                .map_err(query_err)?;
+            let hit = stmt
+                .query_row(rusqlite::params![match_expr, meeting_id], |row| {
+                    Ok(serde_json::json!({
+                        "meetingId": row.get::<_, i64>(0)?,
+                        "title": row.get::<_, String>(1)?,
+                        "mode": row.get::<_, String>(2)?,
+                        "startedAt": row.get::<_, i64>(3)?,
+                        "endedAt": row.get::<_, Option<i64>>(4)?,
+                        "startMs": row.get::<_, i64>(5)?,
+                        "snippet": row.get::<_, String>(6)?,
+                    }))
+                })
+                .map_err(query_err)?;
+            results.push(hit);
+        }
+        Ok(results)
+    }
+
+    /// LIKE keyword search over one meetings TEXT column (scratchpad or
+    /// enhanced summary), returning a short excerpt around each hit.
+    fn search_meeting_column(
+        &self,
+        query: &str,
+        column: &str,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>, McpError> {
+        // Callers pass one of two fixed column names, never user input.
+        debug_assert!(column == "user_scratchpad" || column == "enhanced_summary");
+        let conn = self.open_db()?;
+        let sql = format!(
+            "SELECT id, title, mode, started_at, ended_at, {column} \
+             FROM meetings \
+             WHERE mode != 'dictation' AND {column} LIKE ?1 ESCAPE '\\' \
+             ORDER BY started_at DESC LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(query_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params![like_pattern(query), limit], |row| {
+                let text: String = row.get(5)?;
+                Ok(serde_json::json!({
+                    "meetingId": row.get::<_, i64>(0)?,
+                    "title": row.get::<_, String>(1)?,
+                    "mode": row.get::<_, String>(2)?,
+                    "startedAt": row.get::<_, i64>(3)?,
+                    "endedAt": row.get::<_, Option<i64>>(4)?,
+                    "excerpt": excerpt(&text, query),
+                }))
+            })
+            .map_err(query_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(query_err)?;
+        Ok(rows)
+    }
+
+    #[tool(
+        description = "Get the full overview of one kiword Listen meeting by id: title, mode, \
+                       start/end times, attendee names, the user scratchpad, the AI-enhanced \
+                       summary (as titled sections), AI action items and the segment count. \
+                       Returns an explicit error for unknown ids. The raw transcript is NOT \
+                       included; use get_transcript_segment for speech slices."
+    )]
+    fn get_meeting_overview(
+        &self,
+        Parameters(req): Parameters<OverviewRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.open_db()?;
+        let (title, mode, started_at, ended_at): (String, String, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT title, mode, started_at, ended_at FROM meetings WHERE id = ?1",
+                rusqlite::params![req.meeting_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    McpError::invalid_params(format!("meeting {} not found", req.meeting_id), None)
+                }
+                other => query_err(other),
+            })?;
+
+        let attendees: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT COALESCE(sp.name, seg.speaker_label, 'Unknown Speaker') \
+                     FROM segments seg \
+                     LEFT JOIN speakers sp ON sp.id = seg.speaker_id \
+                     WHERE seg.meeting_id = ?1 \
+                     ORDER BY 1 COLLATE NOCASE",
+                )
+                .map_err(query_err)?;
+            // Bind to a local first: a tail expression's temporaries live
+            // until the end of the block, which would outlive `stmt`.
+            let names: Vec<String> = stmt
+                .query_map(rusqlite::params![req.meeting_id], |row| row.get(0))
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            names
+        };
+
+        let scratchpad: Option<String> = conn
+            .query_row(
+                "SELECT user_scratchpad FROM meetings WHERE id = ?1",
+                rusqlite::params![req.meeting_id],
+                |row| row.get(0),
+            )
+            .map_err(query_err)?;
+
+        let summary = self.read_json_column::<Vec<SummarySection>>(
+            &conn,
+            req.meeting_id,
+            "enhanced_summary",
+        )?;
+        let action_items = self.read_json_column::<Vec<ActionItem>>(
+            &conn,
+            req.meeting_id,
+            "action_items",
+        )?;
+
+        let segment_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM segments WHERE meeting_id = ?1",
+                rusqlite::params![req.meeting_id],
+                |row| row.get(0),
+            )
+            .map_err(query_err)?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({
+                "meetingId": req.meeting_id,
+                "title": title,
+                "mode": mode,
+                "startedAt": started_at,
+                "endedAt": ended_at,
+                "attendees": attendees,
+                "userScratchpad": scratchpad,
+                "enhancedSummary": summary,
+                "actionItems": action_items,
+                "segmentCount": segment_count,
+            }))
+            .map_err(serialize_err)?,
+        )]))
+    }
+
+    /// Read one meetings JSON column and parse it; a NULL or empty column
+    /// yields None, a corrupted value degrades to None with a stderr warning
+    /// so one bad row cannot break the overview.
+    fn read_json_column<T: serde::de::DeserializeOwned>(
+        &self,
+        conn: &Connection,
+        meeting_id: i64,
+        column: &str,
+    ) -> Result<Option<T>, McpError> {
+        // Callers pass fixed column names, never user input.
+        debug_assert!(column == "enhanced_summary" || column == "action_items");
+        let raw: Option<String> = conn
+            .query_row(
+                &format!("SELECT {column} FROM meetings WHERE id = ?1"),
+                rusqlite::params![meeting_id],
+                |row| row.get(0),
+            )
+            .map_err(query_err)?;
+        let raw = match raw {
+            Some(text) if !text.trim().is_empty() => text,
+            _ => return Ok(None),
+        };
+        match serde_json::from_str(&raw) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(err) => {
+                eprintln!("kiword-mcp-server: corrupted {column} of meeting {meeting_id}: {err}");
+                Ok(None)
+            }
+        }
+    }
+
+    #[tool(
+        description = "Read transcript segments of one kiword Listen meeting by id, oldest \
+                       first. Times are absolute wall-clock epoch ms. Optionally filter \
+                       by speaker name, a wall-clock time window (overlapping segments match) or \
+                       a keyword inside the text; at most 500 segments are returned. Unknown \
+                       meeting ids are an explicit error."
+    )]
+    fn get_transcript_segment(
+        &self,
+        Parameters(req): Parameters<TranscriptSegmentRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.open_db()?;
+        conn.query_row(
+            "SELECT 1 FROM meetings WHERE id = ?1",
+            rusqlite::params![req.meeting_id],
+            |_| Ok(()),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                McpError::invalid_params(format!("meeting {} not found", req.meeting_id), None)
+            }
+            other => query_err(other),
+        })?;
+
+        let mut clauses: Vec<String> = vec!["s.meeting_id = ?1".into()];
+        let mut params: Vec<SqlValue> = vec![SqlValue::Integer(req.meeting_id)];
+        if let Some(speaker) = req.speaker_name.as_deref() {
+            clauses.push(format!(
+                "COALESCE(s.speaker_label, sp.name, 'Unknown Speaker') LIKE ?{} ESCAPE '\\'",
+                params.len() + 1
+            ));
+            params.push(SqlValue::Text(like_pattern(speaker)));
+        }
+        if let Some(range) = &req.time_range {
+            // Absolute wall-clock window; any overlap with the segment counts.
+            clauses.push(format!(
+                "s.end_ms >= ?{} AND s.start_ms <= ?{}",
+                params.len() + 1,
+                params.len() + 2
+            ));
+            params.push(SqlValue::Integer(range.start_ms));
+            params.push(SqlValue::Integer(range.end_ms));
+        }
+        if let Some(keyword) = req.keyword.as_deref() {
+            clauses.push(format!("s.text LIKE ?{} ESCAPE '\\'", params.len() + 1));
+            params.push(SqlValue::Text(like_pattern(keyword)));
+        }
+
+        let sql = format!(
+            "SELECT COALESCE(s.speaker_label, sp.name, 'Unknown Speaker') AS speaker, \
+             s.start_ms, s.end_ms, s.text, s.chapter_title \
+             FROM segments s \
+             LEFT JOIN speakers sp ON sp.id = s.speaker_id \
+             WHERE {} \
+             ORDER BY s.start_ms ASC LIMIT {}",
+            clauses.join(" AND "),
+            MAX_SEGMENTS,
+        );
+
+        let mut stmt = conn.prepare(&sql).map_err(query_err)?;
+        let segments = stmt
+            .query_map(params_from_iter(params.iter()), |row| {
+                Ok(serde_json::json!({
+                    "speakerName": row.get::<_, String>(0)?,
+                    "startMs": row.get::<_, i64>(1)?,
+                    "endMs": row.get::<_, i64>(2)?,
+                    "text": row.get::<_, String>(3)?,
+                    "chapterTitle": row.get::<_, Option<String>>(4)?,
+                }))
+            })
+            .map_err(query_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(query_err)?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({
+                "meetingId": req.meeting_id,
+                "segments": segments,
+            }))
+            .map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "Write (whole-replace) the AI-enhanced summary of one kiword Listen \
+                       meeting as titled sections. The stored summary may contain edits the \
+                       user made in the app, so read it via get_meeting_overview right \
+                       before writing and preserve those edits in your sections. An empty \
+                       sections array clears the stored summary. The user scratchpad is \
+                       never touched; unknown meeting ids are an explicit error."
+    )]
+    fn write_meeting_summary(
+        &self,
+        Parameters(req): Parameters<WriteSummaryRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let json = if req.sections.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&req.sections).map_err(serialize_err)?)
+        };
+        let updated = self.update_meeting_column(req.meeting_id, "enhanced_summary", json)?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({
+                "meetingId": req.meeting_id,
+                "summaryWritten": updated,
+            }))
+            .map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "Write (whole-replace) the AI action items of one kiword Listen meeting. \
+                       Each item is a task plus optional assignee and a status of 'open' or \
+                       'done'. An empty items array clears the stored items. The user \
+                       scratchpad is never touched; unknown meeting ids are an explicit error."
+    )]
+    fn write_meeting_action_items(
+        &self,
+        Parameters(req): Parameters<WriteActionItemsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let json = if req.items.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&req.items).map_err(serialize_err)?)
+        };
+        let updated = self.update_meeting_column(req.meeting_id, "action_items", json)?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({
+                "meetingId": req.meeting_id,
+                "actionItemsWritten": updated,
+            }))
+            .map_err(serialize_err)?,
+        )]))
+    }
+
+    /// Whole-replace one AI-owned meetings JSON column. An empty array was
+    /// already mapped to None (SQL NULL) by the callers. Write conflicts with
+    /// the main app surface as an explicit busy error after the timeout.
+    fn update_meeting_column(
+        &self,
+        meeting_id: i64,
+        column: &str,
+        json: Option<String>,
+    ) -> Result<bool, McpError> {
+        // Callers pass fixed column names, never user input.
+        debug_assert!(column == "enhanced_summary" || column == "action_items");
+        let conn = self.open_db()?;
+        let affected = conn
+            .execute(
+                &format!("UPDATE meetings SET {column} = ?1 WHERE id = ?2"),
+                rusqlite::params![json, meeting_id],
+            )
+            .map_err(|e| match e.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+                | Some(rusqlite::ErrorCode::DatabaseLocked) => McpError::internal_error(
+                    "listen.db is busy: the kiword app is writing; retry shortly",
+                    None,
+                ),
+                _ => query_err(e),
+            })?;
+        if affected == 0 {
+            return Err(McpError::invalid_params(
+                format!("meeting {meeting_id} not found"),
+                None,
+            ));
+        }
+        Ok(json.is_some())
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for ListenServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::from_build_env())
+            .with_protocol_version(ProtocolVersion::V_2025_11_25)
+        .with_instructions(
+            "Access to the kiword Listen meeting database. Read tools: list_meetings \
+             (meeting index), get_meeting_overview (metadata, attendees, AI summary, action \
+             items, user scratchpad), get_transcript_segment (speech slices), \
+             search_meetings (FTS5 transcripts plus scratchpad/summary search), \
+             get_live_transcript and get_active_participants (meeting in progress). Write \
+             tools, reserved for your workflow: write_meeting_summary whole-replaces the \
+             summary, which the user can also edit in the app, so read the latest summary \
+             via get_meeting_overview right before writing and preserve the user's edits; \
+             write_meeting_action_items whole-replaces the AI-owned action-item JSON; the \
+             user scratchpad belongs to the app alone."
+                .to_string(),
+        )
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn query_err(e: rusqlite::Error) -> McpError {
+    McpError::internal_error(format!("listen.db query failed: {e}"), None)
+}
+
+fn serialize_err(e: serde_json::Error) -> McpError {
+    McpError::internal_error(format!("serialize tool result failed: {e}"), None)
+}
+
+/// Parse "YYYY-MM-DD" (UTC midnight) to epoch milliseconds; anything else
+/// is a client parameter error.
+fn parse_date_to_ms(date: &str) -> Result<i64, McpError> {
+    let day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| {
+        McpError::invalid_params(format!("invalid date '{date}': expected YYYY-MM-DD"), None)
+    })?;
+    Ok(day
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time")
+        .and_utc()
+        .timestamp_millis())
+}
+
+/// Build an FTS5 MATCH expression: every whitespace-separated word becomes a
+/// quoted phrase so user input can never inject FTS query syntax.
+fn fts_match_expr(query: &str) -> String {
+    query
+        .split_whitespace()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Case-insensitive containment pattern for LIKE with ESCAPE '\'.
+fn like_pattern(query: &str) -> String {
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+/// Short excerpt around the first (case-insensitive) hit, +/- 60 characters,
+/// with ellipses marking truncated sides.
+fn excerpt(text: &str, query: &str) -> String {
+    const RADIUS: usize = 60;
+    let lower_text = text.to_lowercase();
+    let lower_query = query.to_lowercase();
+    let Some(pos) = lower_text.find(&lower_query) else {
+        return text.chars().take(RADIUS * 2).collect();
+    };
+    let start = pos.saturating_sub(RADIUS);
+    let end = (pos + lower_query.len() + RADIUS).min(text.len());
+    // Do not cut a multi-byte character in half.
+    let end = (start..=text.len())
+        .rev()
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(end);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(&text[start..end]);
+    if end < text.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Map one `list_meetings` row to its JSON shape.
+fn meeting_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "id": row.get::<_, i64>(0)?,
+        "title": row.get::<_, String>(1)?,
+        "mode": row.get::<_, String>(2)?,
+        "startedAt": row.get::<_, i64>(3)?,
+        "endedAt": row.get::<_, Option<i64>>(4)?,
+        "segmentCount": row.get::<_, i64>(5)?,
+        "hasSummary": row.get::<_, i64>(6)? != 0,
+    }))
+}
+
+/// Segments of the meeting in progress: its whole current timeline, capped.
+const SQL_ACTIVE_SEGMENTS: &str = "SELECT s.start_ms, s.end_ms, \
+     COALESCE(s.speaker_label, sp.name, 'Unknown Speaker') AS speaker, \
+     s.is_overlapping, s.text \
+     FROM segments s \
+     LEFT JOIN speakers sp ON sp.id = s.speaker_id \
+     WHERE s.meeting_id = ?1 \
+     ORDER BY s.start_ms ASC \
+     LIMIT ?2";
+
+/// Recent segments of completed Meetings inside the requested time window.
+const SQL_RECENT_SEGMENTS: &str = "SELECT s.start_ms, s.end_ms, \
+     COALESCE(s.speaker_label, sp.name, 'Unknown Speaker') AS speaker, \
+     s.is_overlapping, s.text \
+     FROM segments s \
+     JOIN meetings m ON m.id = s.meeting_id AND m.mode = 'meeting' \
+     LEFT JOIN speakers sp ON sp.id = s.speaker_id \
+     WHERE s.start_ms >= ?1 \
+     ORDER BY s.start_ms ASC \
+     LIMIT ?2";
+
+/// Most recent still-active Meeting row, or `None`. Only `mode = 'meeting'`
+/// counts as a meeting in progress: dictation and lecture rows never satisfy
+/// MCP consumers looking for a meeting.
+fn find_active_meeting(conn: &Connection) -> Result<Option<i64>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT id FROM meetings \
+         WHERE mode = 'meeting' AND ended_at IS NULL \
+         ORDER BY started_at DESC \
+         LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .map(Some)
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(other),
+    })
+}
+
+/// Map one transcript row to the JSON shape exposed to MCP consumers.
+fn segment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "startMs": row.get::<_, i64>(0)?,
+        "endMs": row.get::<_, i64>(1)?,
+        "speaker": row.get::<_, String>(2)?,
+        "isOverlapping": row.get::<_, bool>(3)?,
+        "text": row.get::<_, String>(4)?,
+    }))
+}
+
+fn collect_segments(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<serde_json::Value>, McpError> {
+    stmt.query_map(params, segment_row)
+        .map_err(query_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(query_err)
+}
+
+/// Resolve the database location: `--db <path>` / `--db=<path>` wins, else
+/// fall back to the standard per-user app data dir of the main app. Portable
+/// installs of the main app must pass --db explicitly (written into the
+/// Claude Desktop config by the one-click connect feature).
+fn resolve_db_path() -> PathBuf {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--db") {
+        if let Some(path) = args.get(pos + 1) {
+            return PathBuf::from(path);
+        }
+    }
+    if let Some(arg) = args.iter().find(|a| a.starts_with("--db=")) {
+        return PathBuf::from(&arg[5..]);
+    }
+    let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+    path.push(APP_IDENTIFIER);
+    path.push("listen.db");
+    path
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let db_path = resolve_db_path();
+    // Lifecycle markers on stderr: Claude Desktop captures them in its
+    // per-server log, so a vanished process (killed externally) is
+    // distinguishable from a clean exit on EOF.
+    eprintln!(
+        "[kiword-mcp-server] v{} pid={} starting, db={}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        db_path.display()
+    );
+    let server = ListenServer::new(db_path);
+    let service = server.serve(stdio()).await?;
+    service.waiting().await?;
+    eprintln!("[kiword-mcp-server] exited cleanly (stdin closed by client)");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Minimal Listen schema mirror (v2, same shape as handy_core storage:
+    /// baseline tables + Granola alignment columns + FTS5 + sync triggers).
+    const SCHEMA_SQL: &str = "
+        CREATE TABLE entities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_type TEXT NOT NULL CHECK (entity_type IN ('folder', 'person', 'company')),
+            name TEXT NOT NULL,
+            metadata TEXT,
+            UNIQUE (entity_type, name)
+        );
+        CREATE TABLE meetings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mode TEXT NOT NULL,
+            title TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER,
+            user_scratchpad TEXT,
+            enhanced_summary TEXT,
+            action_items TEXT,
+            calendar_event_id TEXT,
+            folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL
+        );
+        CREATE TABLE speakers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            source TEXT NOT NULL DEFAULT 'local',
+            google_contact_id TEXT
+        );
+        CREATE TABLE segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+            speaker_id INTEGER REFERENCES speakers(id),
+            speaker_label TEXT,
+            start_ms INTEGER NOT NULL,
+            end_ms INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            chapter_title TEXT,
+            is_overlapping BOOLEAN NOT NULL DEFAULT 0
+        );
+        CREATE VIRTUAL TABLE segments_fts USING fts5(text, content='segments', content_rowid='id');
+        CREATE TRIGGER segments_fts_insert AFTER INSERT ON segments BEGIN
+            INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+        END;
+        CREATE TRIGGER segments_fts_delete AFTER DELETE ON segments BEGIN
+            INSERT INTO segments_fts(segments_fts, rowid, text) VALUES ('delete', old.id, old.text);
+        END;
+        CREATE TRIGGER segments_fts_update AFTER UPDATE OF text ON segments BEGIN
+            INSERT INTO segments_fts(segments_fts, rowid, text) VALUES ('delete', old.id, old.text);
+            INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+        END;
+    ";
+
+    /// Unique temp db path per call so tests never share state.
+    fn temp_db_path(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "kiword-mcp-test-{tag}-{}-{n}.db",
+            std::process::id()
+        ))
+    }
+
+    /// Create a Listen-schema database at a fresh temp path and seed it.
+    fn seeded_db(tag: &str, seed: impl FnOnce(&Connection)) -> PathBuf {
+        let path = temp_db_path(tag);
+        let conn = Connection::open(&path).expect("create temp db");
+        conn.execute_batch(SCHEMA_SQL).expect("apply schema");
+        seed(&conn);
+        path
+    }
+
+    fn insert_meeting(
+        conn: &Connection,
+        mode: &str,
+        started_at: i64,
+        ended_at: Option<i64>,
+    ) -> i64 {
+        insert_meeting_titled(conn, mode, "Meeting", started_at, ended_at)
+    }
+
+    fn insert_meeting_titled(
+        conn: &Connection,
+        mode: &str,
+        title: &str,
+        started_at: i64,
+        ended_at: Option<i64>,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO meetings (mode, title, started_at, ended_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![mode, title, started_at, ended_at],
+        )
+        .expect("insert meeting");
+        conn.last_insert_rowid()
+    }
+
+    /// Write one of the AI-owned / scratchpad TEXT columns directly, as the
+    /// main app would.
+    fn set_meeting_text(conn: &Connection, column: &str, meeting_id: i64, value: Option<&str>) {
+        // Test-only fixed column names.
+        assert!(matches!(
+            column,
+            "user_scratchpad" | "enhanced_summary" | "action_items"
+        ));
+        conn.execute(
+            &format!("UPDATE meetings SET {column} = ?1 WHERE id = ?2"),
+            rusqlite::params![value, meeting_id],
+        )
+        .expect("update meeting column");
+    }
+
+    fn speaker_id(conn: &Connection, name: &str) -> i64 {
+        conn.execute("INSERT INTO speakers (name) VALUES (?1)", [name]).expect("insert speaker");
+        conn.last_insert_rowid()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_segment(
+        conn: &Connection,
+        meeting_id: i64,
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+        speaker_label: Option<&str>,
+        speaker_id: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO segments (meeting_id, speaker_id, speaker_label, start_ms, end_ms, text, is_overlapping) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            rusqlite::params![meeting_id, speaker_id, speaker_label, start_ms, end_ms, text],
+        )
+        .expect("insert segment");
+    }
+
+    /// Unwrap the single text content block of a tool result into JSON.
+    fn content_json(result: CallToolResult) -> serde_json::Value {
+        match result.content.first() {
+            Some(ContentBlock::Text(text)) => {
+                serde_json::from_str(&text.text).expect("tool text is JSON")
+            }
+            other => panic!("expected a text content block, got {other:?}"),
+        }
+    }
+
+    fn transcript_json(server: &ListenServer, minutes: Option<i64>) -> serde_json::Value {
+        let result = server
+            .get_live_transcript(Parameters(TranscriptRequest { minutes }))
+            .expect("get_live_transcript should succeed");
+        content_json(result)
+    }
+
+    fn participants_json(server: &ListenServer) -> serde_json::Value {
+        let result = server
+            .get_active_participants()
+            .expect("get_active_participants should succeed");
+        content_json(result)
+    }
+
+    fn list_json(server: &ListenServer, req: ListMeetingsRequest) -> serde_json::Value {
+        content_json(
+            server
+                .list_meetings(Parameters(req))
+                .expect("list_meetings should succeed"),
+        )
+    }
+
+    fn search_json(server: &ListenServer, req: SearchMeetingsRequest) -> serde_json::Value {
+        content_json(
+            server
+                .search_meetings(Parameters(req))
+                .expect("search_meetings should succeed"),
+        )
+    }
+
+    fn overview_json(server: &ListenServer, meeting_id: i64) -> serde_json::Value {
+        content_json(
+            server
+                .get_meeting_overview(Parameters(OverviewRequest { meeting_id }))
+                .expect("get_meeting_overview should succeed"),
+        )
+    }
+
+    fn segments_json(server: &ListenServer, req: TranscriptSegmentRequest) -> serde_json::Value {
+        content_json(
+            server
+                .get_transcript_segment(Parameters(req))
+                .expect("get_transcript_segment should succeed"),
+        )
+    }
+
+    #[test]
+    fn live_transcript_prefers_the_active_meeting() {
+        let now = now_ms();
+        let path = seeded_db("active-preferred", |conn| {
+            let done = insert_meeting(conn, "meeting", now - 3_600_000, Some(now - 1_800_000));
+            insert_segment(
+                conn,
+                done,
+                now - 2_000_000,
+                now - 1_970_000,
+                "old completed",
+                Some("Alice"),
+                None,
+            );
+            let active = insert_meeting(conn, "meeting", now - 600_000, None);
+            insert_segment(
+                conn,
+                active,
+                now - 120_000,
+                now - 90_000,
+                "live words",
+                Some("Bob"),
+                None,
+            );
+        });
+        let server = ListenServer::new(path);
+
+        let value = transcript_json(&server, None);
+
+        assert_eq!(value["meetingInProgress"], serde_json::json!(true));
+        let segments = value["segments"].as_array().expect("segments array");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0]["text"], serde_json::json!("live words"));
+        assert_eq!(segments[0]["speaker"], serde_json::json!("Bob"));
+        assert_eq!(segments[0]["startMs"], serde_json::json!(now - 120_000));
+    }
+
+    #[test]
+    fn live_transcript_without_active_meeting_uses_recent_completed_meetings() {
+        let now = now_ms();
+        let path = seeded_db("recent-completed", |conn| {
+            let done = insert_meeting(conn, "meeting", now - 3_600_000, Some(now - 600_000));
+            insert_segment(
+                conn,
+                done,
+                now - 300_000,
+                now - 280_000,
+                "recent",
+                Some("Alice"),
+                None,
+            );
+            insert_segment(
+                conn,
+                done,
+                now - 30_000_000,
+                now - 29_800_000,
+                "ancient",
+                Some("Alice"),
+                None,
+            );
+            // A recent dictation row must never appear as meeting content.
+            let dictation = insert_meeting(conn, "dictation", now - 300_000, Some(now - 240_000));
+            insert_segment(
+                conn,
+                dictation,
+                now - 200_000,
+                now - 180_000,
+                "dictated",
+                Some("Alice"),
+                None,
+            );
+        });
+        let server = ListenServer::new(path);
+
+        let value = transcript_json(&server, Some(10));
+
+        assert_eq!(value["meetingInProgress"], serde_json::json!(false));
+        assert_eq!(value["minutes"], serde_json::json!(10));
+        let segments = value["segments"].as_array().expect("segments array");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0]["text"], serde_json::json!("recent"));
+    }
+
+    #[test]
+    fn participants_distinguish_empty_active_meeting_from_none() {
+        let now = now_ms();
+        let path = seeded_db("participants", |_| {});
+        let server = ListenServer::new(path.clone());
+        let conn = Connection::open(&path).expect("reopen temp db");
+
+        // No rows at all: no active meeting.
+        let value = participants_json(&server);
+        assert_eq!(value["meetingInProgress"], serde_json::json!(false));
+        assert_eq!(value["participants"], serde_json::json!([]));
+
+        // An active lecture does not count as a meeting in progress.
+        let _lecture = insert_meeting(&conn, "lecture", now - 300_000, None);
+        let value = participants_json(&server);
+        assert_eq!(value["meetingInProgress"], serde_json::json!(false));
+        assert_eq!(value["participants"], serde_json::json!([]));
+
+        // Active Meeting with no speech yet: in progress, empty roster.
+        let active = insert_meeting(&conn, "meeting", now - 60_000, None);
+        let value = participants_json(&server);
+        assert_eq!(value["meetingInProgress"], serde_json::json!(true));
+        assert_eq!(value["participants"], serde_json::json!([]));
+
+        // Persisted segments populate the roster with label and speaker
+        // fallbacks intact (Unknown Speaker handling).
+        insert_segment(&conn, active, now - 50_000, now - 40_000, "hello", Some("Alice"), None);
+        let bob = speaker_id(&conn, "Bob");
+        insert_segment(&conn, active, now - 30_000, now - 20_000, "hi", None, Some(bob));
+        insert_segment(&conn, active, now - 15_000, now - 10_000, "...", None, None);
+        let value = participants_json(&server);
+        assert_eq!(value["meetingInProgress"], serde_json::json!(true));
+        assert_eq!(
+            value["participants"],
+            serde_json::json!(["Alice", "Bob", "Unknown Speaker"])
+        );
+    }
+
+    #[test]
+    fn missing_database_is_an_explicit_error() {
+        let path = temp_db_path("missing");
+        let _ = std::fs::remove_file(&path);
+        let server = ListenServer::new(path);
+
+        let err = server
+            .get_live_transcript(Parameters(TranscriptRequest { minutes: None }))
+            .expect_err("missing db must fail");
+        assert!(format!("{err}").contains("listen.db not found"));
+
+        let err = server.get_active_participants().expect_err("missing db must fail");
+        assert!(format!("{err}").contains("listen.db not found"));
+    }
+
+    #[test]
+    fn database_without_schema_is_a_tool_error() {
+        // A zero-byte listen.db opens read-only but has no tables to query.
+        let path = temp_db_path("no-schema");
+        std::fs::File::create(&path).expect("create empty db file");
+        let server = ListenServer::new(path);
+
+        let err = server
+            .get_live_transcript(Parameters(TranscriptRequest { minutes: None }))
+            .expect_err("missing schema must fail");
+        assert!(format!("{err}").to_lowercase().contains("no such table"));
+
+        let err = server
+            .get_active_participants()
+            .expect_err("missing schema must fail");
+        assert!(format!("{err}").to_lowercase().contains("no such table"));
+    }
+
+    #[test]
+    fn queries_leave_the_database_untouched() {
+        let now = now_ms();
+        let path = seeded_db("read-only", |conn| {
+            let active = insert_meeting(conn, "meeting", now - 60_000, None);
+            insert_segment(
+                conn,
+                active,
+                now - 50_000,
+                now - 40_000,
+                "kept",
+                Some("Alice"),
+                None,
+            );
+        });
+
+        let server = ListenServer::new(path.clone());
+        let _ = transcript_json(&server, None);
+        let _ = participants_json(&server);
+
+        let conn = Connection::open(&path).expect("reopen temp db");
+        let meetings: i64 = conn
+            .query_row("SELECT COUNT(*) FROM meetings", [], |r| r.get(0))
+            .expect("count meetings");
+        let segments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM segments", [], |r| r.get(0))
+            .expect("count segments");
+        let text: String = conn
+            .query_row("SELECT text FROM segments LIMIT 1", [], |r| r.get(0))
+            .expect("segment text");
+        assert_eq!((meetings, segments), (1, 1));
+        assert_eq!(text, "kept");
+    }
+
+    #[test]
+    fn exposes_exactly_eight_tools() {
+        let tools = ListenServer::tool_router().list_all();
+        assert_eq!(tools.len(), 8);
+    }
+
+    #[test]
+    fn list_meetings_filters_paginates_and_flags_summaries() {
+        let now = now_ms();
+        let path = seeded_db("list-filters", |conn| {
+            let older = insert_meeting_titled(conn, "meeting", "Older", now - 7_200_000, Some(now - 3_600_000));
+            let newer = insert_meeting_titled(conn, "meeting", "Newer", now - 3_600_000, Some(now - 1_800_000));
+            let live = insert_meeting_titled(conn, "meeting", "Live", now - 600_000, None);
+            insert_meeting_titled(conn, "dictation", "Dictated", now - 300_000, Some(now - 240_000));
+            insert_segment(conn, older, now - 7_000_000, now - 6_900_000, "a", None, None);
+            insert_segment(conn, newer, now - 3_500_000, now - 3_400_000, "b", None, None);
+            set_meeting_text(conn, "enhanced_summary", newer, Some(r#"[{"title":"T","content":"C"}]"#));
+            set_meeting_text(conn, "enhanced_summary", live, Some("[]"));
+        });
+        let server = ListenServer::new(path);
+
+        // Default: dictations excluded, newest first, summary flags correct.
+        let value = list_json(&server, ListMeetingsRequest {
+            start_date: None, end_date: None, status: None, mode: None,
+            folder_id: None, limit: None, offset: None,
+        });
+        let meetings = value["meetings"].as_array().expect("meetings array");
+        assert_eq!(meetings.len(), 3);
+        assert_eq!(meetings[0]["title"], serde_json::json!("Live"));
+        assert_eq!(meetings[1]["title"], serde_json::json!("Newer"));
+        assert_eq!(meetings[2]["title"], serde_json::json!("Older"));
+        assert_eq!(meetings[0]["hasSummary"], serde_json::json!(false)); // empty array
+        assert_eq!(meetings[1]["hasSummary"], serde_json::json!(true));
+        assert_eq!(meetings[1]["segmentCount"], serde_json::json!(1));
+        assert_eq!(meetings[1]["endedAt"], serde_json::json!(now - 1_800_000));
+
+        // status=completed drops the live meeting.
+        let value = list_json(&server, ListMeetingsRequest {
+            start_date: None, end_date: None,
+            status: Some(MeetingStatusFilter::Completed), mode: None,
+            folder_id: None, limit: None, offset: None,
+        });
+        let meetings = value["meetings"].as_array().expect("meetings array");
+        assert_eq!(meetings.len(), 2);
+
+        // limit/offset pagination.
+        let value = list_json(&server, ListMeetingsRequest {
+            start_date: None, end_date: None, status: None, mode: None,
+            folder_id: None, limit: Some(1), offset: Some(1),
+        });
+        let meetings = value["meetings"].as_array().expect("meetings array");
+        assert_eq!(meetings.len(), 1);
+        assert_eq!(meetings[0]["title"], serde_json::json!("Newer"));
+
+        // mode='dictation' opt-in.
+        let value = list_json(&server, ListMeetingsRequest {
+            start_date: None, end_date: None, status: None,
+            mode: Some("dictation".into()),
+            folder_id: None, limit: None, offset: None,
+        });
+        let meetings = value["meetings"].as_array().expect("meetings array");
+        assert_eq!(meetings.len(), 1);
+        assert_eq!(meetings[0]["mode"], serde_json::json!("dictation"));
+
+        // start_date filter keeps only meetings on that UTC day or later.
+        let filter_day = now - 5_400_000;
+        let date_str = chrono_date_string(filter_day);
+        let cutoff = parse_date_to_ms(&date_str).expect("self-produced date parses");
+        let value = list_json(&server, ListMeetingsRequest {
+            start_date: Some(date_str),
+            end_date: None, status: None, mode: None,
+            folder_id: None, limit: None, offset: None,
+        });
+        let meetings = value["meetings"].as_array().expect("meetings array");
+        let started = [now - 7_200_000, now - 3_600_000, now - 600_000];
+        let expected = started.iter().filter(|t| **t >= cutoff).count();
+        assert_eq!(meetings.len(), expected);
+    }
+
+    #[test]
+    fn list_meetings_rejects_malformed_dates() {
+        let path = seeded_db("list-bad-date", |_| {});
+        let server = ListenServer::new(path);
+
+        let err = server
+            .list_meetings(Parameters(ListMeetingsRequest {
+                start_date: Some("07/2026".into()),
+                end_date: None, status: None, mode: None,
+                folder_id: None, limit: None, offset: None,
+            }))
+            .expect_err("malformed date must fail");
+        assert!(format!("{err}").contains("invalid date"));
+    }
+
+    #[test]
+    fn search_transcripts_uses_fts_and_wall_clock_times() {
+        let now = now_ms();
+        let path = seeded_db("search-transcripts", |conn| {
+            let hit = insert_meeting_titled(conn, "meeting", "Budget", now - 3_600_000, Some(now - 1_800_000));
+            insert_segment(
+                conn,
+                hit,
+                now - 3_500_000,
+                now - 3_490_000,
+                "the quarterly revenue forecast looks strong",
+                Some("Alice"),
+                None,
+            );
+            // A dictation with the same word must never surface.
+            let dictation = insert_meeting_titled(conn, "dictation", "Dictated", now - 600_000, Some(now - 540_000));
+            insert_segment(conn, dictation, now - 590_000, now - 580_000, "revenue", None, None);
+            // A meeting without the term stays out of the results.
+            let quiet = insert_meeting_titled(conn, "meeting", "Quiet", now - 1_800_000, Some(now - 900_000));
+            insert_segment(conn, quiet, now - 1_700_000, now - 1_690_000, "nothing here", None, None);
+        });
+        let server = ListenServer::new(path);
+
+        let value = search_json(&server, SearchMeetingsRequest {
+            query: "revenue".into(),
+            scope: None,
+            limit: None,
+        });
+        let results = value["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["meetingId"], serde_json::json!(1));
+        assert_eq!(results[0]["title"], serde_json::json!("Budget"));
+        let snippet = results[0]["snippet"].as_str().expect("snippet string");
+        assert!(snippet.contains("[revenue]"), "snippet marks the hit: {snippet}");
+        assert_eq!(results[0]["startMs"], serde_json::json!(now - 3_500_000));
+
+        // Multiple words AND together: a non-matching second term yields 0.
+        let value = search_json(&server, SearchMeetingsRequest {
+            query: "revenue missingword".into(),
+            scope: Some(SearchScope::Transcripts),
+            limit: None,
+        });
+        let results = value["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 0);
+
+        // FTS syntax in user input never escapes: a stray quote is treated as
+        // a literal term (tokenized to `looks`) instead of a syntax error.
+        let value = search_json(&server, SearchMeetingsRequest {
+            query: "revenue \"looks".into(),
+            scope: Some(SearchScope::Transcripts),
+            limit: None,
+        });
+        let results = value["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["meetingId"], serde_json::json!(1));
+
+        // Empty/whitespace query: no FTS syntax error, just no results.
+        let value = search_json(&server, SearchMeetingsRequest {
+            query: "   ".into(),
+            scope: None,
+            limit: None,
+        });
+        assert_eq!(value["results"].as_array().expect("results array").len(), 0);
+    }
+
+    #[test]
+    fn search_scratchpad_and_summary_return_excerpts() {
+        let now = now_ms();
+        let path = seeded_db("search-columns", |conn| {
+            let id = insert_meeting_titled(conn, "meeting", "Sync", now - 3_600_000, Some(now - 1_800_000));
+            set_meeting_text(
+                conn,
+                "user_scratchpad",
+                id,
+                Some("follow up with Alice about the budget review next week"),
+            );
+            set_meeting_text(
+                conn,
+                "enhanced_summary",
+                id,
+                Some(r#"[{"title":"Decisions","content":"Team approved the roadmap"}]"#),
+            );
+            // Dictation rows are excluded from every scope.
+            let dictation = insert_meeting_titled(conn, "dictation", "Dictated", now - 600_000, Some(now - 540_000));
+            set_meeting_text(conn, "user_scratchpad", dictation, Some("budget notes"));
+        });
+        let server = ListenServer::new(path);
+
+        let value = search_json(&server, SearchMeetingsRequest {
+            query: "budget".into(),
+            scope: Some(SearchScope::Scratchpad),
+            limit: None,
+        });
+        let results = value["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["meetingId"], serde_json::json!(1));
+        let excerpt_text = results[0]["excerpt"].as_str().expect("excerpt string");
+        assert!(excerpt_text.contains("budget"), "excerpt contains hit: {excerpt_text}");
+
+        let value = search_json(&server, SearchMeetingsRequest {
+            query: "roadmap".into(),
+            scope: Some(SearchScope::Summary),
+            limit: None,
+        });
+        let results = value["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 1);
+        assert!(results[0]["excerpt"].as_str().expect("excerpt").contains("roadmap"));
+
+        // A summary scope query that only exists in scratchpad finds nothing.
+        let value = search_json(&server, SearchMeetingsRequest {
+            query: "follow up".into(),
+            scope: Some(SearchScope::Summary),
+            limit: None,
+        });
+        assert_eq!(value["results"].as_array().expect("results").len(), 0);
+    }
+
+    #[test]
+    fn overview_returns_metadata_without_raw_transcript() {
+        let now = now_ms();
+        let path = seeded_db("overview", |conn| {
+            let id = insert_meeting_titled(conn, "meeting", "Review", now - 3_600_000, Some(now - 1_800_000));
+            let alice = speaker_id(conn, "Alice");
+            insert_segment(conn, id, now - 3_500_000, now - 3_490_000, "secret words", Some("Alice"), None);
+            insert_segment(conn, id, now - 3_400_000, now - 3_390_000, "more", None, Some(alice));
+            insert_segment(conn, id, now - 3_300_000, now - 3_290_000, "unlabeled", None, None);
+            set_meeting_text(conn, "user_scratchpad", id, Some("my own notes"));
+            set_meeting_text(
+                conn,
+                "enhanced_summary",
+                id,
+                Some(r#"[{"title":"Key Points","content":"Discussed budget"}]"#),
+            );
+            set_meeting_text(
+                conn,
+                "action_items",
+                id,
+                Some(r#"[{"task":"Send recap","assignee":"Alice","status":"open"}]"#),
+            );
+        });
+        let server = ListenServer::new(path);
+
+        let value = overview_json(&server, 1);
+
+        assert_eq!(value["title"], serde_json::json!("Review"));
+        assert_eq!(value["startedAt"], serde_json::json!(now - 3_600_000));
+        assert_eq!(value["endedAt"], serde_json::json!(now - 1_800_000));
+        assert_eq!(
+            value["attendees"],
+            serde_json::json!(["Alice", "Unknown Speaker"])
+        );
+        assert_eq!(value["userScratchpad"], serde_json::json!("my own notes"));
+        let summary = value["enhancedSummary"].as_array().expect("summary sections");
+        assert_eq!(summary[0]["title"], serde_json::json!("Key Points"));
+        assert_eq!(summary[0]["content"], serde_json::json!("Discussed budget"));
+        let items = value["actionItems"].as_array().expect("action items");
+        assert_eq!(items[0]["task"], serde_json::json!("Send recap"));
+        assert_eq!(items[0]["status"], serde_json::json!("open"));
+        assert_eq!(value["segmentCount"], serde_json::json!(3));
+
+        // The raw transcript must never leak through the overview.
+        let obj = value.as_object().expect("overview object");
+        assert!(!obj.contains_key("segments"));
+        let dumped = serde_json::to_string(&value).expect("serialize overview");
+        assert!(!dumped.contains("secret words"));
+    }
+
+    #[test]
+    fn overview_unknown_id_and_corrupted_json_are_handled() {
+        let path = seeded_db("overview-edges", |conn| {
+            let id = insert_meeting(conn, "meeting", now_ms() - 60_000, None);
+            set_meeting_text(conn, "enhanced_summary", id, Some("{not json"));
+        });
+        let server = ListenServer::new(path);
+
+        let err = server
+            .get_meeting_overview(Parameters(OverviewRequest { meeting_id: 999 }))
+            .expect_err("unknown id must fail");
+        assert!(format!("{err}").contains("meeting 999 not found"));
+
+        // Corrupted summary degrades to null instead of failing the tool.
+        let value = overview_json(&server, 1);
+        assert!(value["enhancedSummary"].is_null());
+        assert!(value["actionItems"].is_null());
+    }
+
+    #[test]
+    fn transcript_segments_filter_and_use_wall_clock_times() {
+        let now = now_ms();
+        let start = now - 3_600_000;
+        let path = seeded_db("segments-filter", |conn| {
+            let id = insert_meeting_titled(conn, "meeting", "Filters", start, Some(start + 1_800_000));
+            insert_segment(conn, id, start, start + 10_000, "alpha intro", Some("Alice"), None);
+            insert_segment(conn, id, start + 60_000, start + 70_000, "beta budget", Some("Bob"), None);
+            insert_segment(conn, id, start + 120_000, start + 130_000, "gamma wrap", Some("Alice"), None);
+        });
+        let server = ListenServer::new(path);
+
+        // Unfiltered: oldest first, wall-clock ms, chapter title passthrough.
+        let value = segments_json(&server, TranscriptSegmentRequest {
+            meeting_id: 1, speaker_name: None, time_range: None, keyword: None,
+        });
+        let segments = value["segments"].as_array().expect("segments array");
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0]["speakerName"], serde_json::json!("Alice"));
+        assert_eq!(segments[0]["startMs"], serde_json::json!(start));
+        assert_eq!(segments[1]["startMs"], serde_json::json!(start + 60_000));
+        assert_eq!(segments[1]["endMs"], serde_json::json!(start + 70_000));
+        assert!(segments[0]["chapterTitle"].is_null());
+
+        // Speaker filter.
+        let value = segments_json(&server, TranscriptSegmentRequest {
+            meeting_id: 1, speaker_name: Some("bob".into()), time_range: None, keyword: None,
+        });
+        let segments = value["segments"].as_array().expect("segments array");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0]["text"], serde_json::json!("beta budget"));
+
+        // Keyword filter (case-insensitive LIKE).
+        let value = segments_json(&server, TranscriptSegmentRequest {
+            meeting_id: 1, speaker_name: None, time_range: None, keyword: Some("BUDGET".into()),
+        });
+        let segments = value["segments"].as_array().expect("segments array");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0]["speakerName"], serde_json::json!("Bob"));
+
+        // Absolute time window with overlap semantics: start+55s..start+65s
+        // catches the start+60s..start+70s segment only.
+        let value = segments_json(&server, TranscriptSegmentRequest {
+            meeting_id: 1, speaker_name: None,
+            time_range: Some(TimeRange { start_ms: start + 55_000, end_ms: start + 65_000 }),
+            keyword: None,
+        });
+        let segments = value["segments"].as_array().expect("segments array");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0]["text"], serde_json::json!("beta budget"));
+
+        // Unknown meeting is an explicit error.
+        let err = server
+            .get_transcript_segment(Parameters(TranscriptSegmentRequest {
+                meeting_id: 42, speaker_name: None, time_range: None, keyword: None,
+            }))
+            .expect_err("unknown meeting must fail");
+        assert!(format!("{err}").contains("meeting 42 not found"));
+    }
+}
+
+/// UTC "YYYY-MM-DD" for a timestamp, the exact inverse of parse_date_to_ms.
+fn chrono_date_string(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .expect("timestamp in range")
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string()
+}

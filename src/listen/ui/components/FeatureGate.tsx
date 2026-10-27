@@ -1,11 +1,10 @@
 import React, { useState, useCallback, useEffect } from "react";
-import { useSubscriptionAccess } from "@/kiword/hooks/useSubscriptionAccess";
-import { useWordQuota } from "@/kiword/hooks/useWordQuota";
-import { SubscriptionCTAModal } from "./SubscriptionCTAModal";
+import { useSubscriptionAccess } from "../hooks/useSubscriptionAccess";
+import { useWordQuota } from "../hooks/useWordQuota";
 
 interface FeatureGateProps {
   children: React.ReactNode;
-  /** 触发限制时显示的 fallback（默认弹出 SubscriptionCTAModal） */
+  /** 触发限制时显示的 fallback（例如订阅引导弹窗） */
   fallback?: React.ReactNode;
   /** 功能门控前的回调，可用于前置检查 */
   onBeforeAction?: () => Promise<boolean> | boolean;
@@ -58,15 +57,6 @@ export const FeatureGate: React.FC<FeatureGateProps> = ({
     setIsChecking(false);
   }, [hasAccess, isFree, isExceeded, refresh, onBeforeAction]);
 
-  const handleCloseCTA = useCallback(() => {
-    setShowCTA(false);
-  }, []);
-
-  const handleSubscribeSuccess = useCallback(() => {
-    setShowCTA(false);
-    refresh();
-  }, [refresh]);
-
   // Pro 用户直接放行
   if (hasAccess) return <>{children}</>;
 
@@ -74,15 +64,7 @@ export const FeatureGate: React.FC<FeatureGateProps> = ({
   // 超限时展示 CTA 弹窗
   return (
     <>
-      {showCTA
-        ? (fallback ?? (
-            <SubscriptionCTAModal
-              isOpen={showCTA}
-              onClose={handleCloseCTA}
-              trigger="wordLimit"
-            />
-          ))
-        : null}
+      {showCTA ? fallback : null}
 
       <div onClick={handleAction} style={{ display: "contents" }}>
         {children}

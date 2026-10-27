@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "الأذونات المطلوبة",
-      "description": ".يحتاج Handy إلى بعض الأذونات ليعمل بشكل صحيح",
+      "description": ".يحتاج Listen إلى بعض الأذونات ليعمل بشكل صحيح",
       "microphone": {
         "title": "الوصول إلى الميكروفون",
         "description": ".مطلوب لسماع صوتك من أجل التفريغ الصوتي"
@@ -158,7 +158,7 @@
     "general": {
       "title": "عام",
       "shortcut": {
-        "title": "اختصارات Handy",
+        "title": "اختصارات Listen",
         "description": "إعداد اختصارات لوحة المفاتيح لبدء تسجيل التفريغ الصوتي",
         "loading": "...جاري تحميل الاختصارات",
         "none": "لا توجد اختصارات مجهزة",
@@ -270,11 +270,11 @@
       },
       "autostart": {
         "label": "التشغيل عند بدء التشغيل",
-        "description": ".بدء تشغيل Handy تلقائياً عند تسجيل الدخول إلى جهاز الكمبيوتر الخاص بك"
+        "description": ".بدء تشغيل Listen تلقائياً عند تسجيل الدخول إلى جهاز الكمبيوتر الخاص بك"
       },
       "showTrayIcon": {
         "label": "إظهار أيقونة شريط النظام",
-        "description": ".عرض أيقونة Handy في شريط النظام"
+        "description": ".عرض أيقونة Listen في شريط النظام"
       },
       "overlay": {
         "style": {
@@ -469,7 +469,7 @@
       },
       "updateChecks": {
         "label": "التحقق من وجود تحديثات",
-        "description": "التحقق تلقائياً من وجود إصدارات جديدة من Handy",
+        "description": "التحقق تلقائياً من وجود إصدارات جديدة من Listen",
         "lockedDescription": "معطّل بواسطة إعدادات النظام (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -547,7 +547,7 @@
       },
       "keyboardDiagnostic": {
         "title": "تشخيص لوحة المفاتيح",
-        "description": "يتحقق مما إذا كانت أحداث لوحة المفاتيح تصل إلى Handy. يُسجَّل عدد الأحداث فقط — ولا تُسجَّل أبدًا المفاتيح التي تضغط عليها.",
+        "description": "يتحقق مما إذا كانت أحداث لوحة المفاتيح تصل إلى Listen. يُسجَّل عدد الأحداث فقط — ولا تُسجَّل أبدًا المفاتيح التي تضغط عليها.",
         "run": "تشغيل تشخيص لمدة 10 ثوانٍ",
         "running": "جارٍ الاستماع… اضغط اختصارك عدة مرات (مثل Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -561,7 +561,7 @@
         "mouse": "الماوس",
         "verdictBlocked": "يحجب Secure Input أحداث المفاتيح — لا يمكن للاختصارات التي تتضمن مفتاحًا عاديًا أن تعمل حتى تُحلّ المشكلة.",
         "verdictSuspicious": "وصلت أحداث مفاتيح التعديل لكن لم يصل أي حدث مفتاح — هناك شيء يمنع المفاتيح رغم أن Secure Input يظهر معطلاً. يُرجى الإبلاغ عن ذلك على GitHub.",
-        "verdictOk": "أحداث المفاتيح تصل إلى Handy بشكل طبيعي.",
+        "verdictOk": "أحداث المفاتيح تصل إلى Listen بشكل طبيعي.",
         "verdictNoEvents": "لم يُسجَّل أي حدث — هل ضغطت أي مفاتيح أثناء الاختبار؟",
         "failed": "فشل التشخيص: {{error}}"
       },
@@ -584,11 +584,11 @@
       "title": "حول",
       "version": {
         "title": "الإصدار",
-        "description": "الإصدار الحالي من Handy"
+        "description": "الإصدار الحالي من Listen"
       },
       "appDataDirectory": {
         "title": "مجلد بيانات التطبيق",
-        "description": "الموقع الذي يخزن فيه Handy بياناته"
+        "description": "الموقع الذي يخزن فيه Listen بياناته"
       },
       "sourceCode": {
         "title": "كود المصدر",
@@ -597,7 +597,7 @@
       },
       "supportDevelopment": {
         "title": "دعم التطوير",
-        "description": "ساعدنا في مواصلة بناء Handy",
+        "description": "ساعدنا في مواصلة بناء Listen",
         "button": "تبرع"
       },
       "acknowledgments": {
@@ -605,12 +605,12 @@
         "ggml": {
           "title": "ggml",
           "description": "استنتاج عالي الأداء لنموذج التعرف التلقائي على الكلام Whisper من OpenAI",
-          "details": ".يستخدم Handy برنامج ggml لمعالجة سريعة ومحلية لتحويل الكلام إلى نص. شكراً للعمل الرائع الذي قام به Georgi Gerganov والمساهمون"
+          "details": ".يستخدم Listen برنامج ggml لمعالجة سريعة ومحلية لتحويل الكلام إلى نص. شكراً للعمل الرائع الذي قام به Georgi Gerganov والمساهمون"
         }
       },
       "whatsNewUpdates": {
         "label": "إظهار الجديد",
-        "description": "إظهار ملاحظات الإصدار بعد تحديثات Handy"
+        "description": "إظهار ملاحظات الإصدار بعد تحديثات Listen"
       }
     },
     "modelSettings": {
@@ -633,7 +633,7 @@
       "searchPlaceholder": "ابحث عن النماذج بالاسم…",
       "rescan": {
         "label": "إعادة الفحص",
-        "tooltip": "إعادة الفحص بحثًا عن النماذج المضافة إلى مجلد النماذج أو ذاكرة Hugging Face التخزينية المؤقتة خارج Handy"
+        "tooltip": "إعادة الفحص بحثًا عن النماذج المضافة إلى مجلد النماذج أو ذاكرة Hugging Face التخزينية المؤقتة خارج Listen"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "لم يتم العثور على خيارات"
   },
   "accessibility": {
-    "permissionsDescription": ".يحتاج Handy إلى أذونات إمكانية الوصول لكتابة النص المفرغ",
+    "permissionsDescription": ".يحتاج Listen إلى أذونات إمكانية الوصول لكتابة النص المفرغ",
     "openSettings": "فتح إعدادات النظام"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "لغة التطبيق",
-    "description": "تغيير لغة واجهة Handy"
+    "description": "تغيير لغة واجهة Listen"
   },
   "theme": {
     "title": "سمة التطبيق",
-    "description": "اختر ما إذا كان Handy يتبع مظهر النظام أو يبقى فاتحًا أو داكنًا",
+    "description": "اختر ما إذا كان Listen يتبع مظهر النظام أو يبقى فاتحًا أو داكنًا",
     "options": {
       "system": "النظام",
       "light": "فاتح",
@@ -701,7 +701,7 @@
     "processing": "...جاري المعالجة"
   },
   "whatsNew": {
-    "title": "الجديد في Handy v{{version}}"
+    "title": "الجديد في Listen v{{version}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "قد يحظر {{name}} اختصارًا واحدًا",
@@ -713,5 +713,139 @@
     "learnMore": "كيفية الإصلاح",
     "recorderBlocked": "لا يمكن تسجيل الاختصارات الآن — يحجب Secure Input في macOS أحداث المفاتيح. عالج تحذير Secure Input أولاً.",
     "dismiss": "تجاهل"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "جارٍ التسجيل",
+      "paused": "متوقف مؤقتًا",
+      "finalizing": "جارٍ الإنهاء…",
+      "modeMeeting": "اجتماع",
+      "modeLecture": "محاضرة",
+      "modeDictation": "إملاء"
+    },
+    "app": {
+      "nav": {
+        "meeting": "اجتماع",
+        "lecture": "محاضرة",
+        "dictation": "إملاء",
+        "history": "السجل",
+        "speakers": "المتحدثون",
+        "settings": "الإعدادات"
+      },
+      "comingSoon": "هذه الوحدة قيد الإنشاء.",
+      "navAriaLabel": "التنقل"
+    },
+    "history": {
+      "searchPlaceholder": "البحث في الجلسات…",
+      "searchAriaLabel": "البحث في الجلسات",
+      "empty": "لا توجد جلسات بعد.",
+      "noResults": "لا توجد جلسات مطابقة للبحث.",
+      "loadError": "فشل تحميل السجل.",
+      "segmentsCount": "{{count}} مقاطع",
+      "unknownSpeaker": "متحدث غير معروف",
+      "overlapping": "تداخل",
+      "delete": "حذف",
+      "deleteConfirmTitle": "حذف الجلسة",
+      "deleteConfirmBody": "حذف \"{{title}}\"؟ ستتم إزالة النص نهائيًا.",
+      "deleteConfirmAction": "حذف",
+      "cancel": "إلغاء",
+      "back": "رجوع",
+      "noSegments": "لا يوجد نص في هذه الجلسة."
+    },
+    "speakers": {
+      "empty": "لا يوجد متحدثون بعد. تظهر الأسماء الملتقطة في الاجتماعات هنا تلقائيًا.",
+      "unknownSpeaker": "متحدث غير معروف",
+      "unknownHint": "خيار النظام للكلمات غير المنسوبة.",
+      "add": "إضافة متحدث",
+      "rename": "إعادة تسمية",
+      "delete": "حذف",
+      "nameLabel": "الاسم",
+      "namePlaceholder": "اسم المتحدث",
+      "createAction": "إضافة",
+      "renameAction": "حفظ",
+      "createError": "تعذّر إضافة المتحدث.",
+      "renameError": "تعذّر إعادة تسمية المتحدث.",
+      "deleteConfirmTitle": "حذف المتحدث",
+      "deleteConfirmBody": "حذف \"{{name}}\"؟ ستُنسب مقاطعه إلى المتحدث غير المعروف.",
+      "deleteConfirmAction": "حذف",
+      "cancel": "إلغاء",
+      "loadError": "تعذّر تحميل المتحدثين."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "يضيف kiword Listen إلى إعدادات MCP في Claude Desktop بنقرة واحدة. يتم تشغيل خادم MCP المحلي بواسطة Claude Desktop عند الحاجة، ولا يشغّله kiword في الخلفية.",
+      "action": "ربط Claude Desktop",
+      "connected": "تم الربط. أعد تشغيل Claude Desktop لتطبيق التغيير.",
+      "configPath": "تمت كتابة الإعداد إلى {{path}}",
+      "restart": "إعادة تشغيل Claude Desktop",
+      "restartPending": "جارٍ إعادة تشغيل Claude Desktop…",
+      "restartWarning": "سيتم إغلاق جميع عمليات Claude Desktop قسراً؛ ستتقطع المحادثات غير المحفوظة. هل تريد إعادة التشغيل الآن؟",
+      "restartConfirm": "إعادة التشغيل الآن",
+      "cancel": "إلغاء",
+      "restarted": "تمت إعادة تشغيل Claude Desktop وأصبحت الإعدادات سارية.",
+      "restartNotRunning": "Claude Desktop لا يعمل؛ ستُطبَّق الإعدادات عند التشغيل التالي.",
+      "errorRestartKill": "تعذر إغلاق Claude Desktop: {{message}}. أغلقه يدوياً وأعد فتحه لتطبيق الإعدادات.",
+      "errorRestartLaunch": "تم إغلاق Claude Desktop لكن تعذر إعادة تشغيله: {{message}}. يرجى فتحه يدوياً.",
+      "errorRestartUnsupported": "إعادة التشغيل التلقائية مدعومة على Windows فقط. يرجى إعادة تشغيل Claude Desktop يدوياً.",
+      "errorMissingServerExecutable": "لم يتم العثور على ملف تشغيل خادم MCP الخاص بـ kiword في {{exePath}}. أعد تثبيت kiword Listen وحاول مرة أخرى.",
+      "errorInvalidConfig": "تعذّرت قراءة إعداد Claude Desktop في {{configPath}}: {{message}}",
+      "errorConfigWriteFailed": "تعذّرت كتابة إعداد Claude Desktop في {{configPath}}: {{message}}",
+      "errorUnexpected": "خطأ غير متوقع: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "التطبيق المطلوب التقاطه",
+      "pickPlaceholder": "اختر تطبيقًا…",
+      "loading": "جارٍ التحميل…",
+      "refresh": "تحديث قائمة التطبيقات",
+      "empty": "لم يتم العثور على تطبيقات جاهزة للالتقاط. افتح تطبيق اجتماعاتك ثم حدّث القائمة.",
+      "start": "بدء الاجتماع",
+      "pause": "إيقاف مؤقت",
+      "resume": "استئناف",
+      "stop": "الإيقاف والحفظ",
+      "discard": "تجاهل",
+      "discardConfirmTitle": "تجاهل هذا الاجتماع؟",
+      "discardConfirmBody": "سيتم تجاهل كل ما تم تسجيله حتى الآن. لا يمكن التراجع عن هذا الإجراء.",
+      "discardConfirmAction": "تجاهل",
+      "keepRecording": "متابعة التسجيل",
+      "recordingFrom": "جارٍ التسجيل من {{source}}",
+      "pausedFrom": "متوقف مؤقتًا — {{source}}",
+      "finalizing": "جارٍ الإنهاء… يتم حفظ نص اجتماعك.",
+      "processLoadError": "تعذّر سرد التطبيقات.",
+      "startError": "تعذّر بدء الجلسة.",
+      "pauseError": "تعذّر إيقاف الجلسة مؤقتًا.",
+      "resumeError": "تعذّرت استئناف الجلسة.",
+      "stopError": "تعذّر حفظ الجلسة.",
+      "cancelError": "تعذّر تجاهل الجلسة.",
+      "staleProcess": "التطبيق \"{{name}}\" لم يعد متاحًا. اختر تطبيقًا آخر.",
+      "sessionAria": "حالة جلسة الاجتماع"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "الإصدار",
+          "description": "الإصدار الحالي من Listen"
+        },
+        "supportDevelopment": {
+          "title": "دعم التطوير",
+          "description": "ساعدنا في مواصلة تطوير Listen",
+          "button": "تبرّع"
+        },
+        "sourceCode": {
+          "title": "الشيفرة المصدرية",
+          "description": "اطّلع على الشيفرة المصدرية وساهم في المشروع",
+          "button": "عرض على GitHub"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "تطبيق مجاني مفتوح المصدر وقابل للتوسيع لتحويل الكلام إلى نص يعمل بالكامل دون اتصال.",
+            "details": "Listen مبني على Handy. الشكر لـ cjpais ومساهمي Handy على عملهم الرائع."
+          },
+          "ggml": {
+            "details": "يعتمد تحويل الكلام إلى نص المحلي في Listen على transcribe.cpp و ggml. الشكر لـ Georgi Gerganov والمساهمين على عملهم المذهل."
+          }
+        }
+      }
+    }
   }
 }

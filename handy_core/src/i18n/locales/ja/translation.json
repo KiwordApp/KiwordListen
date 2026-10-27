@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "権限が必要です",
-      "description": "Handy が正常に動作するにはいくつかの権限が必要です。",
+      "description": "Listen が正常に動作するにはいくつかの権限が必要です。",
       "microphone": {
         "title": "マイクへのアクセス",
         "description": "文字起こしのためにあなたの声を聞くために必要です。"
@@ -175,13 +175,13 @@
       "searchPlaceholder": "モデルを名前で検索…",
       "rescan": {
         "label": "再スキャン",
-        "tooltip": "Handy を使わずに models フォルダーまたは Hugging Face キャッシュに追加されたモデルを再スキャンします"
+        "tooltip": "Listen を使わずに models フォルダーまたは Hugging Face キャッシュに追加されたモデルを再スキャンします"
       }
     },
     "general": {
       "title": "一般",
       "shortcut": {
-        "title": "Handy ショートカット",
+        "title": "Listen ショートカット",
         "description": "音声録音を開始するキーボードショートカットを設定",
         "loading": "ショートカットを読み込み中…",
         "none": "ショートカットが設定されていません",
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "起動時に実行",
-        "description": "コンピューターにログインしたときに Handy を自動的に起動。"
+        "description": "コンピューターにログインしたときに Listen を自動的に起動。"
       },
       "showTrayIcon": {
         "label": "トレイアイコンを表示",
-        "description": "システムトレイに Handy のアイコンを表示します。"
+        "description": "システムトレイに Listen のアイコンを表示します。"
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "アップデートを確認",
-        "description": "Handy の新しいバージョンを自動的にチェック",
+        "description": "Listen の新しいバージョンを自動的にチェック",
         "lockedDescription": "システム設定により無効化されています (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -570,7 +570,7 @@
       },
       "keyboardDiagnostic": {
         "title": "キーボード診断",
-        "description": "キーボードイベントが Handy に届いているかを確認します。記録されるのはイベント数のみで、押したキーの内容は記録されません。",
+        "description": "キーボードイベントが Listen に届いているかを確認します。記録されるのはイベント数のみで、押したキーの内容は記録されません。",
         "run": "10 秒間の診断を実行",
         "running": "待機中… ショートカットを数回押してください (例: Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -584,7 +584,7 @@
         "mouse": "マウス",
         "verdictBlocked": "Secure Input がキーイベントをブロックしています。解消されるまで、通常キーを含むショートカットは動作しません。",
         "verdictSuspicious": "修飾キーのイベントは届いていますが、キーイベントは届いていません。Secure Input は無効と報告されているのに、何かがキーを抑制しています。GitHub で報告してください。",
-        "verdictOk": "キーイベントは Handy に正常に届いています。",
+        "verdictOk": "キーイベントは Listen に正常に届いています。",
         "verdictNoEvents": "イベントを検出できませんでした。テスト中にキーを押しましたか？",
         "failed": "診断に失敗しました: {{error}}"
       },
@@ -607,11 +607,11 @@
       "title": "概要",
       "version": {
         "title": "バージョン",
-        "description": "Handy の現在のバージョン"
+        "description": "Listen の現在のバージョン"
       },
       "appDataDirectory": {
         "title": "アプリデータディレクトリ",
-        "description": "Handy がデータを保存する場所"
+        "description": "Listen がデータを保存する場所"
       },
       "sourceCode": {
         "title": "ソースコード",
@@ -620,7 +620,7 @@
       },
       "supportDevelopment": {
         "title": "開発を支援",
-        "description": "Handy の開発を支援してください",
+        "description": "Listen の開発を支援してください",
         "button": "寄付する"
       },
       "acknowledgments": {
@@ -628,12 +628,12 @@
         "ggml": {
           "title": "ggml",
           "description": "オンデバイス機械学習推論のための高性能テンソルライブラリ",
-          "details": "Handy のローカルの音声からテキストへの文字起こしは transcribe.cpp と ggml を基盤としています。Georgi Gerganov 氏と貢献者の皆様の素晴らしい仕事に感謝します。"
+          "details": "Listen のローカルの音声からテキストへの文字起こしは transcribe.cpp と ggml を基盤としています。Georgi Gerganov 氏と貢献者の皆様の素晴らしい仕事に感謝します。"
         }
       },
       "whatsNewUpdates": {
         "label": "新機能を表示",
-        "description": "Handy のアップデート後にリリースノートを表示"
+        "description": "Listen のアップデート後にリリースノートを表示"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "オプションが見つかりません"
   },
   "accessibility": {
-    "permissionsDescription": "Handy が文字起こしテキストを入力するには、アクセシビリティ権限が必要です。",
+    "permissionsDescription": "Listen が文字起こしテキストを入力するには、アクセシビリティ権限が必要です。",
     "openSettings": "システム設定を開く"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "アプリの言語",
-    "description": "Handy インターフェースの言語を変更"
+    "description": "Listen インターフェースの言語を変更"
   },
   "theme": {
     "title": "アプリのテーマ",
-    "description": "Handy をシステムのテーマに合わせるか、ライトまたはダークで固定するかを選択します",
+    "description": "Listen をシステムのテーマに合わせるか、ライトまたはダークで固定するかを選択します",
     "options": {
       "system": "システム",
       "light": "ライト",
@@ -701,7 +701,7 @@
     "processing": "処理中…"
   },
   "whatsNew": {
-    "title": "Handy v{{version}} の新機能"
+    "title": "Listen v{{version}} の新機能"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} が1個のショートカットをブロックしている可能性があります",
@@ -713,5 +713,139 @@
     "learnMore": "解決方法",
     "recorderBlocked": "現在ショートカットを記録できません。macOS の Secure Input がキーイベントをブロックしています。先に Secure Input の警告を解消してください。",
     "dismiss": "閉じる"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "録音中",
+      "paused": "一時停止",
+      "finalizing": "仕上げ中…",
+      "modeMeeting": "会議",
+      "modeLecture": "講義",
+      "modeDictation": "文字起こし入力"
+    },
+    "app": {
+      "nav": {
+        "meeting": "会議",
+        "lecture": "講義",
+        "dictation": "文字起こし入力",
+        "history": "履歴",
+        "speakers": "話者",
+        "settings": "設定"
+      },
+      "comingSoon": "このモジュールは準備中です。",
+      "navAriaLabel": "ナビゲーション"
+    },
+    "history": {
+      "searchPlaceholder": "セッションを検索…",
+      "searchAriaLabel": "セッションを検索",
+      "empty": "セッションはまだありません。",
+      "noResults": "検索に一致するセッションはありません。",
+      "loadError": "履歴の読み込みに失敗しました。",
+      "segmentsCount": "{{count}} 個のセグメント",
+      "unknownSpeaker": "不明な話者",
+      "overlapping": "重複発話",
+      "delete": "削除",
+      "deleteConfirmTitle": "セッションを削除",
+      "deleteConfirmBody": "「{{title}}」を削除しますか？文字起こしは完全に削除されます。",
+      "deleteConfirmAction": "削除",
+      "cancel": "キャンセル",
+      "back": "戻る",
+      "noSegments": "このセッションには文字起こしがありません。"
+    },
+    "speakers": {
+      "empty": "話者はまだいません。会議で検出された名前はここに自動的に表示されます。",
+      "unknownSpeaker": "不明な話者",
+      "unknownHint": "話者を特定できなかった発言の既定の帰属先。",
+      "add": "話者を追加",
+      "rename": "名前を変更",
+      "delete": "削除",
+      "nameLabel": "名前",
+      "namePlaceholder": "話者の名前",
+      "createAction": "追加",
+      "renameAction": "保存",
+      "createError": "話者を追加できませんでした。",
+      "renameError": "話者の名前を変更できませんでした。",
+      "deleteConfirmTitle": "話者を削除",
+      "deleteConfirmBody": "「{{name}}」を削除しますか？この話者の発言は不明な話者に振り替えられます。",
+      "deleteConfirmAction": "削除",
+      "cancel": "キャンセル",
+      "loadError": "話者リストの読み込みに失敗しました。"
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "ワンクリックで kiword Listen を Claude Desktop の MCP 設定に追加します。ローカル MCP サーバーは Claude Desktop が必要に応じて起動し、kiword がバックグラウンドで実行することはありません。",
+      "action": "Claude Desktop に接続",
+      "connected": "接続しました。Claude Desktop を再起動すると有効になります。",
+      "configPath": "設定を {{path}} に書き込みました",
+      "restart": "Claude Desktop を再起動",
+      "restartPending": "Claude Desktop を再起動しています…",
+      "restartWarning": "すべての Claude Desktop プロセスを強制終了します。保存されていない会話は中断されます。今すぐ再起動しますか？",
+      "restartConfirm": "今すぐ再起動",
+      "cancel": "キャンセル",
+      "restarted": "Claude Desktop を再起動しました。設定が有効になりました。",
+      "restartNotRunning": "Claude Desktop は起動していません。次回起動時に設定が適用されます。",
+      "errorRestartKill": "Claude Desktop を終了できませんでした：{{message}}。設定を適用するには手動で終了して再度開いてください。",
+      "errorRestartLaunch": "Claude Desktop は終了しましたが、自動起動に失敗しました：{{message}}。手動で起動してください。",
+      "errorRestartUnsupported": "自動再起動は Windows のみ対応しています。Claude Desktop を手動で再起動してください。",
+      "errorMissingServerExecutable": "kiword の MCP サーバー実行ファイルが {{exePath}} に見つかりません。kiword Listen を再インストールしてください。",
+      "errorInvalidConfig": "{{configPath}} の Claude Desktop 設定を読み取れませんでした: {{message}}",
+      "errorConfigWriteFailed": "{{configPath}} の Claude Desktop 設定に書き込めませんでした: {{message}}",
+      "errorUnexpected": "予期しないエラー: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "収音対象のアプリ",
+      "pickPlaceholder": "アプリを選択…",
+      "loading": "読み込み中…",
+      "refresh": "アプリ一覧を更新",
+      "empty": "収音可能なアプリが見つかりません。会議アプリを開いてから更新してください。",
+      "start": "会議を開始",
+      "pause": "一時停止",
+      "resume": "再開",
+      "stop": "停止して保存",
+      "discard": "破棄",
+      "discardConfirmTitle": "この会議を破棄しますか？",
+      "discardConfirmBody": "これまでに録音した内容はすべて破棄されます。この操作は元に戻せません。",
+      "discardConfirmAction": "破棄",
+      "keepRecording": "録音を続ける",
+      "recordingFrom": "{{source}} から録音中",
+      "pausedFrom": "一時停止中 — {{source}}",
+      "finalizing": "仕上げ中…文字起こしを保存しています。",
+      "processLoadError": "アプリ一覧の取得に失敗しました。",
+      "startError": "セッションの開始に失敗しました。",
+      "pauseError": "セッションの一時停止に失敗しました。",
+      "resumeError": "セッションの再開に失敗しました。",
+      "stopError": "セッションの保存に失敗しました。",
+      "cancelError": "セッションの破棄に失敗しました。",
+      "staleProcess": "「{{name}}」は利用できなくなりました。別のアプリを選択してください。",
+      "sessionAria": "会議セッションの状態"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "バージョン",
+          "description": "Listen の現在のバージョン"
+        },
+        "supportDevelopment": {
+          "title": "開発を支援",
+          "description": "Listen の開発を続けるためにご協力ください",
+          "button": "寄付する"
+        },
+        "sourceCode": {
+          "title": "ソースコード",
+          "description": "ソースコードを見てコントリビュートする",
+          "button": "GitHub で見る"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "完全オフラインで動作する無料のオープンソース拡張可能な音声認識アプリ。",
+            "details": "Listen は Handy をベースに構築されています。cjpais と Handy のコントリビューターの素晴らしい仕事に感謝します。"
+          },
+          "ggml": {
+            "details": "Listen のローカル音声認識は transcribe.cpp と ggml をベースに構築されています。Georgi Gerganov とコントリビューターの素晴らしい仕事に感謝します。"
+          }
+        }
+      }
+    }
   }
 }

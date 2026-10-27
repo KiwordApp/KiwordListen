@@ -1,0 +1,6 @@
+# Hoisted layout is required: the Listen UI code under `src/` is not a workspace
+# package, so it can only resolve bare imports (lucide-react, i18next, ...) from a
+# flat root node_modules. Bun 1.3 defaults workspaces to the isolated linker,
+# which would leave `src/` unable to resolve anything.
+[install]
+linker = "hoisted"

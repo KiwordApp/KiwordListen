@@ -1,0 +1,128 @@
+// Todo List panel (record tabs): read-only `action_items` (AI-owned, FR-9)
+// with an open/done status marker. Extracted from the history detail view;
+// the live session mounts the same panel and fetches its own slice when the
+// meeting id becomes known. Refreshes on window focus so AI-generated items
+// appear without reopening the meeting.
+
+import { memo, useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Circle, CheckCircle2 } from "lucide-react";
+import { commands } from "@/bindings";
+import type { MeetingDetail } from "@/bindings";
+import { KiwordCard } from "@listen/ui/components/KiwordCard";
+
+interface RecordActionItemsProps {
+  /** Active meeting id; null in the live view before the first transcript
+   *  event reveals it. */
+  meetingId: number | null;
+  /** Preloaded items (history view). When absent (undefined), the panel
+   *  fetches the stored items itself: when the id becomes known (tab
+   *  activation with a known id included) and on window focus. */
+  initialItems?: MeetingDetail["action_items"];
+}
+
+// memo: the live session re-renders on every streaming caption event; the
+// panel props are primitives / stable arrays, so memo keeps those updates
+// from re-rendering the (cheap) read-only list.
+export const RecordActionItems = memo(function RecordActionItems({
+  meetingId,
+  initialItems,
+}: RecordActionItemsProps) {
+  const { t } = useTranslation();
+  // The loaded items: null = not loaded yet (live view, still waiting),
+  // [] = loaded but empty, non-empty = read-only list.
+  const [items, setItems] = useState<MeetingDetail["action_items"]>(() =>
+    initialItems !== undefined ? initialItems : null,
+  );
+
+  // Live load: when preloaded data is absent, fetch the stored items when
+  // the meeting id becomes known. Best-effort (the next activation or
+  // focus retries).
+  useEffect(() => {
+    if (initialItems !== undefined || meetingId === null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await commands.getListenMeeting(meetingId);
+        if (cancelled || res.status !== "ok" || res.data === null) return;
+        setItems(res.data.action_items ?? []);
+      } catch {
+        // Live fetch is best-effort.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [meetingId, initialItems]);
+
+  // Window-focus refresh: AI-generated items appear without reopening the
+  // meeting. The panel is read-only, so there is nothing local to protect.
+  const refreshOnFocus = useCallback(async () => {
+    if (meetingId === null) return;
+    try {
+      const res = await commands.getListenMeeting(meetingId);
+      if (res.status !== "ok" || res.data === null) return;
+      const stored = res.data.action_items ?? [];
+      setItems((current) =>
+        JSON.stringify(current) === JSON.stringify(stored) ? current : stored,
+      );
+    } catch {
+      // Focus refresh is best-effort.
+    }
+  }, [meetingId]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      void refreshOnFocus();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshOnFocus]);
+
+  // Waiting for the live load, or loaded but empty: show the hint.
+  if (items === null || items.length === 0) {
+    return (
+      <p className="py-16 text-center text-sm text-kw-text-secondary">
+        {t("listen.record.todoEmpty")}
+      </p>
+    );
+  }
+  return (
+    <KiwordCard className="p-4">
+      <p className="text-xs font-medium text-kw-text-secondary">
+        {t("listen.record.tabs.todoList")}
+      </p>
+      <ul className="mt-2 space-y-2">
+        {items.map((item, i) => (
+          <li key={`${item.task}-${i}`} className="flex items-start gap-2">
+            {item.status === "done" ? (
+              <CheckCircle2
+                className="mt-0.5 h-4 w-4 shrink-0 text-kw-success"
+                aria-label={item.status}
+              />
+            ) : (
+              <Circle
+                className="mt-0.5 h-4 w-4 shrink-0 text-kw-text-secondary"
+                aria-label={item.status}
+              />
+            )}
+            <span
+              className={
+                item.status === "done"
+                  ? "text-sm text-kw-text-secondary line-through"
+                  : "text-sm text-kw-text-primary"
+              }
+            >
+              {item.task}
+              {item.assignee && (
+                <span className="ml-2 text-xs text-kw-text-secondary">
+                  {item.assignee}
+                </span>
+              )}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </KiwordCard>
+  );
+});

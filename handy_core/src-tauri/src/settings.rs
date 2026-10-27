@@ -514,6 +514,11 @@ pub struct AppSettings {
     /// `overlay_position` (position `none` → style `None`).
     #[serde(default = "default_overlay_style")]
     pub overlay_style: OverlayStyle,
+    /// FR12: poll meeting apps and prompt to transcribe via the status
+    /// overlay. Off stops the monitor entirely (no prompts, no end hints);
+    /// the Meeting picker filter is independent and always applies.
+    #[serde(default = "default_auto_detect_meetings")]
+    pub auto_detect_meetings: bool,
 }
 
 fn default_model() -> String {
@@ -532,6 +537,10 @@ fn default_hold_threshold_ms() -> u64 {
 
 fn default_always_on_microphone() -> bool {
     false
+}
+
+fn default_auto_detect_meetings() -> bool {
+    true
 }
 
 fn default_translate_to_english() -> bool {
@@ -970,6 +979,7 @@ pub fn get_default_settings() -> AppSettings {
         vad_enabled: default_vad_enabled(),
         vad_backend: VadBackend::default(),
         overlay_style: default_overlay_style(),
+        auto_detect_meetings: default_auto_detect_meetings(),
     }
 }
 

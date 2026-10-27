@@ -1,0 +1,45 @@
+# Implementation Tasks: kiword Listen 模块
+
+依据：[design.md](../design.md) §7 里程碑 + [specs/requirements.md](./specs/requirements.md)（FR/NFR 编号在任务中回引）。验证命令遵循 project_rules 分级约定。
+
+- [x] 1. Phase 1 前置澄清（接入构建前必须完成，对应 requirements FR-19）
+    - [x] 1.1 盘点 `src/listen/ui/components/` 全部缺失依赖（`@/kiword/*` 等约 13 处，含 `FeatureGate.tsx`），逐个决定补齐或裁剪，形成清单
+    - [x] 1.2 决定根 `src/` 遗留 `components/`/`styles/`/`utils/`/`App.css` 的处置（保留/合并/删除），回写 design.md §2.2
+    - [x] 1.3 验证：`bunx tsc --noEmit` 通过
+- [ ] 2. Phase 1 后端：Handy 托管双轨音频管线（FR-1/2/3/6，design §3.1/§4.1/§6.2）
+    - [x] 2.1 `adapters/mod.rs`：定义 `AudioCaptureEngine` / `MeetingObserver` trait（沿用 speacker_resolver_pipeline.md §四形状）
+    - [x] 2.2 WASAPI Process Loopback 最小验证 spike：独立单进程抓目标 exe 音频，输出 16kHz mono PCM（先于正式开发验证，design §6.4）
+    - [x] 2.3 `adapters/win_loopback.rs`：输出原始音频帧及采集时间、采样率、声道数；删除适配器内重采样与转写职责
+    - [x] 2.4 麦克风轨：Listen 侧自开采集流并输出同一帧契约；不复用 `AudioRecordingManager` 的整段缓冲会话
+    - [x] 2.5 Handy `ExternalAudioSession`：接收外部帧，复用 `FrameResampler`、`SmoothedVad` 和现有转写/后处理；新增 VAD endpoint 分段器和 `TranscriptSegment` 最终结果事件；删除 `adapters/transcription_bridge.rs` 的固定 10 秒/RMS 分段
+    - [x] 2.5a 单引擎 FIFO 调度：多轨 endpoint 分段推理必须可靠串行；失败返回可重试或显式错误，禁止“引擎忙”时丢段
+    - [ ] 2.5b 实时能力：将现有单路 `StreamRouter` 与外部会话隔离；仅为支持流式模型的单轨会话暴露带 session/track/时间范围的 partial 事件，双轨实时不作为 P0 要求
+    - [x] 2.6 `listen/session.rs` 状态机（`Idle→Recording→Paused→Finalizing→Done`）；进入 `Recording` 注销 Handy 听写快捷键、结束恢复（FR-6/P6，若插件 API 不支持注销则停下回补设计）
+    - [x] 2.7 Lecture/Dictation 模式：Lecture 使用 Handy VAD endpoint 的连续无语音 ≥2000ms 章边界；Dictation 只开麦克风轨；两者均不新增 Listen 分段逻辑
+    - [x] 2.8 验证：`cargo check`；外部会话、VAD endpoint、FIFO 调度、时间戳与状态机的相关 `cargo test`
+- [ ] 3. Phase 1 存储（FR-10/11、NFR-4，design §3.2）
+    - [x] 3.1 `listen/storage.rs`：`listen.db` 建库（WAL + busy_timeout=5000），四表按 design §3.2 最终 schema（`segments` 含 `speaker_label`）
+    - [x] 3.2 FTS5 最小 demo 验证 bundled rusqlite 是否默认带 FTS5（§6.5 待验证项），结论回写 design.md
+    - [x] 3.3 Unknown Speaker ensure（P4）+ 删除级联（会议删除清 segments/FTS；speaker 删除回落 Unknown Speaker）
+    - [x] 3.4 验证：`cargo test storage`（建表/级联/打点回填）
+- [ ] 4. Phase 1 窗口与前端壳（FR-7/17/18、NFR-2，design §3.4/§5）
+    - [x] 4.1 `listen/status_overlay.rs`：新 window label `listen_status_overlay`，照抄 `overlay.rs` 配置不改原文件；状态事件走 `collect_events!` 追加
+    - [x] 4.2 前端 `src/listen/status-overlay/` 独立 Vite entry + `vite.config.ts` rollup input
+    - [x] 4.3 `vite.config.ts` resolve.alias + `tsconfig.json` paths（`@listen` 等）
+    - [x] 4.4 `handy_core/src/App.tsx` 挂载 `<ListenApp />` 顶层壳 + 六模块导航骨架
+    - [x] 4.5 History 模块：列表/详情（双轨交错 + 联合标签渲染）/删除/FTS 搜索
+    - [x] 4.6 验证：`bun run bindings:generate`；`bunx tsc --noEmit` + `bun run lint`
+- [ ] 5. Phase 2 说话人识别与抢话裁决（FR-4/5、NFR-1，design §3.2/§6.4）
+    - [x] 5.1 `adapters/win_uia_observer.rs`：IUIAutomation + LiveRegion 监听，先只接 Teams（一个目标 App 跑通整条链路）；产出 `SpeakerEvent`（名字 + 活跃区间）与 `query_visible_participants`
+    - [x] 5.2 `listen/speaker.rs` SpeakerResolver：纯 UIA 采信，未命中 Unknown Speaker，无任何兜底
+    - [x] 5.3 抢话裁决器：Duration Winner（P2 阈值 1000ms）+ 联合标签写 `speaker_label`（P3）+ `is_overlapping` 标记
+    - [x] 5.4 验证：`cargo test speaker`（覆盖 requirements FR-5 的 AC ①~④ 四个用例）
+- [ ] 6. Phase 2 名录 + MCP Server（FR-12~16，design §3.3）
+    - [x] 6.1 `ContactProvider` trait + `LocalContactProvider` + speakers CRUD 命令（删除回落 Unknown Speaker）
+    - [x] 6.2 Speakers 前端模块（名录管理 UI，i18next + kw-* 令牌）
+    - [x] 6.3 `server/` 独立 crate：引入官方 rust-sdk（查 crates.io 钉正式版本号）；`get_live_transcript`（默认最近 10 分钟）+ `get_active_participants`；只读打开 + busy_timeout=5000 + 库缺失返回明确错误（P5）
+    - [x] 6.4 一键连接：写 `claude_desktop_config.json`（幂等，不重复追加）
+    - [x] 6.5 验证：Claude Desktop 手动联通两工具；确认 server 的 `Cargo.lock` 不含 `transcribe-cpp`/`ort`/`cpal`（NFR-3；已验证：lock 无重依赖、server 编译通过、MCP stdio 握手 + tools/list 返回两工具。桌面端实测需用户装 Claude Desktop 后按 ui 内指引连接重启）
+- [ ] 7. 收尾
+    - [x] 7.1 全量验证：`cargo check` + `bunx tsc --noEmit` + `bun run lint`
+    - [x] 7.2 按 `.trae/skills/handy-upstream-merge` 人工融合清单核对改动面；新增核对 `audio_toolkit/audio/external_session.rs`、`managers/transcription.rs` 的事件契约和所有通用核心改造

@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Permissões Necessárias",
-      "description": "O Handy precisa de algumas permissões para funcionar corretamente.",
+      "description": "O Listen precisa de algumas permissões para funcionar corretamente.",
       "microphone": {
         "title": "Acesso ao Microfone",
         "description": "Necessário para ouvir sua voz para transcrição."
@@ -161,7 +161,7 @@
     "general": {
       "title": "Geral",
       "shortcut": {
-        "title": "Atalhos do Handy",
+        "title": "Atalhos do Listen",
         "description": "Configure atalhos de teclado para iniciar a gravação de voz para texto",
         "loading": "Carregando atalhos...",
         "none": "Nenhum atalho configurado",
@@ -226,7 +226,7 @@
       "searchPlaceholder": "Buscar modelos por nome…",
       "rescan": {
         "label": "Reescanear",
-        "tooltip": "Reescaneia em busca de modelos adicionados à pasta de modelos ou ao cache do Hugging Face fora do Handy"
+        "tooltip": "Reescaneia em busca de modelos adicionados à pasta de modelos ou ao cache do Hugging Face fora do Listen"
       }
     },
     "sound": {
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "Iniciar na Inicialização",
-        "description": "Iniciar automaticamente o Handy quando você fizer login no seu computador."
+        "description": "Iniciar automaticamente o Listen quando você fizer login no seu computador."
       },
       "showTrayIcon": {
         "label": "Mostrar ícone na bandeja",
-        "description": "Exibir o ícone do Handy na bandeja do sistema."
+        "description": "Exibir o ícone do Listen na bandeja do sistema."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "Verificar Atualizações",
-        "description": "Verificar automaticamente novas versões do Handy",
+        "description": "Verificar automaticamente novas versões do Listen",
         "lockedDescription": "Desativado pela configuração do sistema (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -570,7 +570,7 @@
       },
       "keyboardDiagnostic": {
         "title": "Diagnóstico do teclado",
-        "description": "Verifica se os eventos de teclado chegam ao Handy. Apenas a contagem de eventos é registrada — nunca quais teclas você pressiona.",
+        "description": "Verifica se os eventos de teclado chegam ao Listen. Apenas a contagem de eventos é registrada — nunca quais teclas você pressiona.",
         "run": "Executar diagnóstico de 10 s",
         "running": "Ouvindo… pressione seu atalho algumas vezes (ex.: Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -584,7 +584,7 @@
         "mouse": "Mouse",
         "verdictBlocked": "O Secure Input está bloqueando os eventos de tecla — atalhos que incluem uma tecla normal não funcionam até que isso seja resolvido.",
         "verdictSuspicious": "Chegaram eventos de modificadores, mas nenhum evento de tecla — algo está suprimindo as teclas mesmo com o Secure Input indicando desativado. Por favor, relate isso no GitHub.",
-        "verdictOk": "Os eventos de tecla estão chegando normalmente ao Handy.",
+        "verdictOk": "Os eventos de tecla estão chegando normalmente ao Listen.",
         "verdictNoEvents": "Nenhum evento capturado — você pressionou alguma tecla durante o teste?",
         "failed": "Falha no diagnóstico: {{error}}"
       },
@@ -607,11 +607,11 @@
       "title": "Sobre",
       "version": {
         "title": "Versão",
-        "description": "Versão atual do Handy"
+        "description": "Versão atual do Listen"
       },
       "appDataDirectory": {
         "title": "Diretório de Dados do App",
-        "description": "Local onde o Handy armazena seus dados"
+        "description": "Local onde o Listen armazena seus dados"
       },
       "sourceCode": {
         "title": "Código Fonte",
@@ -620,7 +620,7 @@
       },
       "supportDevelopment": {
         "title": "Apoiar o Desenvolvimento",
-        "description": "Ajude-nos a continuar construindo o Handy",
+        "description": "Ajude-nos a continuar construindo o Listen",
         "button": "Doar"
       },
       "acknowledgments": {
@@ -628,12 +628,12 @@
         "ggml": {
           "title": "ggml",
           "description": "Inferência de alto desempenho do modelo de reconhecimento automático de fala Whisper da OpenAI",
-          "details": "O Handy usa ggml para processamento rápido e local de fala para texto. Agradecemos ao incrível trabalho de Georgi Gerganov e colaboradores."
+          "details": "O Listen usa ggml para processamento rápido e local de fala para texto. Agradecemos ao incrível trabalho de Georgi Gerganov e colaboradores."
         }
       },
       "whatsNewUpdates": {
         "label": "Mostrar novidades",
-        "description": "Mostrar notas de versão após atualizações do Handy"
+        "description": "Mostrar notas de versão após atualizações do Listen"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "Nenhuma opção encontrada"
   },
   "accessibility": {
-    "permissionsDescription": "O Handy precisa de permissões de acessibilidade para digitar o texto transcrito.",
+    "permissionsDescription": "O Listen precisa de permissões de acessibilidade para digitar o texto transcrito.",
     "openSettings": "Abrir Configurações do Sistema"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "Idioma da Aplicação",
-    "description": "Alterar o idioma da interface do Handy"
+    "description": "Alterar o idioma da interface do Listen"
   },
   "theme": {
     "title": "Tema do aplicativo",
-    "description": "Escolha se o Handy segue o tema do sistema ou permanece claro ou escuro",
+    "description": "Escolha se o Listen segue o tema do sistema ou permanece claro ou escuro",
     "options": {
       "system": "Sistema",
       "light": "Claro",
@@ -701,7 +701,7 @@
     "processing": "Processando..."
   },
   "whatsNew": {
-    "title": "Novidades no Handy v{{version}}"
+    "title": "Novidades no Listen v{{version}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} pode estar bloqueando 1 atalho",
@@ -713,5 +713,139 @@
     "learnMore": "Como resolver isso",
     "recorderBlocked": "Não é possível gravar atalhos agora — o Secure Input do macOS está bloqueando os eventos de tecla. Resolva primeiro o aviso do Secure Input.",
     "dismiss": "Dispensar"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "Gravando",
+      "paused": "Pausado",
+      "finalizing": "Finalizando…",
+      "modeMeeting": "Reunião",
+      "modeLecture": "Aula",
+      "modeDictation": "Ditado"
+    },
+    "app": {
+      "nav": {
+        "meeting": "Reunião",
+        "lecture": "Aula",
+        "dictation": "Ditado",
+        "history": "Histórico",
+        "speakers": "Oradores",
+        "settings": "Configurações"
+      },
+      "comingSoon": "Este módulo está em construção.",
+      "navAriaLabel": "Navegação"
+    },
+    "history": {
+      "searchPlaceholder": "Pesquisar sessões…",
+      "searchAriaLabel": "Pesquisar sessões",
+      "empty": "Ainda não há sessões.",
+      "noResults": "Nenhuma sessão corresponde à pesquisa.",
+      "loadError": "Falha ao carregar o histórico.",
+      "segmentsCount": "{{count}} segmentos",
+      "unknownSpeaker": "Orador desconhecido",
+      "overlapping": "Sobreposição",
+      "delete": "Excluir",
+      "deleteConfirmTitle": "Excluir sessão",
+      "deleteConfirmBody": "Excluir \"{{title}}\"? A transcrição será removida permanentemente.",
+      "deleteConfirmAction": "Excluir",
+      "cancel": "Cancelar",
+      "back": "Voltar",
+      "noSegments": "Sem transcrição nesta sessão."
+    },
+    "speakers": {
+      "empty": "Ainda não há oradores. Os nomes captados nas reuniões aparecem aqui automaticamente.",
+      "unknownSpeaker": "Orador desconhecido",
+      "unknownHint": "Alternativa do sistema para falas não atribuídas.",
+      "add": "Adicionar orador",
+      "rename": "Renomear",
+      "delete": "Excluir",
+      "nameLabel": "Nome",
+      "namePlaceholder": "Nome do orador",
+      "createAction": "Adicionar",
+      "renameAction": "Salvar",
+      "createError": "Falha ao adicionar o orador.",
+      "renameError": "Falha ao renomear o orador.",
+      "deleteConfirmTitle": "Excluir orador",
+      "deleteConfirmBody": "Excluir \"{{name}}\"? Os segmentos serão reatribuídos ao orador desconhecido.",
+      "deleteConfirmAction": "Excluir",
+      "cancel": "Cancelar",
+      "loadError": "Falha ao carregar os oradores."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "Adiciona o kiword Listen à configuração MCP do Claude Desktop com um clique. O servidor MCP local é iniciado pelo Claude Desktop sob demanda; o kiword nunca o executa em segundo plano.",
+      "action": "Conectar Claude Desktop",
+      "connected": "Conectado. Reinicie o Claude Desktop para aplicar a alteração.",
+      "configPath": "Configuração gravada em {{path}}",
+      "restart": "Reiniciar o Claude Desktop",
+      "restartPending": "Reiniciando o Claude Desktop…",
+      "restartWarning": "Todos os processos do Claude Desktop serão encerrados à força; conversas não salvas serão interrompidas. Reiniciar agora?",
+      "restartConfirm": "Reiniciar agora",
+      "cancel": "Cancelar",
+      "restarted": "O Claude Desktop foi reiniciado; a configuração já está ativa.",
+      "restartNotRunning": "O Claude Desktop não está em execução; a configuração será aplicada na próxima inicialização.",
+      "errorRestartKill": "Não foi possível fechar o Claude Desktop: {{message}}. Feche-o manualmente e abra-o novamente para aplicar a configuração.",
+      "errorRestartLaunch": "O Claude Desktop foi fechado, mas não pôde ser reaberto: {{message}}. Abra-o manualmente.",
+      "errorRestartUnsupported": "A reinicialização automática é compatível apenas com o Windows. Reinicie o Claude Desktop manualmente.",
+      "errorMissingServerExecutable": "O executável do servidor MCP do kiword não foi encontrado em {{exePath}}. Reinstale o kiword Listen e tente novamente.",
+      "errorInvalidConfig": "Não foi possível ler a configuração do Claude Desktop em {{configPath}}: {{message}}",
+      "errorConfigWriteFailed": "Não foi possível gravar a configuração do Claude Desktop em {{configPath}}: {{message}}",
+      "errorUnexpected": "Erro inesperado: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "Aplicativo para capturar",
+      "pickPlaceholder": "Selecione um aplicativo…",
+      "loading": "Carregando…",
+      "refresh": "Atualizar lista de aplicativos",
+      "empty": "Nenhum aplicativo capturável encontrado. Abra seu aplicativo de reunião e atualize.",
+      "start": "Iniciar reunião",
+      "pause": "Pausar",
+      "resume": "Retomar",
+      "stop": "Parar e salvar",
+      "discard": "Descartar",
+      "discardConfirmTitle": "Descartar esta reunião?",
+      "discardConfirmBody": "Tudo o que foi gravado até agora será descartado. Isso não pode ser desfeito.",
+      "discardConfirmAction": "Descartar",
+      "keepRecording": "Continuar gravando",
+      "recordingFrom": "Gravando de {{source}}",
+      "pausedFrom": "Pausado — {{source}}",
+      "finalizing": "Finalizando… sua transcrição está sendo salva.",
+      "processLoadError": "Falha ao listar aplicativos.",
+      "startError": "Falha ao iniciar a sessão.",
+      "pauseError": "Falha ao pausar a sessão.",
+      "resumeError": "Falha ao retomar a sessão.",
+      "stopError": "Falha ao salvar a sessão.",
+      "cancelError": "Falha ao descartar a sessão.",
+      "staleProcess": "\"{{name}}\" não está mais disponível. Escolha outro aplicativo.",
+      "sessionAria": "Status da sessão de reunião"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "Versão",
+          "description": "Versão atual do Listen"
+        },
+        "supportDevelopment": {
+          "title": "Apoiar o desenvolvimento",
+          "description": "Ajude-nos a continuar desenvolvendo o Listen",
+          "button": "Doar"
+        },
+        "sourceCode": {
+          "title": "Código-fonte",
+          "description": "Ver o código-fonte e contribuir",
+          "button": "Ver no GitHub"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "Um aplicativo de fala para texto gratuito, de código aberto e extensível que funciona totalmente off-line.",
+            "details": "O Listen é construído sobre o Handy. Agradecemos a cjpais e aos colaboradores do Handy pelo excelente trabalho."
+          },
+          "ggml": {
+            "details": "A fala para texto local do Listen é construída sobre transcribe.cpp e ggml. Agradecemos ao incrível trabalho de Georgi Gerganov e colaboradores."
+          }
+        }
+      }
+    }
   }
 }

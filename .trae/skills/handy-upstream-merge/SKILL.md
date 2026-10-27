@@ -66,12 +66,24 @@ description: "审计并合并 listen 与 Handy 上游版本差异，保护 liste
 - `src/App.tsx`
 - `src/main.tsx`
 - `src-tauri/src/lib.rs`
+- `src-tauri/src/audio_toolkit/audio/mod.rs`
+- `src-tauri/src/managers/audio.rs`
 - `src-tauri/Cargo.toml`
 - `src-tauri/Cargo.lock`
 - `src-tauri/tauri.conf.json`
 - `package.json`
 - `bun.lock`
 - `src/bindings.ts`
+
+`src-tauri/src/audio_toolkit/audio/external_session.rs` 是 listen 引入的
+全新通用管线文件（无业务概念，可独立评审/回馈上游），合并时直接保留本地
+版本；若上游出现同名文件需人工比对后吸收。
+
+以下上游文件仅做了品牌定制（Handy -> Listen 文案与标识），升级时必须保留
+listen 版本，禁止整包覆盖：
+
+- `src-tauri/build.rs`、`src-tauri/src/cli.rs`、`src-tauri/src/llm_client.rs`、`src-tauri/src/tray.rs`
+- `src/components/update-checker/portableInstaller.ts`
 
 ### 合并时必须保留的 listen 特性
 

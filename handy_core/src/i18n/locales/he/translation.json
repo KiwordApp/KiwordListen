@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "נדרשות הרשאות",
-      "description": "Handy צריך כמה הרשאות כדי לעבוד כמו שצריך.",
+      "description": "Listen צריך כמה הרשאות כדי לעבוד כמו שצריך.",
       "microphone": {
         "title": "גישה למיקרופון",
         "description": "נדרש כדי לשמוע את הקול שלך לצורך תמלול."
@@ -161,7 +161,7 @@
     "general": {
       "title": "כללי",
       "shortcut": {
-        "title": "קיצורי מקשים של Handy",
+        "title": "קיצורי מקשים של Listen",
         "description": "הגדר קיצורי מקשים כדי להפעיל הקלטה ותמלול דיבור",
         "loading": "טוען קיצורי מקשים...",
         "none": "לא הוגדרו קיצורי מקשים",
@@ -226,7 +226,7 @@
       "searchPlaceholder": "חיפוש מודלים לפי שם…",
       "rescan": {
         "label": "סריקה מחדש",
-        "tooltip": "סריקה מחדש לאיתור מודלים שנוספו לתיקיית המודלים או למטמון של Hugging Face מחוץ ל-Handy"
+        "tooltip": "סריקה מחדש לאיתור מודלים שנוספו לתיקיית המודלים או למטמון של Hugging Face מחוץ ל-Listen"
       }
     },
     "sound": {
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "הפעל עם עליית המערכת",
-        "description": "הפעל את Handy אוטומטית כשאתה מתחבר למחשב."
+        "description": "הפעל את Listen אוטומטית כשאתה מתחבר למחשב."
       },
       "showTrayIcon": {
         "label": "הצג אייקון במגש",
-        "description": "הצג את האייקון של Handy במגש המערכת."
+        "description": "הצג את האייקון של Listen במגש המערכת."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "בדוק עדכונים",
-        "description": "בדוק אוטומטית אם קיימות גרסאות חדשות של Handy",
+        "description": "בדוק אוטומטית אם קיימות גרסאות חדשות של Listen",
         "lockedDescription": "מושבת על ידי תצורת המערכת (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -570,7 +570,7 @@
       },
       "keyboardDiagnostic": {
         "title": "אבחון מקלדת",
-        "description": "בודק אם אירועי מקלדת מגיעים ל-Handy. נרשם רק מספר האירועים — לעולם לא אילו מקשים הקשת.",
+        "description": "בודק אם אירועי מקלדת מגיעים ל-Listen. נרשם רק מספר האירועים — לעולם לא אילו מקשים הקשת.",
         "run": "הרצת אבחון של 10 שניות",
         "running": "מאזין… הקש על קיצור המקשים שלך כמה פעמים (למשל Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -584,7 +584,7 @@
         "mouse": "עכבר",
         "verdictBlocked": "Secure Input חוסם אירועי מקשים — קיצורים הכוללים מקש רגיל לא יוכלו לפעול עד שהבעיה תיפתר.",
         "verdictSuspicious": "הגיעו אירועים של מקשי החלפה אך לא אירועי מקשים — משהו מדכא מקשים למרות ש-Secure Input מדווח כמושבת. אנא דווח על כך ב-GitHub.",
-        "verdictOk": "אירועי מקשים מגיעים ל-Handy כרגיל.",
+        "verdictOk": "אירועי מקשים מגיעים ל-Listen כרגיל.",
         "verdictNoEvents": "לא נקלטו אירועים — האם הקשת על מקשים במהלך הבדיקה?",
         "failed": "האבחון נכשל: {{error}}"
       },
@@ -607,11 +607,11 @@
       "title": "אודות",
       "version": {
         "title": "גרסה",
-        "description": "הגרסה הנוכחית של Handy"
+        "description": "הגרסה הנוכחית של Listen"
       },
       "appDataDirectory": {
         "title": "תיקיית נתוני אפליקציה",
-        "description": "המיקום שבו Handy שומר את הנתונים שלו"
+        "description": "המיקום שבו Listen שומר את הנתונים שלו"
       },
       "sourceCode": {
         "title": "קוד מקור",
@@ -620,7 +620,7 @@
       },
       "supportDevelopment": {
         "title": "תמיכה בפיתוח",
-        "description": "עזור לנו להמשיך לבנות את Handy",
+        "description": "עזור לנו להמשיך לבנות את Listen",
         "button": "תרומה"
       },
       "acknowledgments": {
@@ -628,12 +628,12 @@
         "ggml": {
           "title": "ggml",
           "description": "הסקה מהירה לביצועים גבוהים עבור מודל זיהוי הדיבור Whisper של OpenAI",
-          "details": "Handy משתמש ב-ggml לתמלול מהיר ומקומי. תודה לעבודה המדהימה של Georgi Gerganov וכל התורמים."
+          "details": "Listen משתמש ב-ggml לתמלול מהיר ומקומי. תודה לעבודה המדהימה של Georgi Gerganov וכל התורמים."
         }
       },
       "whatsNewUpdates": {
         "label": "הצג מה חדש",
-        "description": "הצג הערות גרסה לאחר עדכוני Handy"
+        "description": "הצג הערות גרסה לאחר עדכוני Listen"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "לא נמצאו אפשרויות"
   },
   "accessibility": {
-    "permissionsDescription": "Handy צריך הרשאות נגישות כדי להקליד את הטקסט המתומלל.",
+    "permissionsDescription": "Listen צריך הרשאות נגישות כדי להקליד את הטקסט המתומלל.",
     "openSettings": "פתח את הגדרות המערכת"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "שפת האפליקציה",
-    "description": "שנה את שפת הממשק של Handy"
+    "description": "שנה את שפת הממשק של Listen"
   },
   "theme": {
     "title": "ערכת נושא של האפליקציה",
-    "description": "בחר אם Handy יעקוב אחר ערכת הנושא של המערכת או יישאר בהיר או כהה",
+    "description": "בחר אם Listen יעקוב אחר ערכת הנושא של המערכת או יישאר בהיר או כהה",
     "options": {
       "system": "מערכת",
       "light": "בהיר",
@@ -701,7 +701,7 @@
     "processing": "מעבד..."
   },
   "whatsNew": {
-    "title": "חדש ב-Handy v{{version}}"
+    "title": "חדש ב-Listen v{{version}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "ייתכן ש-{{name}} חוסם קיצור דרך אחד",
@@ -713,5 +713,139 @@
     "learnMore": "איך לתקן את זה",
     "recorderBlocked": "לא ניתן להקליט קיצורים כרגע — Secure Input של macOS חוסם אירועי מקשים. פתור תחילה את אזהרת Secure Input.",
     "dismiss": "התעלם"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "מקליט",
+      "paused": "מושהה",
+      "finalizing": "מסיים…",
+      "modeMeeting": "פגישה",
+      "modeLecture": "הרצאה",
+      "modeDictation": "שעתוק"
+    },
+    "app": {
+      "nav": {
+        "meeting": "פגישה",
+        "lecture": "הרצאה",
+        "dictation": "שעתוק",
+        "history": "היסטוריה",
+        "speakers": "דוברים",
+        "settings": "הגדרות"
+      },
+      "comingSoon": "מודול זה נמצא בבנייה.",
+      "navAriaLabel": "ניווט"
+    },
+    "history": {
+      "searchPlaceholder": "חיפוש סשנים…",
+      "searchAriaLabel": "חיפוש סשנים",
+      "empty": "אין עדיין סשנים.",
+      "noResults": "אין סשנים התואמים לחיפוש.",
+      "loadError": "טעינת ההיסטוריה נכשלה.",
+      "segmentsCount": "{{count}} מקטעים",
+      "unknownSpeaker": "דובר לא ידוע",
+      "overlapping": "חפיפה",
+      "delete": "מחק",
+      "deleteConfirmTitle": "מחיקת סשן",
+      "deleteConfirmBody": "למחוק את \"{{title}}\"? התמלול יוסר לצמיתות.",
+      "deleteConfirmAction": "מחק",
+      "cancel": "ביטול",
+      "back": "חזרה",
+      "noSegments": "אין תמלול בסשן זה."
+    },
+    "speakers": {
+      "empty": "אין עדיין דוברים. שמות שנקלטו בפגישות מופיעים כאן באופן אוטומטי.",
+      "unknownSpeaker": "דובר לא ידוע",
+      "unknownHint": "גיבוי מערכת לדברים שלא שויכו.",
+      "add": "הוספת דובר",
+      "rename": "שינוי שם",
+      "delete": "מחיקה",
+      "nameLabel": "שם",
+      "namePlaceholder": "שם הדובר",
+      "createAction": "הוספה",
+      "renameAction": "שמירה",
+      "createError": "הוספת הדובר נכשלה.",
+      "renameError": "שינוי שם הדובר נכשל.",
+      "deleteConfirmTitle": "מחיקת דובר",
+      "deleteConfirmBody": "למחוק את \"{{name}}\"? הקטעים שלו ישויכו לדובר הלא ידוע.",
+      "deleteConfirmAction": "מחיקה",
+      "cancel": "ביטול",
+      "loadError": "טעינת הדוברים נכשלה."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "מוסיף את kiword Listen לתצורת ה-MCP של Claude Desktop בלחיצה אחת. את שרת ה-MCP המקומי מפעיל Claude Desktop לפי דרישה; kiword לעולם לא מריץ אותו ברקע.",
+      "action": "חיבור ל-Claude Desktop",
+      "connected": "מחובר. הפעל מחדש את Claude Desktop כדי להחיל את השינוי.",
+      "configPath": "התצורה נכתבה אל {{path}}",
+      "restart": "הפעל מחדש את Claude Desktop",
+      "restartPending": "מפעיל מחדש את Claude Desktop…",
+      "restartWarning": "כל תהליכי Claude Desktop ייסגרו בכוח; שיחות שלא נשמרו יופסקו. להפעיל מחדש כעת?",
+      "restartConfirm": "הפעלה מחדש כעת",
+      "cancel": "ביטול",
+      "restarted": "Claude Desktop הופעל מחדש; ההגדרות בתוקף כעת.",
+      "restartNotRunning": "Claude Desktop אינו פועל; ההגדרות ייכנסו לתוקף בהפעלה הבאה.",
+      "errorRestartKill": "לא ניתן היה לסגור את Claude Desktop: {{message}}. סגרו אותו ידנית ופתחו אותו מחדש כדי להחיל את ההגדרות.",
+      "errorRestartLaunch": "Claude Desktop נסגר אך לא ניתן היה להפעילו מחדש: {{message}}. יש לפתוח אותו ידנית.",
+      "errorRestartUnsupported": "הפעלה מחדש אוטומטית נתמכת ב-Windows בלבד. יש להפעיל מחדש את Claude Desktop ידנית.",
+      "errorMissingServerExecutable": "קובץ ההפעלה של שרת ה-MCP של kiword לא נמצא ב-{{exePath}}. יש להתקין מחדש את kiword Listen ולנסות שוב.",
+      "errorInvalidConfig": "לא ניתן לקרוא את תצורת Claude Desktop ב-{{configPath}}: {{message}}",
+      "errorConfigWriteFailed": "לא ניתן לכתוב את תצורת Claude Desktop ב-{{configPath}}: {{message}}",
+      "errorUnexpected": "שגיאה בלתי צפויה: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "אפליקציה ללכידה",
+      "pickPlaceholder": "בחר אפליקציה…",
+      "loading": "טוען…",
+      "refresh": "רענון רשימת האפליקציות",
+      "empty": "לא נמצאו אפליקציות הזמינות ללכידה. פתח את אפליקציית הפגישות שלך ואז רענן.",
+      "start": "התחל פגישה",
+      "pause": "השהה",
+      "resume": "המשך",
+      "stop": "עצור ושמור",
+      "discard": "השלך",
+      "discardConfirmTitle": "להשליך את הפגישה הזו?",
+      "discardConfirmBody": "כל מה שהוקלט עד כה ייזרק. לא ניתן לבטל פעולה זו.",
+      "discardConfirmAction": "השלך",
+      "keepRecording": "המשך הקלטה",
+      "recordingFrom": "מקליט מ־{{source}}",
+      "pausedFrom": "מושהה — {{source}}",
+      "finalizing": "מסיים… התמלול שלך נשמר.",
+      "processLoadError": "מניית האפליקציות נכשלה.",
+      "startError": "הפעלת הסשן נכשלה.",
+      "pauseError": "השהיית הסשן נכשלה.",
+      "resumeError": "חידוש הסשן נכשל.",
+      "stopError": "שמירת הסשן נכשלה.",
+      "cancelError": "השלכת הסשן נכשלה.",
+      "staleProcess": "האפליקציה \"{{name}}\" אינה זמינה עוד. בחר אפליקציה אחרת.",
+      "sessionAria": "מצב סשן הפגישה"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "גרסה",
+          "description": "הגרסה הנוכחית של Listen"
+        },
+        "supportDevelopment": {
+          "title": "תמיכה בפיתוח",
+          "description": "עזרו לנו להמשיך לפתח את Listen",
+          "button": "תרומה"
+        },
+        "sourceCode": {
+          "title": "קוד מקור",
+          "description": "צפו בקוד המקור ותרמו לפרויקט",
+          "button": "צפייה ב-GitHub"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "אפליקציית קוד פתוח חינמית וניתנת להרחבה להמרת דיבור לטקסט שעובדת כולה במצב לא מקוון.",
+            "details": "Listen נבנה על בסיס Handy. תודה ל-cjpais ולתורמי Handy על עבודתם המצוינת."
+          },
+          "ggml": {
+            "details": "המרת הדיבור לטקסט המקומית של Listen נבנתה על transcribe.cpp ו-ggml. תודה ל-Georgi Gerganov ולתורמים על עבודתם המדהימה."
+          }
+        }
+      }
+    }
   }
 }

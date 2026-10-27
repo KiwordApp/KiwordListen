@@ -130,7 +130,10 @@
 
   :root.dark,
   .dark .kiword-theme,
-  .kiword-theme.dark {
+  .kiword-theme.dark,
+  /* Upstream ThemeSelector sets data-theme on <html>; mirror it here so
+     both token systems switch together (design §2.3). */
+  [data-theme="dark"] .kiword-theme {
     /* 背景层级：从深到浅的冷灰 */
     --kw-bg-page: #09090b;
     --kw-bg-card: #18181b;
@@ -165,10 +168,12 @@
     }
   }
 
-  /* 强制浅色 */
+  /* 强制浅色（:root[data-theme] 特异性与 media query 内 :root:not(.light)
+     打平，靠源顺序后置压过自动暗色） */
   :root.light,
   .light .kiword-theme,
-  .kiword-theme.light {
+  .kiword-theme.light,
+  :root[data-theme="light"] .kiword-theme {
     --kw-bg-page: var(--kw-color-gray-50);
     --kw-bg-card: #fdfcfb;
     --kw-bg-input: #ffffff;
@@ -201,7 +206,8 @@
     border-top-color: transparent !important;
   }
 
-  .dark .kiword-legacy-override {
+  .dark .kiword-legacy-override,
+  [data-theme="dark"] .kiword-legacy-override {
     --color-mid-gray: var(--kw-color-gray-400);
   }
 
@@ -211,8 +217,15 @@
     }
   }
 
+  /* Forced light via data-theme must beat the OS-dark media query above
+     (same specificity, later source order wins). */
+  :root[data-theme="light"] .kiword-legacy-override {
+    --color-mid-gray: var(--kw-color-gray-500);
+  }
+
   :root.light .kiword-legacy-override .bg-mid-gray\/20,
-  .light .kiword-legacy-override .bg-mid-gray\/20 {
+  .light .kiword-legacy-override .bg-mid-gray\/20,
+  :root[data-theme="light"] .kiword-legacy-override .bg-mid-gray\/20 {
     background-color: var(--kw-color-gray-200) !important;
     color: var(--kw-color-gray-600) !important;
   }
@@ -228,10 +241,12 @@
     background-color: var(--kw-color-gray-300) !important;
   }
   :root.light .kiword-legacy-override input.peer:not(:checked) ~ div,
-  .light .kiword-legacy-override input.peer:not(:checked) ~ div {
+  .light .kiword-legacy-override input.peer:not(:checked) ~ div,
+  :root[data-theme="light"] .kiword-legacy-override input.peer:not(:checked) ~ div {
     background-color: var(--kw-color-gray-300) !important;
   }
-  .dark .kiword-legacy-override input.peer:not(:checked) ~ div {
+  .dark .kiword-legacy-override input.peer:not(:checked) ~ div,
+  [data-theme="dark"] .kiword-legacy-override input.peer:not(:checked) ~ div {
     background-color: var(--kw-color-gray-600) !important;
   }
 

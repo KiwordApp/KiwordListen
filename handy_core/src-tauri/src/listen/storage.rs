@@ -1,0 +1,1260 @@
+// Local SQLite persistence for Listen (FR-10, design §3.2).
+//
+// Owns `listen.db` inside the app data directory: WAL journaling plus a
+// busy timeout for concurrent read access from the MCP server (P5), the
+// four-table schema, and triggers that keep the FTS5 index in sync with
+// the `segments` table. Meeting deletion cascades through the foreign
+// key; speaker deletion falls back to the Unknown Speaker row that is
+// ensured at startup (P4).
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use log::warn;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite_migration::{Migrations, M};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use tauri::AppHandle;
+
+/// Fallback speaker row ensured at startup (P4).
+pub const UNKNOWN_SPEAKER: &str = "Unknown Speaker";
+
+/// v0 -> v1 baseline: the pre-migration schema verbatim, idempotent so
+/// legacy databases (tables exist, user_version = 0) and fresh databases
+/// converge on the same path.
+const BASELINE_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS meetings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    title TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS speakers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    source TEXT NOT NULL DEFAULT 'local',
+    google_contact_id TEXT
+);
+CREATE TABLE IF NOT EXISTS segments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    speaker_id INTEGER REFERENCES speakers(id),
+    speaker_label TEXT,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    chapter_title TEXT,
+    is_overlapping BOOLEAN NOT NULL DEFAULT 0
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
+    text, content='segments', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS segments_fts_insert AFTER INSERT ON segments BEGIN
+    INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS segments_fts_delete AFTER DELETE ON segments BEGIN
+    INSERT INTO segments_fts(segments_fts, rowid, text)
+    VALUES ('delete', old.id, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS segments_fts_update AFTER UPDATE OF text ON segments BEGIN
+    INSERT INTO segments_fts(segments_fts, rowid, text)
+    VALUES ('delete', old.id, old.text);
+    INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+END;
+"#;
+
+/// v1 -> v2 Granola alignment: entity table plus the new meeting columns
+/// (design "Schema changes"). `entities` is created first so `folder_id`
+/// can reference it; ADD COLUMN with REFERENCES requires a NULL default,
+/// which legacy rows pick up automatically.
+const GRANOLA_ALIGNMENT_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS entities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('folder', 'person', 'company')),
+    name TEXT NOT NULL,
+    metadata TEXT,
+    UNIQUE (entity_type, name)
+);
+ALTER TABLE meetings ADD COLUMN user_scratchpad TEXT;
+ALTER TABLE meetings ADD COLUMN enhanced_summary TEXT;
+ALTER TABLE meetings ADD COLUMN action_items TEXT;
+ALTER TABLE meetings ADD COLUMN calendar_event_id TEXT;
+ALTER TABLE meetings ADD COLUMN folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL;
+"#;
+
+/// One segment to persist with a finished session; speaker attribution is
+/// resolved by the Duration Winner rule (FR-5) before persisting. The
+/// legacy `speaker_label` column is always written NULL (joint labels were
+/// retired: the UIA roster only knows mic state, not actual speech), but
+/// stays in the schema and in `StoredSegment` for rows saved by older
+/// builds.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct SegmentInput {
+    pub speaker_id: Option<i64>,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    pub chapter_title: Option<String>,
+    pub is_overlapping: bool,
+}
+
+/// List/search row for the History module (FR-11): one finished session.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct MeetingSummary {
+    pub id: i64,
+    pub mode: String,
+    pub title: String,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub segment_count: i64,
+}
+
+/// One stored segment as rendered in the detail view: display name resolved
+/// through the speakers table. `speaker_label` only carries historical
+/// joint labels from older builds; new rows always leave it NULL.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct StoredSegment {
+    pub id: i64,
+    pub speaker_name: Option<String>,
+    pub speaker_label: Option<String>,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    pub chapter_title: Option<String>,
+    pub is_overlapping: bool,
+}
+
+/// One structured section of the AI-generated enhanced summary, written
+/// back through the MCP server (Granola `enhanced_summary` chapters).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct SummarySection {
+    pub title: String,
+    pub content: String,
+}
+
+/// Completion state of one action item (Granola `action_items.status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionItemStatus {
+    Open,
+    Done,
+}
+
+/// One action item derived by the AI agent from a meeting (Granola
+/// `action_items`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct ActionItem {
+    pub task: String,
+    pub assignee: Option<String>,
+    pub status: ActionItemStatus,
+}
+
+/// Detail payload for one meeting: metadata plus its segments on the
+/// capture timeline (P1), sorted by `start_ms` so both tracks interleave
+/// in speaking order. The Granola columns carry the user scratchpad and
+/// the AI-written summary/action items (null when absent or corrupted).
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct MeetingDetail {
+    pub id: i64,
+    pub mode: String,
+    pub title: String,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub user_scratchpad: Option<String>,
+    pub enhanced_summary: Option<Vec<SummarySection>>,
+    pub action_items: Option<Vec<ActionItem>>,
+    pub calendar_event_id: Option<String>,
+    pub folder_id: Option<i64>,
+    pub segments: Vec<StoredSegment>,
+}
+
+pub struct StorageManager {
+    conn: Mutex<Connection>,
+    #[allow(dead_code)] // consumed by the speaker resolver (task 5.x)
+    unknown_speaker_id: i64,
+}
+
+impl StorageManager {
+    /// Open (or create) `listen.db` inside the app data directory (FR-10).
+    pub fn new(app: &AppHandle) -> Result<Self> {
+        let dir = crate::portable::app_data_dir(app).context("resolve app data dir")?;
+        std::fs::create_dir_all(&dir).context("create app data dir")?;
+        Self::open_at(&dir.join("listen.db"))
+    }
+
+    /// Open (or create) the database at an explicit path; tests use this
+    /// against a tempdir.
+    pub fn open_at(db_path: &Path) -> Result<Self> {
+        let mut conn = Connection::open(db_path)
+            .with_context(|| format!("open listen db at {}", db_path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Concurrent readers (MCP server) must not fail mid-write (P5).
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        // SQLite defaults foreign keys to off; cascades rely on them.
+        // Must be set before migrations so FK clauses apply (FR-1).
+        conn.pragma_update(None, "foreign_keys", true)?;
+        migrations().to_latest(&mut conn).context("migrate listen db")?;
+        let unknown_speaker_id = ensure_unknown_speaker(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            unknown_speaker_id,
+        })
+    }
+
+    /// Id of the Unknown Speaker row (P4); segments re-point here when
+    /// their speaker is deleted.
+    pub fn unknown_speaker_id(&self) -> i64 {
+        self.unknown_speaker_id
+    }
+
+    /// Get or create a local speaker row by display name and return its id.
+    /// Used at session teardown to map UIA speaker names (trusted verbatim,
+    /// FR-4) onto the speakers table.
+    pub fn ensure_speaker(&self, name: &str) -> Result<i64> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO speakers (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+            [name],
+        )?;
+        conn.query_row("SELECT id FROM speakers WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
+        .context("fetch speaker id")
+    }
+
+    /// Persist a finished session atomically: the meeting row plus every
+    /// segment; the FTS index fills itself via the insert trigger (NFR-4).
+    pub fn save_meeting(
+        &self,
+        mode: &str,
+        title: &str,
+        started_at: i64,
+        ended_at: i64,
+        segments: &[SegmentInput],
+    ) -> Result<i64> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO meetings (mode, title, started_at, ended_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![mode, title, started_at, ended_at],
+        )?;
+        let meeting_id = tx.last_insert_rowid();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO segments
+                    (meeting_id, speaker_id, speaker_label, start_ms, end_ms, text,
+                     chapter_title, is_overlapping)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for segment in segments {
+                stmt.execute(rusqlite::params![
+                    meeting_id,
+                    segment.speaker_id,
+                    None::<String>, // legacy speaker_label column
+                    segment.start_ms,
+                    segment.end_ms,
+                    segment.text,
+                    segment.chapter_title,
+                    segment.is_overlapping,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(meeting_id)
+    }
+
+    /// Insert the active row of a session that just started successfully:
+    /// `ended_at` stays NULL until `complete_meeting` finishes it, so the
+    /// MCP server can find the meeting in progress (FR-1, task 1.1).
+    pub fn create_active_meeting(&self, mode: &str, title: &str, started_at: i64) -> Result<i64> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO meetings (mode, title, started_at, ended_at) VALUES (?1, ?2, ?3, NULL)",
+            rusqlite::params![mode, title, started_at],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Append one finalized segment to an active meeting (task 1.1) and
+    /// return its row id (used by the live collector to merge same-speaker
+    /// continuations into this row later). The mapping that produced the
+    /// `SegmentInput` is shared with stop-time retries (session.rs) so
+    /// incremental and final writes cannot diverge.
+    pub fn append_meeting_segment(&self, meeting_id: i64, segment: &SegmentInput) -> Result<i64> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO segments
+                (meeting_id, speaker_id, speaker_label, start_ms, end_ms, text,
+                 chapter_title, is_overlapping)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                meeting_id,
+                segment.speaker_id,
+                None::<String>, // legacy speaker_label column
+                segment.start_ms,
+                segment.end_ms,
+                segment.text,
+                segment.chapter_title,
+                segment.is_overlapping,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Merge a same-speaker continuation into an existing row: the row takes
+    /// the caller's already-joined `merged_text` (the caller owns the
+    /// script-aware separator) and its `end_ms` is extended to the
+    /// continuation's end. The FTS index follows through the
+    /// `segments_fts_update` trigger (NFR-4).
+    pub fn merge_meeting_segment(&self, row_id: i64, merged_text: &str, end_ms: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE segments SET text = ?2, end_ms = ?3 WHERE id = ?1",
+            rusqlite::params![row_id, merged_text, end_ms],
+        )?;
+        anyhow::ensure!(updated == 1, "segment {row_id} not found");
+        Ok(())
+    }
+
+    /// Mark a meeting finished once every accepted segment is persisted
+    /// (task 1.1). The row must exist; completing an unknown id is an error
+    /// instead of a silent no-op.
+    pub fn complete_meeting(&self, meeting_id: i64, ended_at: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE meetings SET ended_at = ?1 WHERE id = ?2",
+            rusqlite::params![ended_at, meeting_id],
+        )?;
+        anyhow::ensure!(updated == 1, "meeting {meeting_id} not found");
+        Ok(())
+    }
+
+    /// All finished sessions, newest first (FR-11 list view).
+    pub fn list_meetings(&self) -> Result<Vec<MeetingSummary>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
+                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
+             FROM meetings m
+             ORDER BY m.started_at DESC",
+        )?;
+        let meetings = stmt
+            .query_map([], row_to_summary)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(meetings)
+    }
+
+    /// One meeting with its segments interleaved on the capture timeline
+    /// (P1), or `None` when the id is unknown. Granola columns are parsed
+    /// from JSON; corrupted payloads degrade to `None` with a warning so
+    /// the detail view keeps working (FR-4).
+    pub fn get_meeting(&self, id: i64) -> Result<Option<MeetingDetail>> {
+        let conn = self.lock_conn();
+        let (mode, title, started_at, ended_at, user_scratchpad, enhanced_summary, action_items, calendar_event_id, folder_id) = match conn.query_row(
+            "SELECT mode, title, started_at, ended_at, user_scratchpad, enhanced_summary,
+                    action_items, calendar_event_id, folder_id
+             FROM meetings WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                ))
+            },
+        ) {
+            Ok(row) => row,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut stmt = conn.prepare(
+            "SELECT seg.id, sp.name, seg.speaker_label, seg.start_ms, seg.end_ms,
+                    seg.text, seg.chapter_title, seg.is_overlapping
+             FROM segments seg
+             LEFT JOIN speakers sp ON sp.id = seg.speaker_id
+             WHERE seg.meeting_id = ?1
+             ORDER BY seg.start_ms ASC",
+        )?;
+        let segments = stmt
+            .query_map([id], |row| {
+                Ok(StoredSegment {
+                    id: row.get(0)?,
+                    speaker_name: row.get(1)?,
+                    speaker_label: row.get(2)?,
+                    start_ms: row.get(3)?,
+                    end_ms: row.get(4)?,
+                    text: row.get(5)?,
+                    chapter_title: row.get(6)?,
+                    is_overlapping: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(MeetingDetail {
+            id,
+            mode,
+            title,
+            started_at,
+            ended_at,
+            user_scratchpad,
+            enhanced_summary: parse_json_column(&enhanced_summary, "enhanced_summary", id),
+            action_items: parse_json_column(&action_items, "action_items", id),
+            calendar_event_id,
+            folder_id,
+            segments,
+        }))
+    }
+
+    /// Set or clear the user scratchpad of a meeting (FR-5): the highest-
+    /// weight semantic anchor typed live during the session. `None` clears
+    /// it. Unknown meeting ids are an explicit error, never a silent no-op.
+    pub fn set_meeting_scratchpad(&self, meeting_id: i64, scratchpad: Option<String>) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE meetings SET user_scratchpad = ?1 WHERE id = ?2",
+            rusqlite::params![scratchpad, meeting_id],
+        )?;
+        anyhow::ensure!(updated == 1, "meeting {meeting_id} not found");
+        Ok(())
+    }
+
+    /// Compare-and-swap write of the AI-enhanced summary (FR-3): the
+    /// summary is co-edited by MCP agents and the app, so a write only
+    /// lands when the stored value still equals `base` — the sections the
+    /// editor was loaded from or last saved. The read-compare-write runs
+    /// inside one immediate transaction so concurrent writers serialize.
+    /// Stored NULL or empty compares as `[]`; corrupted stored JSON never
+    /// matches, so a stale view can never clobber a payload it cannot
+    /// parse. Empty `sections` stores NULL. Unknown meeting ids are an
+    /// explicit error. Returns false when nothing was written.
+    pub fn set_meeting_summary(
+        &self,
+        meeting_id: i64,
+        base: &[SummarySection],
+        sections: &[SummarySection],
+    ) -> Result<bool> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT enhanced_summary FROM meetings WHERE id = ?1",
+                [meeting_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("meeting {meeting_id} not found"))?;
+        // NULL and empty strings compare as the empty list; corrupted JSON
+        // parses to `None`, which never equals any base.
+        let stored: Option<Vec<SummarySection>> = match &raw {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).ok(),
+            _ => Some(Vec::new()),
+        };
+        if !stored.as_deref().is_some_and(|stored| stored == base) {
+            return Ok(false);
+        }
+        let value =
+            if sections.is_empty() { None } else { Some(serde_json::to_string(sections)?) };
+        tx.execute(
+            "UPDATE meetings SET enhanced_summary = ?1 WHERE id = ?2",
+            rusqlite::params![value, meeting_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Full-text search over segment text, returned as meeting summaries
+    /// (FR-11). Each whitespace-separated term is double-quoted so user
+    /// input can never inject FTS5 syntax; terms combine with AND.
+    pub fn search_meetings(&self, query: &str) -> Result<Vec<MeetingSummary>> {
+        let match_expr = query
+            .split_whitespace()
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if match_expr.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
+                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
+             FROM segments_fts f
+             JOIN segments seg ON seg.id = f.rowid
+             JOIN meetings m ON m.id = seg.meeting_id
+             WHERE segments_fts MATCH ?1
+             GROUP BY m.id
+             ORDER BY m.started_at DESC",
+        )?;
+        let meetings = stmt
+            .query_map([match_expr], row_to_summary)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(meetings)
+    }
+
+    /// Delete a meeting; its segments are removed by the foreign key
+    /// cascade and the FTS index by the delete trigger (NFR-4).
+    pub fn delete_meeting(&self, id: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM meetings WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// All speaker rows (including Unknown Speaker); the directory UI
+    /// disables rename/delete for the Unknown row (FR-12).
+    pub fn list_speakers(&self) -> Result<Vec<(i64, String)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("SELECT id, name FROM speakers ORDER BY name COLLATE NOCASE")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Rename a speaker; the Unknown Speaker is protected because P4
+    /// semantics depend on that row staying stable. A name collision with
+    /// another row surfaces as a UNIQUE constraint error to the caller.
+    pub fn rename_speaker(&self, id: i64, name: &str) -> Result<()> {
+        anyhow::ensure!(
+            id != self.unknown_speaker_id,
+            "cannot rename the Unknown Speaker"
+        );
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE speakers SET name = ?1 WHERE id = ?2",
+            rusqlite::params![name, id],
+        )?;
+        anyhow::ensure!(updated == 1, "speaker {id} not found");
+        Ok(())
+    }
+
+    /// Delete a speaker; its historical segments fall back to the Unknown
+    /// Speaker so no dangling reference remains (FR-12 AC).
+    pub fn delete_speaker(&self, id: i64) -> Result<()> {
+        anyhow::ensure!(
+            id != self.unknown_speaker_id,
+            "cannot delete the Unknown Speaker"
+        );
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE segments SET speaker_id = ?1 WHERE speaker_id = ?2",
+            rusqlite::params![self.unknown_speaker_id, id],
+        )?;
+        tx.execute("DELETE FROM speakers WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.lock_conn()
+    }
+}
+
+fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSummary> {
+    Ok(MeetingSummary {
+        id: row.get(0)?,
+        mode: row.get(1)?,
+        title: row.get(2)?,
+        started_at: row.get(3)?,
+        ended_at: row.get(4)?,
+        segment_count: row.get(5)?,
+    })
+}
+
+/// Parse one JSON text column (`enhanced_summary` / `action_items`) into
+/// its typed form; `None`/empty stays `None` and corrupted payloads degrade
+/// to `None` with a warning instead of failing the detail read (FR-4).
+fn parse_json_column<T: serde::de::DeserializeOwned>(
+    raw: &Option<String>,
+    column: &str,
+    meeting_id: i64,
+) -> Option<Vec<T>> {
+    let raw = match raw {
+        Some(raw) if !raw.trim().is_empty() => raw,
+        _ => return None,
+    };
+    match serde_json::from_str::<Vec<T>>(raw) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            warn!("meeting {meeting_id}: corrupted {column} JSON ignored: {e}");
+            None
+        }
+    }
+}
+
+/// Versioned schema migrations for `listen.db` (FR-1), tracked through
+/// SQLite's `user_version` pragma. M1 is the idempotent legacy baseline;
+/// M2 aligns the schema with the Granola data model.
+fn migrations() -> Migrations<'static> {
+    Migrations::new(vec![
+        // v0 -> v1: legacy baseline (see BASELINE_SCHEMA_SQL).
+        M::up(BASELINE_SCHEMA_SQL),
+        // v1 -> v2: Granola alignment (see GRANOLA_ALIGNMENT_SQL).
+        M::up(GRANOLA_ALIGNMENT_SQL),
+    ])
+}
+
+fn ensure_unknown_speaker(conn: &Connection) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO speakers (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+        [UNKNOWN_SPEAKER],
+    )?;
+    conn.query_row(
+        "SELECT id FROM speakers WHERE name = ?1",
+        [UNKNOWN_SPEAKER],
+        |row| row.get(0),
+    )
+    .context("fetch Unknown Speaker id")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn insert_meeting(conn: &Connection, mode: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO meetings (mode, title, started_at) VALUES (?1, 't', 1)",
+            [mode],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn insert_segment(conn: &Connection, meeting_id: i64, speaker_id: i64, text: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO segments (meeting_id, speaker_id, start_ms, end_ms, text)
+             VALUES (?1, ?2, 0, 1, ?3)",
+            rusqlite::params![meeting_id, speaker_id, text],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn fts_count(conn: &Connection, query: &str) -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM segments_fts WHERE segments_fts MATCH ?1",
+            [query],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn schema_contains_all_tables_and_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let conn = mgr.conn();
+        for name in ["meetings", "speakers", "segments", "segments_fts"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "table {name} missing");
+        }
+        for name in ["segments_fts_insert", "segments_fts_delete", "segments_fts_update"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "trigger {name} missing");
+        }
+    }
+
+    #[test]
+    fn unknown_speaker_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        let first = StorageManager::open_at(&path).unwrap();
+        let second = StorageManager::open_at(&path).unwrap();
+        assert_eq!(first.unknown_speaker_id(), second.unknown_speaker_id());
+        let n: i64 = second
+            .conn()
+            .query_row("SELECT count(*) FROM speakers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn meeting_delete_cascades_segments_and_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let conn = mgr.conn();
+        let meeting = insert_meeting(&conn, "meeting");
+        let sid = mgr.unknown_speaker_id();
+        insert_segment(&conn, meeting, sid, "hello world");
+        insert_segment(&conn, meeting, sid, "second line");
+        assert_eq!(fts_count(&conn, "hello"), 1);
+        assert_eq!(fts_count(&conn, "second"), 1);
+        conn.execute("DELETE FROM meetings WHERE id = ?1", [meeting]).unwrap();
+        let segments: i64 = conn
+            .query_row("SELECT count(*) FROM segments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(segments, 0, "segments must cascade with their meeting");
+        assert_eq!(fts_count(&conn, "hello"), 0, "FTS index must be cleaned up");
+    }
+
+    #[test]
+    fn speaker_delete_falls_back_to_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let unknown = mgr.unknown_speaker_id();
+        let (alice, meeting) = {
+            let conn = mgr.conn();
+            conn.execute("INSERT INTO speakers (name) VALUES ('Alice')", [])
+                .unwrap();
+            let alice = conn.last_insert_rowid();
+            let meeting = insert_meeting(&conn, "meeting");
+            insert_segment(&conn, meeting, alice, "from alice");
+            insert_segment(&conn, meeting, unknown, "already unknown");
+            (alice, meeting)
+        };
+        mgr.delete_speaker(alice).unwrap();
+        let conn = mgr.conn();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM segments WHERE speaker_id = ?1",
+                [unknown],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2, "Alice's segments must re-point to Unknown Speaker");
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM speakers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(conn);
+        assert!(
+            mgr.delete_speaker(unknown).is_err(),
+            "the Unknown Speaker must not be deletable"
+        );
+        mgr.delete_meeting(meeting).unwrap();
+        let conn = mgr.conn();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM segments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    fn segment(text: &str, start_ms: i64) -> SegmentInput {
+        SegmentInput {
+            speaker_id: None,
+            start_ms,
+            end_ms: start_ms + 1000,
+            text: text.to_string(),
+            chapter_title: None,
+            is_overlapping: false,
+        }
+    }
+
+    #[test]
+    fn save_list_get_roundtrip_interleaves_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr
+            .save_meeting(
+                "meeting",
+                "2026-09-18 14:30",
+                1000,
+                60_000,
+                &[
+                    segment("from the far side", 4000),
+                    segment("my own words", 2000),
+                    segment("later reply", 9000),
+                ],
+            )
+            .unwrap();
+
+        let list = mgr.list_meetings().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        assert_eq!(list[0].segment_count, 3);
+        assert_eq!(list[0].ended_at, Some(60_000));
+
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        // Segments must interleave by capture time, not insertion order (P1).
+        let starts: Vec<i64> = detail.segments.iter().map(|s| s.start_ms).collect();
+        assert_eq!(starts, vec![2000, 4000, 9000]);
+        assert!(detail.segments.iter().all(|s| s.speaker_name.is_none()));
+        assert_eq!(mgr.get_meeting(999).unwrap(), None);
+    }
+
+    #[test]
+    fn search_finds_and_delete_cleans_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr
+            .save_meeting(
+                "meeting",
+                "t",
+                0,
+                1,
+                &[segment("quarterly budget review", 0), segment("hello", 10)],
+            )
+            .unwrap();
+
+        assert_eq!(mgr.search_meetings("budget").unwrap().len(), 1);
+        assert_eq!(mgr.search_meetings("budget review").unwrap().len(), 1);
+        assert_eq!(mgr.search_meetings("budget OR").unwrap().len(), 0,
+            "user input must never inject FTS5 syntax");
+        assert!(mgr.search_meetings("   ").unwrap().is_empty());
+
+        mgr.delete_meeting(id).unwrap();
+        assert!(
+            mgr.search_meetings("budget").unwrap().is_empty(),
+            "FTS index must be cleaned on delete (NFR-4)"
+        );
+    }
+
+    /// Active-row lifecycle (tasks 1.1/2.4): create leaves the row open,
+    /// appends land incrementally and stay searchable, and completion is a
+    /// one-shot UPDATE that never inserts a second row.
+    #[test]
+    fn active_meeting_lifecycle_appends_and_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+
+        let id = mgr
+            .create_active_meeting("meeting", "2026-09-20 10:00", 1000)
+            .unwrap();
+        // Exactly one row, still unfinished.
+        let list = mgr.list_meetings().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        assert_eq!(list[0].ended_at, None);
+        assert_eq!(list[0].segment_count, 0);
+
+        // Incremental appends are immediately readable (FR-2) and indexed
+        // by FTS like stop-time writes (NFR-4).
+        mgr.append_meeting_segment(id, &segment("live update", 1500))
+            .unwrap();
+        mgr.append_meeting_segment(id, &segment("second live", 4000))
+            .unwrap();
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        assert_eq!(detail.ended_at, None);
+        let starts: Vec<i64> = detail.segments.iter().map(|s| s.start_ms).collect();
+        assert_eq!(starts, vec![1500, 4000]);
+        assert_eq!(mgr.search_meetings("live").unwrap().len(), 1);
+
+        // Completion updates in place: no duplicate meeting row.
+        mgr.complete_meeting(id, 60_000).unwrap();
+        let list = mgr.list_meetings().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].ended_at, Some(60_000));
+        assert_eq!(list[0].segment_count, 2);
+        assert!(mgr.complete_meeting(999, 1).is_err());
+    }
+
+    /// Same-speaker continuations merge into the existing row: the row takes
+    /// the caller's joined text, end_ms is extended, and the FTS index
+    /// follows the UPDATE trigger (NFR-4).
+    #[test]
+    fn merge_meeting_segment_extends_row_and_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr
+            .create_active_meeting("meeting", "t", 0)
+            .unwrap();
+        let row = mgr
+            .append_meeting_segment(id, &segment("first half", 1000))
+            .unwrap();
+        mgr.merge_meeting_segment(row, "first half second half", 2500)
+            .unwrap();
+
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        assert_eq!(detail.segments.len(), 1);
+        let seg = &detail.segments[0];
+        assert_eq!(seg.text, "first half second half");
+        assert_eq!(seg.end_ms, 2500);
+        assert_eq!(mgr.search_meetings("second half").unwrap().len(), 1);
+        assert!(mgr.merge_meeting_segment(9999, "x", 1).is_err());
+    }
+
+    /// Cancelling discards the active row and every segment written for it
+    /// (task 1.4) through the existing cascade delete.
+    #[test]
+    fn cancel_delete_removes_active_row_and_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr
+            .create_active_meeting("meeting", "t", 0)
+            .unwrap();
+        mgr.append_meeting_segment(id, &segment("doomed words", 10))
+            .unwrap();
+        mgr.delete_meeting(id).unwrap();
+        assert!(mgr.get_meeting(id).unwrap().is_none());
+        assert!(mgr.search_meetings("doomed").unwrap().is_empty());
+        let conn = mgr.conn();
+        let segments: i64 = conn
+            .query_row("SELECT count(*) FROM segments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(segments, 0, "cancel must leave no orphaned segments");
+    }
+
+    /// Fresh installs migrate straight to the latest version with the
+    /// Granola alignment in place (FR-1/FR-2/FR-3).
+    #[test]
+    fn fresh_database_reaches_latest_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let conn = mgr.conn();
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let entities: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'entities'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(entities, 1);
+        for column in [
+            "user_scratchpad",
+            "enhanced_summary",
+            "action_items",
+            "calendar_event_id",
+            "folder_id",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('meetings') WHERE name = ?1",
+                    [column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "column meetings.{column} missing");
+        }
+    }
+
+    /// A legacy database created by pre-migration builds (tables exist,
+    /// user_version stays 0) migrates without losing any historical row
+    /// (FR-1 AC).
+    #[test]
+    fn legacy_v0_database_migrates_without_data_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        let meeting_id = {
+            let mut conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO meetings (mode, title, started_at, ended_at)
+                 VALUES ('meeting', 'legacy', 111, 222)",
+                [],
+            )
+            .unwrap();
+            let meeting_id = conn.last_insert_rowid();
+            conn.execute("INSERT INTO speakers (name) VALUES ('Alice')", [])
+                .unwrap();
+            let speaker_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO segments (meeting_id, speaker_id, start_ms, end_ms, text)
+                 VALUES (?1, ?2, 5, 9, 'legacy words')",
+                rusqlite::params![meeting_id, speaker_id],
+            )
+            .unwrap();
+            let version: i32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 0, "pre-migration builds never set user_version");
+            meeting_id
+        };
+
+        let mgr = StorageManager::open_at(&path).unwrap();
+        let detail = mgr.get_meeting(meeting_id).unwrap().unwrap();
+        assert_eq!(detail.title, "legacy");
+        assert_eq!(detail.started_at, 111);
+        assert_eq!(detail.ended_at, Some(222));
+        assert_eq!(detail.segments.len(), 1);
+        assert_eq!(detail.segments[0].text, "legacy words");
+        // New Granola columns are NULL for legacy rows (FR-2 AC).
+        assert_eq!(detail.user_scratchpad, None);
+        assert_eq!(detail.enhanced_summary, None);
+        assert_eq!(detail.action_items, None);
+        assert_eq!(detail.calendar_event_id, None);
+        assert_eq!(detail.folder_id, None);
+        // And history search still works after the migration.
+        assert_eq!(mgr.search_meetings("legacy words").unwrap().len(), 1);
+    }
+
+    /// A corrupted schema state (here: duplicate column the M2 ALTER would
+    /// create) must surface as an explicit error, never silently rebuild
+    /// the database file (FR-1).
+    #[test]
+    fn failed_migration_surfaces_an_explicit_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meetings (id INTEGER PRIMARY KEY, user_scratchpad TEXT);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        assert!(
+            StorageManager::open_at(&path).is_err(),
+            "migration failure must propagate, not rebuild the file"
+        );
+    }
+
+    /// Scratchpad set/clear via the storage method, with unknown ids an
+    /// explicit error (FR-4/FR-5).
+    #[test]
+    fn scratchpad_set_clear_and_unknown_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+
+        mgr.set_meeting_scratchpad(id, Some("pricing concerns".into()))
+            .unwrap();
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        assert_eq!(detail.user_scratchpad.as_deref(), Some("pricing concerns"));
+
+        mgr.set_meeting_scratchpad(id, None).unwrap();
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        assert_eq!(detail.user_scratchpad, None);
+
+        assert!(mgr.set_meeting_scratchpad(999, Some("x".into())).is_err());
+    }
+
+    fn section(title: &str, content: &str) -> SummarySection {
+        SummarySection { title: title.into(), content: content.into() }
+    }
+
+    /// Summary CAS (FR-3): a write lands only when the stored value still
+    /// equals `base`; empty sections store NULL and unknown ids error.
+    #[test]
+    fn summary_cas_write_match_and_store_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        let base = vec![section("Decisions", "Ship v2")];
+
+        // Stored NULL compares as []: matching base writes through.
+        assert!(mgr.set_meeting_summary(id, &[], &base).unwrap());
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        assert_eq!(detail.enhanced_summary, Some(base.clone()));
+
+        // Matching base replaces the value compactly, like the MCP server.
+        let updated = vec![section("Decisions", "Ship v2"), section("Risks", "None")];
+        assert!(mgr.set_meeting_summary(id, &base, &updated).unwrap());
+        {
+            let conn = mgr.conn();
+            let raw: String = conn
+                .query_row(
+                    "SELECT enhanced_summary FROM meetings WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                raw,
+                r#"[{"title":"Decisions","content":"Ship v2"},{"title":"Risks","content":"None"}]"#
+            );
+        }
+
+        // Empty sections clear the column to NULL.
+        assert!(mgr.set_meeting_summary(id, &updated, &[]).unwrap());
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        assert_eq!(detail.enhanced_summary, None);
+    }
+
+    /// Summary CAS (FR-3): a stale base (an MCP agent wrote in between)
+    /// rejects the write without touching the stored value.
+    #[test]
+    fn summary_cas_rejects_stale_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        let base = vec![section("Decisions", "Ship v2")];
+        mgr.set_meeting_summary(id, &[], &base).unwrap();
+
+        // The MCP server whole-replaces with a newer value.
+        let agent_write = vec![section("Decisions", "Ship v3")];
+        {
+            let conn = mgr.conn();
+            conn.execute(
+                "UPDATE meetings SET enhanced_summary = ?1 WHERE id = ?2",
+                rusqlite::params![serde_json::to_string(&agent_write).unwrap(), id],
+            )
+            .unwrap();
+        }
+
+        let edited = vec![section("Decisions", "Ship v2, edited")];
+        assert!(
+            !mgr.set_meeting_summary(id, &base, &edited).unwrap(),
+            "stale base must not write"
+        );
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        assert_eq!(
+            detail.enhanced_summary,
+            Some(agent_write),
+            "the agent's newer write must survive"
+        );
+    }
+
+    /// Summary CAS (FR-3): corrupted stored JSON never matches any base,
+    /// including the empty one, so a stale view cannot clobber a payload
+    /// it cannot parse; stored whitespace-only compares as [].
+    #[test]
+    fn summary_cas_never_matches_corrupted_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        {
+            let conn = mgr.conn();
+            conn.execute(
+                "UPDATE meetings SET enhanced_summary = ?1 WHERE id = ?2",
+                rusqlite::params!["[{not json", id],
+            )
+            .unwrap();
+        }
+        assert!(!mgr.set_meeting_summary(id, &[], &[]).unwrap());
+        assert!(!mgr.set_meeting_summary(id, &[section("t", "c")], &[]).unwrap());
+
+        {
+            let conn = mgr.conn();
+            conn.execute(
+                "UPDATE meetings SET enhanced_summary = ?1 WHERE id = ?2",
+                rusqlite::params!["   ", id],
+            )
+            .unwrap();
+        }
+        // Whitespace-only storage compares as the empty list.
+        assert!(mgr.set_meeting_summary(id, &[], &[section("t", "c")]).unwrap());
+    }
+
+    /// Summary CAS (FR-3): unknown meeting ids are an explicit error,
+    /// never a silent no-op.
+    #[test]
+    fn summary_cas_unknown_id_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        assert!(mgr.set_meeting_summary(999, &[], &[section("t", "c")]).is_err());
+    }
+
+    /// Granola columns round-trip through the typed structs and corrupted
+    /// JSON payloads degrade to `None` instead of failing the read (FR-4).
+    #[test]
+    fn granola_columns_roundtrip_and_degrade_on_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        {
+            let conn = mgr.conn();
+            conn.execute(
+                "UPDATE meetings SET enhanced_summary = ?1, action_items = ?2,
+                        calendar_event_id = ?3
+                 WHERE id = ?4",
+                rusqlite::params![
+                    r#"[{"title":"Decisions","content":"Ship v2"}]"#,
+                    r#"[{"task":"send recap","assignee":"Alice","status":"open"}]"#,
+                    "cal-123",
+                    id,
+                ],
+            )
+            .unwrap();
+        }
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        assert_eq!(
+            detail.enhanced_summary,
+            Some(vec![SummarySection {
+                title: "Decisions".into(),
+                content: "Ship v2".into(),
+            }]),
+        );
+        assert_eq!(
+            detail.action_items,
+            Some(vec![ActionItem {
+                task: "send recap".into(),
+                assignee: Some("Alice".into()),
+                status: ActionItemStatus::Open,
+            }]),
+        );
+        assert_eq!(detail.calendar_event_id.as_deref(), Some("cal-123"));
+        assert_eq!(detail.folder_id, None);
+
+        {
+            let conn = mgr.conn();
+            conn.execute(
+                "UPDATE meetings SET enhanced_summary = '{not json', action_items = '42'
+                 WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        }
+        let detail = mgr.get_meeting(id).unwrap().unwrap();
+        assert_eq!(detail.enhanced_summary, None, "corrupt JSON must degrade");
+        assert_eq!(detail.action_items, None, "wrong JSON shape must degrade");
+    }
+
+    /// The `entities` table enforces its CHECK/UNIQUE constraints and a
+    /// deleted folder nulls `meetings.folder_id` without cascading (FR-3).
+    #[test]
+    fn folder_delete_sets_meeting_folder_id_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        let (folder_id, meeting_id) = {
+            let conn = mgr.conn();
+            conn.execute("INSERT INTO entities (entity_type, name) VALUES ('folder', 'Work')", [])
+                .unwrap();
+            let folder_id = conn.last_insert_rowid();
+            conn.execute(
+                "UPDATE meetings SET folder_id = ?1 WHERE id = ?2",
+                rusqlite::params![folder_id, id],
+            )
+            .unwrap();
+            (folder_id, id)
+        };
+        {
+            let conn = mgr.conn();
+            // CHECK constraint rejects unknown entity types.
+            assert!(
+                conn.execute("INSERT INTO entities (entity_type, name) VALUES ('team', 'X')", [])
+                    .is_err()
+            );
+            // UNIQUE(entity_type, name) rejects duplicates.
+            assert!(
+                conn.execute(
+                    "INSERT INTO entities (entity_type, name) VALUES ('folder', 'Work')",
+                    []
+                )
+                .is_err()
+            );
+            conn.execute("DELETE FROM entities WHERE id = ?1", [folder_id])
+                .unwrap();
+            let fid: Option<i64> = conn
+                .query_row(
+                    "SELECT folder_id FROM meetings WHERE id = ?1",
+                    [meeting_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(fid, None, "folder deletion must null the reference");
+        }
+        // The meeting itself survives (ON DELETE SET NULL, not CASCADE).
+        assert!(mgr.get_meeting(meeting_id).unwrap().is_some());
+    }
+}

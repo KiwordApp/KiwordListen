@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Permisos necessaris",
-      "description": "El Handy demana alguns permisos per funcionar correctament.",
+      "description": "El Listen demana alguns permisos per funcionar correctament.",
       "microphone": {
         "title": "Accés al micròfon",
         "description": "Necessari per escoltar la vostra veu i transcriure-la."
@@ -161,7 +161,7 @@
     "general": {
       "title": "General",
       "shortcut": {
-        "title": "Dreceres del Handy",
+        "title": "Dreceres del Listen",
         "description": "Configura les dreceres de teclat per iniciar l'enregistrament de veu per a la transcripció",
         "loading": "S'estan carregant les dreceres...",
         "none": "No hi ha cap drecera configurada",
@@ -225,7 +225,7 @@
       },
       "rescan": {
         "label": "Torna a cercar",
-        "tooltip": "Torna a cercar models afegits a la carpeta de models o a la memòria cau de Hugging Face des de fora del Handy"
+        "tooltip": "Torna a cercar models afegits a la carpeta de models o a la memòria cau de Hugging Face des de fora del Listen"
       },
       "noModelsMatch": "Cap model no coincideix amb aquest filtre."
     },
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "Inicia en entrar a la sessió",
-        "description": "Inicia automàticament el Handy quan entreu a la sessió de l'ordinador."
+        "description": "Inicia automàticament el Listen quan entreu a la sessió de l'ordinador."
       },
       "showTrayIcon": {
         "label": "Mostra la icona a la safata",
-        "description": "Mostra la icona del Handy a la safata del sistema."
+        "description": "Mostra la icona del Listen a la safata del sistema."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "Comproveu si hi ha actualitzacions",
-        "description": "Comprova automàticament si hi ha versions noves del Handy",
+        "description": "Comprova automàticament si hi ha versions noves del Listen",
         "lockedDescription": "Desactivat per la configuració del sistema (HANDY_DISABLE_UPDATER)"
       },
       "whatsNewPreview": {
@@ -584,7 +584,7 @@
       },
       "keyboardDiagnostic": {
         "title": "Diagnòstic del teclat",
-        "description": "Comprova si els esdeveniments del teclat arriben al Handy. Només se'n registra el recompte, mai les tecles que premeu.",
+        "description": "Comprova si els esdeveniments del teclat arriben al Listen. Només se'n registra el recompte, mai les tecles que premeu.",
         "run": "Executa un diagnòstic de 10 s",
         "running": "S'està escoltant… prema la drecera unes quantes vegades (p. ex., Option+Space)",
         "secureInputLabel": "Entrada segura",
@@ -598,7 +598,7 @@
         "mouse": "Ratolí",
         "verdictBlocked": "L'entrada segura bloca els esdeveniments de tecla. Les dreceres amb tecles no poden funcionar fins que es resolgui.",
         "verdictSuspicious": "Han arribat esdeveniments de modificadors, però no de tecles. Alguna cosa suprimeix les tecles tot i que l'entrada segura consta com a desactivada. Informeu-ne al GitHub.",
-        "verdictOk": "Els esdeveniments de tecla arriben al Handy amb normalitat.",
+        "verdictOk": "Els esdeveniments de tecla arriben al Listen amb normalitat.",
         "verdictNoEvents": "No s'ha capturat cap esdeveniment. Heu premut alguna tecla durant la prova?",
         "failed": "El diagnòstic ha fallat: {{error}}"
       }
@@ -607,15 +607,15 @@
       "title": "Quant a",
       "version": {
         "title": "Versió",
-        "description": "Versió actual del Handy"
+        "description": "Versió actual del Listen"
       },
       "whatsNewUpdates": {
         "label": "Mostra les novetats",
-        "description": "Mostra les notes de la versió després d'actualitzar el Handy"
+        "description": "Mostra les notes de la versió després d'actualitzar el Listen"
       },
       "appDataDirectory": {
         "title": "Directori de dades de l'aplicació",
-        "description": "Ubicació on el Handy desa les dades"
+        "description": "Ubicació on el Listen desa les dades"
       },
       "sourceCode": {
         "title": "Codi font",
@@ -624,7 +624,7 @@
       },
       "supportDevelopment": {
         "title": "Dona suport al desenvolupament",
-        "description": "Ajudeu-nos a continuar desenvolupant el Handy",
+        "description": "Ajudeu-nos a continuar desenvolupant el Listen",
         "button": "Feu una donació"
       },
       "acknowledgments": {
@@ -632,7 +632,7 @@
         "ggml": {
           "title": "ggml",
           "description": "Biblioteca de tensors d'alt rendiment per a la inferència d'aprenentatge automàtic al dispositiu",
-          "details": "La transcripció local de veu a text del Handy es basa en el transcribe.cpp i el ggml. Gràcies a la gran feina de Georgi Gerganov i dels col·laboradors."
+          "details": "La transcripció local de veu a text del Listen es basa en el transcribe.cpp i el ggml. Gràcies a la gran feina de Georgi Gerganov i dels col·laboradors."
         }
       }
     }
@@ -653,7 +653,7 @@
     "portableUpdateBrowseButton": "Obriu GitHub Releases"
   },
   "whatsNew": {
-    "title": "Novetats del Handy v{{version}}"
+    "title": "Novetats del Listen v{{version}}"
   },
   "common": {
     "loading": "S'està carregant...",
@@ -665,7 +665,7 @@
     "noOptionsFound": "No s'ha trobat cap opció"
   },
   "accessibility": {
-    "permissionsDescription": "El Handy necessita permisos d'accessibilitat per escriure el text transcrit.",
+    "permissionsDescription": "El Listen necessita permisos d'accessibilitat per escriure el text transcrit.",
     "openSettings": "Obriu la configuració del sistema"
   },
   "errors": {
@@ -688,11 +688,11 @@
   },
   "appLanguage": {
     "title": "Llengua de l'aplicació",
-    "description": "Canvia la llengua de la interfície del Handy"
+    "description": "Canvia la llengua de la interfície del Listen"
   },
   "theme": {
     "title": "Tema de l'aplicació",
-    "description": "Tria si el Handy segueix el tema del sistema o es manté en mode clar o fosc",
+    "description": "Tria si el Listen segueix el tema del sistema o es manté en mode clar o fosc",
     "options": {
       "system": "Sistema",
       "light": "Clar",
@@ -713,5 +713,139 @@
     "learnMore": "Com es resol",
     "recorderBlocked": "Ara no se'n poden enregistrar dreceres: l'entrada segura del macOS bloca els esdeveniments de tecla. Resol primer l'avís d'entrada segura.",
     "dismiss": "Descarta"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "Enregistrant",
+      "paused": "En pausa",
+      "finalizing": "Finalitzant…",
+      "modeMeeting": "Reunió",
+      "modeLecture": "Classe",
+      "modeDictation": "Dictat"
+    },
+    "app": {
+      "nav": {
+        "meeting": "Reunió",
+        "lecture": "Classe",
+        "dictation": "Dictat",
+        "history": "Història",
+        "speakers": "Ponents",
+        "settings": "Configuració"
+      },
+      "comingSoon": "Aquest mòdul està en construcció.",
+      "navAriaLabel": "Navegació"
+    },
+    "history": {
+      "searchPlaceholder": "Cerca sessions…",
+      "searchAriaLabel": "Cerca sessions",
+      "empty": "Encara no hi ha sessions.",
+      "noResults": "Cap sessió no coincideix amb la cerca.",
+      "loadError": "No s'ha pogut carregar l'historial.",
+      "segmentsCount": "{{count}} segments",
+      "unknownSpeaker": "Orador desconegut",
+      "overlapping": "Solapament",
+      "delete": "Suprimeix",
+      "deleteConfirmTitle": "Suprimeix la sessió",
+      "deleteConfirmBody": "Voleu suprimir \"{{title}}\"? La transcripció s'eliminarà permanentment.",
+      "deleteConfirmAction": "Suprimeix",
+      "cancel": "Cancel·la",
+      "back": "Enrere",
+      "noSegments": "No hi ha transcripció en aquesta sessió."
+    },
+    "speakers": {
+      "empty": "Encara no hi ha oradors. Els noms captats a les reunions apareixen aquí automàticament.",
+      "unknownSpeaker": "Orador desconegut",
+      "unknownHint": "Alternativa del sistema per a intervencions no atribuïdes.",
+      "add": "Afegeix un orador",
+      "rename": "Canvia el nom",
+      "delete": "Suprimeix",
+      "nameLabel": "Nom",
+      "namePlaceholder": "Nom de l'orador",
+      "createAction": "Afegeix",
+      "renameAction": "Desa",
+      "createError": "No s'ha pogut afegir l'orador.",
+      "renameError": "No s'ha pogut canviar el nom de l'orador.",
+      "deleteConfirmTitle": "Suprimeix l'orador",
+      "deleteConfirmBody": "Voleu suprimir «{{name}}»? Els seus fragments es reatribuiran a l'orador desconegut.",
+      "deleteConfirmAction": "Suprimeix",
+      "cancel": "Cancel·la",
+      "loadError": "No s'han pogut carregar els oradors."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "Afegeix kiword Listen a la configuració MCP de Claude Desktop amb un clic. El servidor MCP local l'inicia Claude Desktop sota demanda; kiword mai l'executa en segon pla.",
+      "action": "Connecta Claude Desktop",
+      "connected": "Connectat. Reinicieu Claude Desktop per aplicar el canvi.",
+      "configPath": "Configuració escrita a {{path}}",
+      "restart": "Reinicia Claude Desktop",
+      "restartPending": "Reiniciant Claude Desktop…",
+      "restartWarning": "Es tancaran tots els processos de Claude Desktop a la força; les converses sense desar s'interrompran. Voleu reiniciar ara?",
+      "restartConfirm": "Reinicia ara",
+      "cancel": "Cancel·la",
+      "restarted": "Claude Desktop s'ha reiniciat; la configuració ja està activa.",
+      "restartNotRunning": "Claude Desktop no està en execució; la configuració s'aplicarà al proper inici.",
+      "errorRestartKill": "No s'ha pogut tancar Claude Desktop: {{message}}. Tanqueu-lo manualment i torneu-lo a obrir per aplicar la configuració.",
+      "errorRestartLaunch": "Claude Desktop s'ha tancat però no s'ha pogut tornar a obrir: {{message}}. Obriu-lo manualment.",
+      "errorRestartUnsupported": "El reinici automàtic només està disponible a Windows. Reinicieu Claude Desktop manualment.",
+      "errorMissingServerExecutable": "No s'ha trobat l'executable del servidor MCP de kiword a {{exePath}}. Reinstal·leu kiword Listen i torneu-ho a provar.",
+      "errorInvalidConfig": "No s'ha pogut llegir la configuració de Claude Desktop a {{configPath}}: {{message}}",
+      "errorConfigWriteFailed": "No s'ha pogut escriure la configuració de Claude Desktop a {{configPath}}: {{message}}",
+      "errorUnexpected": "Error inesperat: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "Aplicació a capturar",
+      "pickPlaceholder": "Seleccioneu una aplicació…",
+      "loading": "S'està carregant…",
+      "refresh": "Actualitza la llista d'aplicacions",
+      "empty": "No s'ha trobat cap aplicació capturable. Obriu l'aplicació de reunions i actualitzeu.",
+      "start": "Inicia la reunió",
+      "pause": "Pausa",
+      "resume": "Repren",
+      "stop": "Atura i desa",
+      "discard": "Descarta",
+      "discardConfirmTitle": "Voleu descartar aquesta reunió?",
+      "discardConfirmBody": "Tot el que s'ha gravat fins ara es descartarà. Això no es pot desfer.",
+      "discardConfirmAction": "Descarta",
+      "keepRecording": "Continua gravant",
+      "recordingFrom": "S'està gravant des de {{source}}",
+      "pausedFrom": "En pausa — {{source}}",
+      "finalizing": "S'està finalitzant… s'està desant la transcripció.",
+      "processLoadError": "No s'han pogut llistar les aplicacions.",
+      "startError": "No s'ha pogut iniciar la sessió.",
+      "pauseError": "No s'ha pogut posar en pausa la sessió.",
+      "resumeError": "No s'ha pogut reprendre la sessió.",
+      "stopError": "No s'ha pogut desar la sessió.",
+      "cancelError": "No s'ha pogut descartar la sessió.",
+      "staleProcess": "L'aplicació «{{name}}» ja no està disponible. Trieu-ne una altra.",
+      "sessionAria": "Estat de la sessió de reunió"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "Versió",
+          "description": "Versió actual de Listen"
+        },
+        "supportDevelopment": {
+          "title": "Donar suport al desenvolupament",
+          "description": "Ajudeu-nos a continuar desenvolupant Listen",
+          "button": "Donar"
+        },
+        "sourceCode": {
+          "title": "Codi font",
+          "description": "Consulteu el codi font i contribuiu",
+          "button": "Vegeu a GitHub"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "Una aplicació de veu a text gratuïta, de codi obert i ampliable que funciona completament fora de línia.",
+            "details": "Listen està construït sobre Handy. Gràcies a cjpais i als col·laboradors de Handy per la seva feina excel·lent."
+          },
+          "ggml": {
+            "details": "La veu a text local de Listen està construïda sobre transcribe.cpp i ggml. Gràcies a Georgi Gerganov i als col·laboradors per la seva feina impressionant."
+          }
+        }
+      }
+    }
   }
 }

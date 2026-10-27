@@ -1,3 +1,7 @@
+---
+alwaysApply: false
+description: 
+---
 # Listen UI 组件规范
 
 ## 设计令牌 (Design Tokens)

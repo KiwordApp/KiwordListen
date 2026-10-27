@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "अनुमतिहरू आवश्यक छन्",
-      "description": "Handy लाई राम्रोसँग काम गर्न केही अनुमतिहरू चाहिन्छ।",
+      "description": "Listen लाई राम्रोसँग काम गर्न केही अनुमतिहरू चाहिन्छ।",
       "microphone": {
         "title": "माइक्रोफोन पहुँच",
         "description": "ट्रान्सक्रिप्सनका लागि तपाईंको आवाज सुन्न आवश्यक छ।"
@@ -161,7 +161,7 @@
     "general": {
       "title": "सामान्य",
       "shortcut": {
-        "title": "Handy सर्टकटहरू",
+        "title": "Listen सर्टकटहरू",
         "description": "स्पिच-टु-टेक्स्ट रेकर्डिङ सुरु गर्न किबोर्ड सर्टकटहरू सेट अप गर्नुहोस्",
         "loading": "सर्टकटहरू लोड गरिँदैछन्...",
         "none": "कुनै सर्टकट सेट गरिएको छैन",
@@ -225,7 +225,7 @@
       },
       "rescan": {
         "label": "फेरि स्क्यान गर्नुहोस्",
-        "tooltip": "Handy बाहिरबाट मोडेल फोल्डर वा Hugging Face क्यासमा थपिएका मोडेलहरू फेरि स्क्यान गर्नुहोस्"
+        "tooltip": "Listen बाहिरबाट मोडेल फोल्डर वा Hugging Face क्यासमा थपिएका मोडेलहरू फेरि स्क्यान गर्नुहोस्"
       },
       "noModelsMatch": "यो फिल्टरसँग कुनै मोडेल मिल्दैन।"
     },
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "स्टार्टअपमा सुरु गर्नुहोस्",
-        "description": "कम्प्युटरमा लगइन गर्दा Handy स्वतः सुरु गर्नुहोस्।"
+        "description": "कम्प्युटरमा लगइन गर्दा Listen स्वतः सुरु गर्नुहोस्।"
       },
       "showTrayIcon": {
         "label": "ट्रे आइकन देखाउनुहोस्",
-        "description": "सिस्टम ट्रेमा Handy आइकन देखाउनुहोस्।"
+        "description": "सिस्टम ट्रेमा Listen आइकन देखाउनुहोस्।"
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "अपडेटहरू जाँच गर्नुहोस्",
-        "description": "Handy को नयाँ संस्करण स्वतः जाँच गर्नुहोस्",
+        "description": "Listen को नयाँ संस्करण स्वतः जाँच गर्नुहोस्",
         "lockedDescription": "प्रणाली कन्फिगरेसनद्वारा असक्षम पारिएको (HANDY_DISABLE_UPDATER)"
       },
       "whatsNewPreview": {
@@ -584,7 +584,7 @@
       },
       "keyboardDiagnostic": {
         "title": "किबोर्ड डायग्नोस्टिक",
-        "description": "किबोर्ड इभेन्टहरू Handy सम्म पुग्छन् कि पुग्दैनन् भनी जाँच्छ। इभेन्टको संख्या मात्र रेकर्ड हुन्छ — तपाईंले कुन कुञ्जी थिच्नुभयो भन्ने कहिल्यै होइन।",
+        "description": "किबोर्ड इभेन्टहरू Listen सम्म पुग्छन् कि पुग्दैनन् भनी जाँच्छ। इभेन्टको संख्या मात्र रेकर्ड हुन्छ — तपाईंले कुन कुञ्जी थिच्नुभयो भन्ने कहिल्यै होइन।",
         "run": "१० सेकेन्डको डायग्नोस्टिक चलाउनुहोस्",
         "running": "सुनिरहेको छ… आफ्नो सर्टकट केही पटक थिच्नुहोस् (जस्तै Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -598,7 +598,7 @@
         "mouse": "माउस",
         "verdictBlocked": "Secure Input ले कुञ्जी इभेन्टहरू रोकिरहेको छ — यो समाधान नभएसम्म सामान्य कुञ्जी भएका सर्टकटहरूले काम गर्न सक्दैनन्।",
         "verdictSuspicious": "मोडिफायर इभेन्टहरू आए तर कुञ्जी इभेन्ट आएनन् — Secure Input अक्षम देखिए पनि केहीले कुञ्जीहरू दबाइरहेको छ। कृपया यसको रिपोर्ट GitHub मा गर्नुहोस्।",
-        "verdictOk": "कुञ्जी इभेन्टहरू Handy सम्म सामान्य रूपमा पुगिरहेका छन्।",
+        "verdictOk": "कुञ्जी इभेन्टहरू Listen सम्म सामान्य रूपमा पुगिरहेका छन्।",
         "verdictNoEvents": "कुनै इभेन्ट कैद भएन — के तपाईंले परीक्षणको क्रममा कुनै कुञ्जी थिच्नुभयो?",
         "failed": "डायग्नोस्टिक असफल: {{error}}"
       }
@@ -607,15 +607,15 @@
       "title": "बारेमा",
       "version": {
         "title": "संस्करण",
-        "description": "Handy को हालको संस्करण"
+        "description": "Listen को हालको संस्करण"
       },
       "whatsNewUpdates": {
         "label": "नयाँ के छ देखाउनुहोस्",
-        "description": "Handy अपडेट भएपछि रिलिज नोटहरू देखाउनुहोस्"
+        "description": "Listen अपडेट भएपछि रिलिज नोटहरू देखाउनुहोस्"
       },
       "appDataDirectory": {
         "title": "एप डेटा डाइरेक्टरी",
-        "description": "Handy ले आफ्नो डेटा भण्डारण गर्ने स्थान"
+        "description": "Listen ले आफ्नो डेटा भण्डारण गर्ने स्थान"
       },
       "sourceCode": {
         "title": "स्रोत कोड",
@@ -624,7 +624,7 @@
       },
       "supportDevelopment": {
         "title": "विकासलाई सहयोग गर्नुहोस्",
-        "description": "Handy निर्माण जारी राख्न हामीलाई सहयोग गर्नुहोस्",
+        "description": "Listen निर्माण जारी राख्न हामीलाई सहयोग गर्नुहोस्",
         "button": "दान गर्नुहोस्"
       },
       "acknowledgments": {
@@ -632,7 +632,7 @@
         "ggml": {
           "title": "ggml",
           "description": "अन-डिभाइस मेसिन लर्निङ अनुमानका लागि उच्च-प्रदर्शन टेन्सर लाइब्रेरी",
-          "details": "Handy को स्थानीय स्पिच-टु-टेक्स्ट transcribe.cpp र ggml मा आधारित छ। Georgi Gerganov र योगदानकर्ताहरूको उत्कृष्ट कामका लागि धन्यवाद।"
+          "details": "Listen को स्थानीय स्पिच-टु-टेक्स्ट transcribe.cpp र ggml मा आधारित छ। Georgi Gerganov र योगदानकर्ताहरूको उत्कृष्ट कामका लागि धन्यवाद।"
         }
       }
     }
@@ -653,7 +653,7 @@
     "portableUpdateBrowseButton": "GitHub Releases खोल्नुहोस्"
   },
   "whatsNew": {
-    "title": "Handy v{{version}} मा नयाँ"
+    "title": "Listen v{{version}} मा नयाँ"
   },
   "common": {
     "loading": "लोड गरिँदैछ...",
@@ -665,7 +665,7 @@
     "noOptionsFound": "कुनै विकल्प भेटिएन"
   },
   "accessibility": {
-    "permissionsDescription": "ट्रान्सक्राइब गरिएको टेक्स्ट टाइप गर्न Handy लाई एक्सेसिबिलिटी अनुमति चाहिन्छ।",
+    "permissionsDescription": "ट्रान्सक्राइब गरिएको टेक्स्ट टाइप गर्न Listen लाई एक्सेसिबिलिटी अनुमति चाहिन्छ।",
     "openSettings": "सिस्टम सेटिङहरू खोल्नुहोस्"
   },
   "errors": {
@@ -688,11 +688,11 @@
   },
   "appLanguage": {
     "title": "एपको भाषा",
-    "description": "Handy इन्टरफेसको भाषा परिवर्तन गर्नुहोस्"
+    "description": "Listen इन्टरफेसको भाषा परिवर्तन गर्नुहोस्"
   },
   "theme": {
     "title": "अनुप्रयोगको थिम",
-    "description": "Handy ले तपाईंको सिस्टम थिम अनुसरण गर्ने वा उज्यालो वा अँध्यारो रहने छान्नुहोस्",
+    "description": "Listen ले तपाईंको सिस्टम थिम अनुसरण गर्ने वा उज्यालो वा अँध्यारो रहने छान्नुहोस्",
     "options": {
       "system": "सिस्टम",
       "light": "उज्यालो",
@@ -713,5 +713,139 @@
     "learnMore": "यसलाई कसरी ठिक गर्ने",
     "recorderBlocked": "अहिले सर्टकट रेकर्ड गर्न सकिँदैन — macOS Secure Input ले कुञ्जी इभेन्टहरू रोकिरहेको छ। पहिले Secure Input चेतावनी समाधान गर्नुहोस्।",
     "dismiss": "हटाउनुहोस्"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "रेकर्डिङ",
+      "paused": "रोकिएको",
+      "finalizing": "समाप्त हुँदै…",
+      "modeMeeting": "बैठक",
+      "modeLecture": "व्याख्यान",
+      "modeDictation": "डिक्टेशन"
+    },
+    "app": {
+      "nav": {
+        "meeting": "बैठक",
+        "lecture": "व्याख्यान",
+        "dictation": "डिक्टेशन",
+        "history": "इतिहास",
+        "speakers": "वक्ता",
+        "settings": "सेटिङ"
+      },
+      "comingSoon": "यो मोड्युल निर्माणाधीन छ।",
+      "navAriaLabel": "नेभिगेसन"
+    },
+    "history": {
+      "searchPlaceholder": "सत्र खोज्नुहोस्…",
+      "searchAriaLabel": "सत्र खोज्नुहोस्",
+      "empty": "अझै कुनै सत्र छैन।",
+      "noResults": "खोजसँग मिल्ने कुनै सत्र छैन।",
+      "loadError": "इतिहास लोड गर्न असफल।",
+      "segmentsCount": "{{count}} खण्ड",
+      "unknownSpeaker": "अज्ञात वक्ता",
+      "overlapping": "ओभरल्याप",
+      "delete": "मेट्नुहोस्",
+      "deleteConfirmTitle": "सत्र मेट्नुहोस्",
+      "deleteConfirmBody": "\"{{title}}\" मेट्ने? यसको ट्रान्सक्रिप्ट स्थायी रूपमा हट्नेछ।",
+      "deleteConfirmAction": "मेट्नुहोस्",
+      "cancel": "रद्द गर्नुहोस्",
+      "back": "पछाडि",
+      "noSegments": "यो सत्रमा कुनै ट्रान्सक्रिप्ट छैन।"
+    },
+    "speakers": {
+      "empty": "अझै वक्ता छैनन्। बैठकहरूमा समातिएका नामहरू यहाँ स्वतः देखिन्छन्।",
+      "unknownSpeaker": "अज्ञात वक्ता",
+      "unknownHint": "श्रेय नदिइएका भनाइहरूका लागि प्रणालीगत विकल्प।",
+      "add": "वक्ता थप्नुहोस्",
+      "rename": "नाम परिवर्तन",
+      "delete": "मेट्नुहोस्",
+      "nameLabel": "नाम",
+      "namePlaceholder": "वक्ताको नाम",
+      "createAction": "थप्नुहोस्",
+      "renameAction": "सुरक्षित गर्नुहोस्",
+      "createError": "वक्ता थप्न असफल भयो।",
+      "renameError": "वक्ताको नाम परिवर्तन असफल भयो।",
+      "deleteConfirmTitle": "वक्ता मेट्नुहोस्",
+      "deleteConfirmBody": "\"{{name}}\" मेट्ने? उनीहरूका अंशहरू अज्ञात वक्तामा जानेछन्।",
+      "deleteConfirmAction": "मेट्नुहोस्",
+      "cancel": "रद्द गर्नुहोस्",
+      "loadError": "वक्ताहरू लोड गर्न असफल भयो।"
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "एक क्लिकमा kiword Listen लाई Claude Desktop को MCP कन्फिगरेसनमा थप्छ। स्थानीय MCP सर्भर आवश्यकता अनुसार Claude Desktop ले नै सुरु गर्छ; kiword ले यसलाई पृष्ठभूमिमा कहिल्यै चलाउँदैन।",
+      "action": "Claude Desktop जोड्नुहोस्",
+      "connected": "जोडियो। परिवर्तन लागू गर्न Claude Desktop पुनः सुरु गर्नुहोस्।",
+      "configPath": "कन्फिगरेसन {{path}} मा लेखियो",
+      "restart": "Claude Desktop पुनः सुरु गर्नुहोस्",
+      "restartPending": "Claude Desktop पुनः सुरु हुँदै…",
+      "restartWarning": "सबै Claude Desktop प्रक्रिया बलपूर्वक बन्द गरिनेछन्; नसङ्ग्रहित कुराकानीहरू बाधित हुनेछन्। अहिले पुनः सुरु गर्नुहुन्छ?",
+      "restartConfirm": "अहिले पुनः सुरु गर्नुहोस्",
+      "cancel": "रद्द गर्नुहोस्",
+      "restarted": "Claude Desktop पुनः सुरु भयो; कन्फिगरेसन अब लागू छ।",
+      "restartNotRunning": "Claude Desktop चलिरहेको छैन; कन्फिगरेसन अर्को पटक सुरु हुँदा लागू हुनेछ।",
+      "errorRestartKill": "Claude Desktop बन्द गर्न सकिएन: {{message}}। कन्फिगरेसन लागू गर्न यसलाई म्यानुअल रूपमा बन्द गरेर फेरि खोल्नुहोस्।",
+      "errorRestartLaunch": "Claude Desktop बन्द भयो तर पुनः सुरु गर्न सकिएन: {{message}}। कृपया यसलाई म्यानुअल रूपमा खोल्नुहोस्।",
+      "errorRestartUnsupported": "स्वचालित पुनः सुरु Windows मा मात्र समर्थित छ। कृपया Claude Desktop म्यानुअल रूपमा पुनः सुरु गर्नुहोस्।",
+      "errorMissingServerExecutable": "kiword को MCP सर्भर एक्जिक्युटेबल {{exePath}} मा भेटिएन। कृपया kiword Listen पुनः इन्स्टल गरेर फेरि प्रयास गर्नुहोस्।",
+      "errorInvalidConfig": "{{configPath}} मा Claude Desktop कन्फिगरेसन पढ्न सकिएन: {{message}}",
+      "errorConfigWriteFailed": "{{configPath}} मा Claude Desktop कन्फिगरेसन लेख्न सकिएन: {{message}}",
+      "errorUnexpected": "अनपेक्षित त्रुटि: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "क्याप्चर गर्ने एप",
+      "pickPlaceholder": "एप छान्नुहोस्…",
+      "loading": "लोड हुँदै…",
+      "refresh": "एप सूची रिफ्रेस गर्नुहोस्",
+      "empty": "क्याप्चरका लागि तयार कुनै एप भेटिएन। तपाईंको मिटिङ एप खोल्नुहोस्, अनि रिफ्रेस गर्नुहोस्।",
+      "start": "मिटिङ सुरु गर्नुहोस्",
+      "pause": "रोक्नुहोस्",
+      "resume": "जारी राख्नुहोस्",
+      "stop": "रोकेर सुरक्षित गर्नुहोस्",
+      "discard": "त्याग्नुहोस्",
+      "discardConfirmTitle": "यो मिटिङ त्याग्ने हो?",
+      "discardConfirmBody": "अहिलेसम्म रेकर्ड गरिएका सबै सामग्री हटाइनेछ। यो कार्य फिर्ता गर्न मिल्दैन।",
+      "discardConfirmAction": "त्याग्नुहोस्",
+      "keepRecording": "रेकर्डिंग जारी राख्नुहोस्",
+      "recordingFrom": "{{source}} बाट रेकर्ड गरिँदै",
+      "pausedFrom": "रोकिएको — {{source}}",
+      "finalizing": "समाप्ती हुँदै… तपाईंको ट्रान्स्क्रिप्ट सुरक्षित हुँदैछ।",
+      "processLoadError": "एपहरू सूचीबद्ध गर्न असफल।",
+      "startError": "सेसन सुरु गर्न असफल।",
+      "pauseError": "सेसन रोक्न असफल।",
+      "resumeError": "सेसन जारी राख्न असफल।",
+      "stopError": "सेसन सुरक्षित गर्न असफल।",
+      "cancelError": "सेसन त्याग्न असफल।",
+      "staleProcess": "एप \"{{name}}\" अब उपलब्ध छैन। अर्को एप छान्नुहोस्।",
+      "sessionAria": "मिटिङ सेसन स्थिति"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "संस्करण",
+          "description": "Listen को हालको संस्करण"
+        },
+        "supportDevelopment": {
+          "title": "विकासलाई सहयोग",
+          "description": "Listen लाई विकास गर्दै जान हामीलाई सहयोग गर्नुहोस्",
+          "button": "दान गर्नुहोस्"
+        },
+        "sourceCode": {
+          "title": "सोर्स कोड",
+          "description": "सोर्स कोड हेर्नुहोस् र योगदान दिनुहोस्",
+          "button": "GitHub मा हेर्नुहोस्"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "पूर्ण रूपमा अफलाइन काम गर्ने निःशुल्क, खुला स्रोत र विस्तारयोग्य आवाज-देखि-पाठ एप।",
+            "details": "Listen, Handy मा आधारित छ। cjpais र Handy का योगदानकर्ताहरूको उत्कृष्ट कामको लागि धन्यवाद।"
+          },
+          "ggml": {
+            "details": "Listen को स्थानीय आवाज-देखि-पाठ transcribe.cpp र ggml मा आधारित छ। Georgi Gerganov र योगदानकर्ताहरूको अत्यस्मरणीय कामको लागि धन्यवाद।"
+          }
+        }
+      }
+    }
   }
 }

@@ -2,7 +2,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone, Default)]
-#[command(name = "handy", about = "Handy - Speech to Text")]
+#[command(name = "listen", about = "Listen - Speech to Text")]
 pub struct CliArgs {
     /// Start with the main window hidden
     #[arg(long)]
@@ -60,4 +60,10 @@ pub struct CliArgs {
     /// Emit --transcribe-file results as JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// Export the TypeScript bindings to ../src/bindings.ts and exit without
+    /// launching the GUI (`cargo run -- --export-bindings`). Debug builds
+    /// also export automatically on every startup.
+    #[arg(long, hide = true)]
+    pub export_bindings: bool,
 }

@@ -101,7 +101,7 @@
     },
     "permissions": {
       "title": "Cần cấp quyền",
-      "description": "Handy cần một số quyền để hoạt động bình thường.",
+      "description": "Listen cần một số quyền để hoạt động bình thường.",
       "microphone": {
         "title": "Quyền truy cập Micrô",
         "description": "Cần thiết để nghe giọng nói của bạn để chuyển đổi."
@@ -175,13 +175,13 @@
       "searchPlaceholder": "Tìm mô hình theo tên…",
       "rescan": {
         "label": "Quét lại",
-        "tooltip": "Quét lại các mô hình được thêm vào thư mục mô hình hoặc bộ nhớ đệm Hugging Face bên ngoài Handy"
+        "tooltip": "Quét lại các mô hình được thêm vào thư mục mô hình hoặc bộ nhớ đệm Hugging Face bên ngoài Listen"
       }
     },
     "general": {
       "title": "Chung",
       "shortcut": {
-        "title": "Phím tắt Handy",
+        "title": "Phím tắt Listen",
         "description": "Cấu hình phím tắt để kích hoạt ghi âm chuyển đổi giọng nói thành văn bản",
         "loading": "Đang tải phím tắt...",
         "none": "Chưa cấu hình phím tắt",
@@ -293,11 +293,11 @@
       },
       "autostart": {
         "label": "Khởi động cùng hệ thống",
-        "description": "Tự động khởi động Handy khi bạn đăng nhập vào máy tính."
+        "description": "Tự động khởi động Listen khi bạn đăng nhập vào máy tính."
       },
       "showTrayIcon": {
         "label": "Hiển thị biểu tượng khay",
-        "description": "Hiển thị biểu tượng Handy trong khay hệ thống."
+        "description": "Hiển thị biểu tượng Listen trong khay hệ thống."
       },
       "overlay": {
         "style": {
@@ -492,7 +492,7 @@
       },
       "updateChecks": {
         "label": "Kiểm tra cập nhật",
-        "description": "Tự động kiểm tra phiên bản mới của Handy",
+        "description": "Tự động kiểm tra phiên bản mới của Listen",
         "lockedDescription": "Đã bị vô hiệu hóa bởi cấu hình hệ thống (HANDY_DISABLE_UPDATER)"
       },
       "soundTheme": {
@@ -570,7 +570,7 @@
       },
       "keyboardDiagnostic": {
         "title": "Chẩn đoán bàn phím",
-        "description": "Kiểm tra xem các sự kiện bàn phím có đến được Handy hay không. Chỉ số lượng sự kiện được ghi lại — không bao giờ ghi lại bạn bấm phím nào.",
+        "description": "Kiểm tra xem các sự kiện bàn phím có đến được Listen hay không. Chỉ số lượng sự kiện được ghi lại — không bao giờ ghi lại bạn bấm phím nào.",
         "run": "Chạy chẩn đoán 10 giây",
         "running": "Đang lắng nghe… hãy bấm phím tắt của bạn vài lần (ví dụ: Option+Space)",
         "secureInputLabel": "Secure Input",
@@ -584,7 +584,7 @@
         "mouse": "Chuột",
         "verdictBlocked": "Secure Input đang chặn các sự kiện phím — phím tắt có chứa phím thường không thể hoạt động cho đến khi vấn đề này được xử lý.",
         "verdictSuspicious": "Có sự kiện phím bổ trợ nhưng không có sự kiện phím nào — thứ gì đó đang chặn phím dù Secure Input báo là đang tắt. Vui lòng báo cáo việc này trên GitHub.",
-        "verdictOk": "Các sự kiện phím đang đến Handy bình thường.",
+        "verdictOk": "Các sự kiện phím đang đến Listen bình thường.",
         "verdictNoEvents": "Không ghi nhận sự kiện nào — bạn có bấm phím nào trong lúc kiểm tra không?",
         "failed": "Chẩn đoán thất bại: {{error}}"
       },
@@ -607,11 +607,11 @@
       "title": "Giới thiệu",
       "version": {
         "title": "Phiên bản",
-        "description": "Phiên bản hiện tại của Handy"
+        "description": "Phiên bản hiện tại của Listen"
       },
       "appDataDirectory": {
         "title": "Thư mục dữ liệu ứng dụng",
-        "description": "Vị trí Handy lưu trữ dữ liệu"
+        "description": "Vị trí Listen lưu trữ dữ liệu"
       },
       "sourceCode": {
         "title": "Mã nguồn",
@@ -620,7 +620,7 @@
       },
       "supportDevelopment": {
         "title": "Hỗ trợ phát triển",
-        "description": "Giúp chúng tôi tiếp tục xây dựng Handy",
+        "description": "Giúp chúng tôi tiếp tục xây dựng Listen",
         "button": "Quyên góp"
       },
       "acknowledgments": {
@@ -628,12 +628,12 @@
         "ggml": {
           "title": "ggml",
           "description": "Suy luận hiệu suất cao của mô hình nhận dạng giọng nói tự động Whisper của OpenAI",
-          "details": "Handy sử dụng ggml để xử lý chuyển đổi giọng nói thành văn bản nhanh, cục bộ. Cảm ơn công việc tuyệt vời của Georgi Gerganov và các cộng tác viên."
+          "details": "Listen sử dụng ggml để xử lý chuyển đổi giọng nói thành văn bản nhanh, cục bộ. Cảm ơn công việc tuyệt vời của Georgi Gerganov và các cộng tác viên."
         }
       },
       "whatsNewUpdates": {
         "label": "Hiển thị điểm mới",
-        "description": "Hiển thị ghi chú phát hành sau khi Handy cập nhật"
+        "description": "Hiển thị ghi chú phát hành sau khi Listen cập nhật"
       }
     }
   },
@@ -662,7 +662,7 @@
     "noOptionsFound": "Không tìm thấy tùy chọn"
   },
   "accessibility": {
-    "permissionsDescription": "Handy cần quyền truy cập để gõ văn bản đã chuyển đổi.",
+    "permissionsDescription": "Listen cần quyền truy cập để gõ văn bản đã chuyển đổi.",
     "openSettings": "Mở Cài đặt Hệ thống"
   },
   "errors": {
@@ -685,11 +685,11 @@
   },
   "appLanguage": {
     "title": "Ngôn ngữ ứng dụng",
-    "description": "Thay đổi ngôn ngữ giao diện của Handy"
+    "description": "Thay đổi ngôn ngữ giao diện của Listen"
   },
   "theme": {
     "title": "Giao diện ứng dụng",
-    "description": "Chọn xem Handy theo chủ đề hệ thống hay giữ ở chế độ sáng hoặc tối",
+    "description": "Chọn xem Listen theo chủ đề hệ thống hay giữ ở chế độ sáng hoặc tối",
     "options": {
       "system": "Hệ thống",
       "light": "Sáng",
@@ -701,7 +701,7 @@
     "processing": "Đang xử lý..."
   },
   "whatsNew": {
-    "title": "Điểm mới trong Handy v{{version}}"
+    "title": "Điểm mới trong Listen v{{version}}"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} có thể đang chặn 1 phím tắt",
@@ -713,5 +713,139 @@
     "learnMore": "Cách khắc phục",
     "recorderBlocked": "Hiện không thể ghi phím tắt — Secure Input của macOS đang chặn các sự kiện phím. Hãy xử lý cảnh báo Secure Input trước.",
     "dismiss": "Bỏ qua"
+  },
+  "listen": {
+    "statusOverlay": {
+      "recording": "Đang ghi",
+      "paused": "Tạm dừng",
+      "finalizing": "Đang hoàn tất…",
+      "modeMeeting": "Cuộc họp",
+      "modeLecture": "Bài giảng",
+      "modeDictation": "Đọc chính tả"
+    },
+    "app": {
+      "nav": {
+        "meeting": "Cuộc họp",
+        "lecture": "Bài giảng",
+        "dictation": "Đọc chính tả",
+        "history": "Lịch sử",
+        "speakers": "Diễn giả",
+        "settings": "Cài đặt"
+      },
+      "comingSoon": "Mô-đun này đang được xây dựng.",
+      "navAriaLabel": "Điều hướng"
+    },
+    "history": {
+      "searchPlaceholder": "Tìm phiên làm việc…",
+      "searchAriaLabel": "Tìm phiên làm việc",
+      "empty": "Chưa có phiên nào.",
+      "noResults": "Không có phiên nào khớp tìm kiếm.",
+      "loadError": "Không thể tải lịch sử.",
+      "segmentsCount": "{{count}} đoạn",
+      "unknownSpeaker": "Người nói không xác định",
+      "overlapping": "Trùng lời",
+      "delete": "Xóa",
+      "deleteConfirmTitle": "Xóa phiên",
+      "deleteConfirmBody": "Xóa \"{{title}}\"? Nội dung ghi chép sẽ bị xóa vĩnh viễn.",
+      "deleteConfirmAction": "Xóa",
+      "cancel": "Hủy",
+      "back": "Quay lại",
+      "noSegments": "Phiên này không có nội dung ghi chép."
+    },
+    "speakers": {
+      "empty": "Chưa có diễn giả nào. Tên được ghi nhận trong cuộc họp sẽ tự động xuất hiện tại đây.",
+      "unknownSpeaker": "Diễn giả không xác định",
+      "unknownHint": "Phương án hệ thống cho các phát ngôn chưa xác định.",
+      "add": "Thêm diễn giả",
+      "rename": "Đổi tên",
+      "delete": "Xóa",
+      "nameLabel": "Tên",
+      "namePlaceholder": "Tên diễn giả",
+      "createAction": "Thêm",
+      "renameAction": "Lưu",
+      "createError": "Không thể thêm diễn giả.",
+      "renameError": "Không thể đổi tên diễn giả.",
+      "deleteConfirmTitle": "Xóa diễn giả",
+      "deleteConfirmBody": "Xóa \"{{name}}\"? Các phân đoạn của họ sẽ được gán lại cho diễn giả không xác định.",
+      "deleteConfirmAction": "Xóa",
+      "cancel": "Hủy",
+      "loadError": "Không thể tải danh sách diễn giả."
+    },
+    "mcp": {
+      "title": "Claude Desktop",
+      "description": "Thêm kiword Listen vào cấu hình MCP của Claude Desktop chỉ với một cú nhấp. Máy chủ MCP cục bộ do Claude Desktop khởi chạy khi cần; kiword không bao giờ chạy nó trong nền.",
+      "action": "Kết nối Claude Desktop",
+      "connected": "Đã kết nối. Khởi động lại Claude Desktop để áp dụng thay đổi.",
+      "configPath": "Đã ghi cấu hình vào {{path}}",
+      "restart": "Khởi động lại Claude Desktop",
+      "restartPending": "Đang khởi động lại Claude Desktop…",
+      "restartWarning": "Tất cả tiến trình Claude Desktop sẽ bị buộc đóng; các cuộc trò chuyện chưa lưu sẽ bị gián đoạn. Khởi động lại ngay bây giờ?",
+      "restartConfirm": "Khởi động lại ngay",
+      "cancel": "Hủy",
+      "restarted": "Claude Desktop đã được khởi động lại; cấu hình hiện đã có hiệu lực.",
+      "restartNotRunning": "Claude Desktop không đang chạy; cấu hình sẽ được áp dụng ở lần khởi chạy tiếp theo.",
+      "errorRestartKill": "Không thể đóng Claude Desktop: {{message}}. Hãy đóng thủ công và mở lại để áp dụng cấu hình.",
+      "errorRestartLaunch": "Claude Desktop đã đóng nhưng không thể khởi chạy lại: {{message}}. Vui lòng mở thủ công.",
+      "errorRestartUnsupported": "Khởi động lại tự động chỉ được hỗ trợ trên Windows. Vui lòng khởi động lại Claude Desktop thủ công.",
+      "errorMissingServerExecutable": "Không tìm thấy tệp thực thi máy chủ MCP của kiword tại {{exePath}}. Hãy cài đặt lại kiword Listen và thử lại.",
+      "errorInvalidConfig": "Không thể đọc cấu hình Claude Desktop tại {{configPath}}: {{message}}",
+      "errorConfigWriteFailed": "Không thể ghi cấu hình Claude Desktop tại {{configPath}}: {{message}}",
+      "errorUnexpected": "Lỗi không mong muốn: {{message}}"
+    },
+    "meeting": {
+      "pickLabel": "Ứng dụng cần ghi",
+      "pickPlaceholder": "Chọn một ứng dụng…",
+      "loading": "Đang tải…",
+      "refresh": "Làm mới danh sách ứng dụng",
+      "empty": "Không tìm thấy ứng dụng nào có thể ghi. Hãy mở ứng dụng họp của bạn rồi làm mới.",
+      "start": "Bắt đầu cuộc họp",
+      "pause": "Tạm dừng",
+      "resume": "Tiếp tục",
+      "stop": "Dừng và lưu",
+      "discard": "Bỏ",
+      "discardConfirmTitle": "Bỏ cuộc họp này?",
+      "discardConfirmBody": "Mọi thứ đã ghi cho đến bây giờ sẽ bị loại bỏ. Không thể hoàn tác.",
+      "discardConfirmAction": "Bỏ",
+      "keepRecording": "Tiếp tục ghi",
+      "recordingFrom": "Đang ghi từ {{source}}",
+      "pausedFrom": "Đã tạm dừng — {{source}}",
+      "finalizing": "Đang hoàn tất… bản ghi chép của bạn đang được lưu.",
+      "processLoadError": "Không thể liệt kê ứng dụng.",
+      "startError": "Không thể bắt đầu phiên.",
+      "pauseError": "Không thể tạm dừng phiên.",
+      "resumeError": "Không thể tiếp tục phiên.",
+      "stopError": "Không thể lưu phiên.",
+      "cancelError": "Không thể bỏ phiên.",
+      "staleProcess": "Ứng dụng \"{{name}}\" không còn khả dụng. Hãy chọn ứng dụng khác.",
+      "sessionAria": "Trạng thái phiên họp"
+    },
+    "settings": {
+      "about": {
+        "version": {
+          "title": "Phiên bản",
+          "description": "Phiên bản hiện tại của Listen"
+        },
+        "supportDevelopment": {
+          "title": "Ủng hộ phát triển",
+          "description": "Hãy giúp chúng tôi tiếp tục phát triển Listen",
+          "button": "Ủng hộ"
+        },
+        "sourceCode": {
+          "title": "Mã nguồn",
+          "description": "Xem mã nguồn và đóng góp",
+          "button": "Xem trên GitHub"
+        },
+        "acknowledgments": {
+          "handy": {
+            "title": "Handy",
+            "description": "Một ứng dụng chuyển giọng nói thành văn bản miễn phí, mã nguồn mở, có khả năng mở rộng và hoạt động hoàn toàn ngoại tuyến.",
+            "details": "Listen được xây dựng dựa trên Handy. Cảm ơn cjpais và các cộng tác viên của Handy vì công việc tuyệt vời của họ."
+          },
+          "ggml": {
+            "details": "Tính năng chuyển giọng nói thành văn bản cục bộ của Listen được xây dựng trên transcribe.cpp và ggml. Cảm ơn Georgi Gerganov và các cộng tác viên vì công việc ấn tượng của họ."
+          }
+        }
+      }
+    }
   }
 }

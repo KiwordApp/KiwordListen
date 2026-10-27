@@ -1,8 +1,14 @@
+use crate::audio_toolkit::audio::{
+    ExternalAudioFrame, ExternalAudioSession, SegmentTranscriber, SessionEvent, SessionOptions,
+    TrackId, TranscribeError, VadFactory,
+};
+use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
+use crate::listen::caption_lines::{FinalLine, LineAssembler};
 use crate::audio_toolkit::{
     apply_custom_words, detect_output_language, normalize_transcription_output,
     remove_filler_words, OutputLanguageEvidence,
 };
-use crate::managers::audio::AudioRecordingManager;
+use crate::managers::audio::{create_vad_detector, AudioRecordingManager};
 use crate::managers::model::{EngineType, ModelManager};
 use crate::settings::{
     get_settings, AppSettings, ModelUnloadTimeout, OrtAcceleratorSetting,
@@ -13,12 +19,13 @@ use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
+use tokio::sync::mpsc as async_mpsc;
 use transcribe_cpp::{
     Backend, Feature, Model, ModelOptions, RunExtension, RunOptions, Session, StreamOptions, Task,
     WhisperRunOptions,
@@ -37,7 +44,20 @@ use transcribe_rs::{
 };
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
+/// A single `stream.feed` slower than this gets its own diagnostics line.
+const STREAM_SLOW_FEED_THRESHOLD: Duration = Duration::from_millis(300);
 const STREAM_FINALIZE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Trailing silence that closes one segmented-dictation segment. Kept in
+/// step with Listen's ENDPOINT_SILENCE_MS so the standalone dictation path and the
+/// full Listen session share the same caption latency profile.
+const DICTATION_ENDPOINT_SILENCE_MS: u64 = 450;
+/// Hard cap on a single segmented-dictation segment. Mirrors Listen's
+/// MAX_SEGMENT_MS (see session.rs) — 12 s rather than 30 s so monologue
+/// dictation sessions see the same first-word latency improvements).
+const DICTATION_MAX_SEGMENT_MS: u64 = 12_000;
+/// Pending finals allowed before segmentation stalls behind the transcriber
+/// (mirrors the pipeline's segment channel sizing).
+const DICTATION_EVENT_CAPACITY: usize = 256;
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
@@ -47,6 +67,76 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     } else {
         "unknown panic".to_string()
     }
+}
+
+/// Synchronization skeleton of [`TranscriptionManager::ensure_model_loaded`],
+/// factored out so the flag/condvar choreography is unit-testable without an
+/// app handle. Blocks while another load is in flight, returns immediately if
+/// a model is loaded and no reload is pending, otherwise runs one synchronous
+/// load attempt; its result (or a still-unusable model after that attempt) is
+/// surfaced to the caller.
+fn ensure_model_loaded_with(
+    is_loading: &Arc<Mutex<bool>>,
+    loading_condvar: &Arc<Condvar>,
+    reload_model_on_next_use: &AtomicBool,
+    is_model_loaded: impl Fn() -> bool,
+    attempt_load: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let mut attempted_once = false;
+    loop {
+        // Wait out any in-flight load so we never race it.
+        let mut loading = is_loading.lock().unwrap();
+        while *loading {
+            loading = loading_condvar.wait(loading).unwrap();
+        }
+
+        let reload_pending = reload_model_on_next_use.load(Ordering::Acquire);
+        if is_model_loaded() && !reload_pending {
+            // Fast path: a usable model is already in place.
+            return Ok(());
+        }
+        if attempted_once {
+            // Our single synchronous attempt did not leave a usable model
+            // behind — report failure instead of retrying forever.
+            anyhow::bail!("no transcription model available");
+        }
+
+        // Claim the loading flag for this synchronous attempt. The manual
+        // clear-and-notify below mirrors `LoadingGuard`'s contract without
+        // RAII, because a guard would drop before the re-lock below.
+        *loading = true;
+        drop(loading);
+        if reload_pending {
+            reload_model_on_next_use.store(false, Ordering::Release);
+        }
+        let result = attempt_load();
+        let mut loading = is_loading.lock().unwrap();
+        *loading = false;
+        loading_condvar.notify_all();
+        result?;
+        attempted_once = true;
+    }
+}
+
+/// Two-pass EngineType-aware fallback selection over the model list: prefer a
+/// downloaded model sharing the given engine type, then accept any downloaded
+/// model. Pure so the scan order is unit-testable.
+fn select_fallback_model(
+    models: &[crate::managers::model::ModelInfo],
+    engine_type: Option<EngineType>,
+) -> Option<String> {
+    if let Some(engine_type) = engine_type {
+        if let Some(same_engine) = models
+            .iter()
+            .find(|m| m.is_downloaded && m.engine_type == engine_type)
+        {
+            return Some(same_engine.id.clone());
+        }
+    }
+    models
+        .iter()
+        .find(|m| m.is_downloaded)
+        .map(|m| m.id.clone())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -64,6 +154,32 @@ pub struct ModelStateEvent {
 pub struct StreamTextEvent {
     pub committed: String,
     pub tentative: String,
+}
+
+/// Per-line caption event pushed to UIs during a streaming transcription run.
+/// UIs can build a proper "逐句字幕" view by tracking `line_id`:
+///
+/// * `is_final == false` → live-updating caption line for `line_id`
+///   (rewrite `text` in place for the same id).
+/// * `is_final == true`  → the line is now stable. Commit it to the transcript
+///   and drop the tentative `line_id` entry so it no longer re-renders.
+///
+/// `start_ms` is the absolute wall-clock time (epoch ms) of the line, so the
+/// meeting UI renders a real clock time rather than an offset from start.
+#[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
+pub struct StreamCaptionEvent {
+    /// Stable identifier for the currently live line (see type docs above).
+    pub line_id: u64,
+    /// Speaker label, or empty string if attribution is not available.
+    pub speaker: String,
+    /// Caption text for this line. Overwrites in place on the same `line_id`.
+    pub text: String,
+    /// Absolute wall-clock epoch ms of this line. UIs format it as a local
+    /// clock time.
+    pub start_ms: u64,
+    /// When true this line is stable; when false it is the currently live
+    /// rewriting line.
+    pub is_final: bool,
 }
 
 /// Phase of the streaming overlay card, emitted to drive its UI state.
@@ -113,6 +229,21 @@ struct FinalizedStreamText {
     supported_languages: Vec<String>,
 }
 
+/// One committed streaming line delivered to a Rust-side consumer (the Listen
+/// session pipeline), so it can persist exactly the text the overlay already
+/// shows instead of transcribing the same audio a second time.
+#[derive(Clone, Debug)]
+pub struct StreamCommittedLine {
+    /// Session-relative start of this line (ms): the stream position where
+    /// its first text appeared.
+    pub start_ms: u64,
+    /// Session-relative end of this line (ms): the stream position of its
+    /// last text; always `>= start_ms`.
+    pub audio_ms: u64,
+    /// Final text of this line (trimmed, never empty).
+    pub text: String,
+}
+
 /// Routes real-time audio frames to the active streaming worker. Shared between
 /// the [`TranscriptionManager`] (opens/closes the route) and the audio recorder's
 /// per-frame callback (feeds frames). The recorder holds an `Arc<StreamRouter>`
@@ -125,6 +256,14 @@ pub struct StreamRouter {
     /// True while a stream is pending or active (channel is open). The audio
     /// callback checks this first to avoid the mutex lock when no stream runs.
     open: Arc<AtomicBool>,
+    /// Optional Rust-side consumer for committed lines. Present only when the
+    /// caller started the stream through `start_stream_with_lines` (the Listen
+    /// session path); `None` on the plain dictation path, where the overlay
+    /// events are the only consumer.
+    lines: Mutex<Option<async_mpsc::UnboundedSender<StreamCommittedLine>>>,
+    /// Samples sent to the worker since `open` (diagnostics: minus the
+    /// samples the worker has fed, this is the channel's queue depth).
+    sent_samples: AtomicU64,
 }
 
 impl StreamRouter {
@@ -132,6 +271,8 @@ impl StreamRouter {
         Self {
             tx: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
+            lines: Mutex::new(None),
+            sent_samples: AtomicU64::new(0),
         }
     }
 
@@ -141,6 +282,7 @@ impl StreamRouter {
     fn open(&self) -> mpsc::Receiver<StreamCmd> {
         let (tx, rx) = mpsc::channel::<StreamCmd>();
         *self.tx.lock().unwrap() = Some(tx);
+        self.sent_samples.store(0, Ordering::Relaxed);
         self.open.store(true, Ordering::Relaxed);
         rx
     }
@@ -166,6 +308,8 @@ impl StreamRouter {
             return;
         }
         if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+            self.sent_samples
+                .fetch_add(frame.len() as u64, Ordering::Relaxed);
             let _ = tx.send(StreamCmd::Feed(frame.to_vec()));
         }
     }
@@ -174,6 +318,149 @@ impl StreamRouter {
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
     }
+
+    /// Attach (or clear) the Rust-side committed-line consumer for the next
+    /// stream. Always called by `start_stream_inner` before the worker starts,
+    /// so a plain `start_stream` clears any sink left by a previous session.
+    fn set_lines_sink(&self, tx: Option<async_mpsc::UnboundedSender<StreamCommittedLine>>) {
+        *self.lines.lock().unwrap() = tx;
+    }
+
+    /// Close the committed-line channel: the consumer's `recv` returns `None`
+    /// once every already-delivered line has been drained. Called when the
+    /// stream worker exits so the Listen bridge task can flush its last line.
+    fn clear_lines_sink(&self) {
+        *self.lines.lock().unwrap() = None;
+    }
+
+    /// Deliver one committed line to the Rust-side consumer, if any. Only ever
+    /// called by the stream worker; a cheap no-op on the plain dictation path.
+    fn emit_line(&self, line: StreamCommittedLine) {
+        if let Some(tx) = self.lines.lock().unwrap().as_ref() {
+            let _ = tx.send(line);
+        }
+    }
+}
+
+/// Internal state of one active segmented dictation session held by the
+/// [`DictationRouter`]. The session is an `Option` so `take` can move it out
+/// for async finalization without leaving a dangling route behind.
+struct DictationRoute {
+    session_id: u64,
+    input_tx: async_mpsc::Sender<ExternalAudioFrame>,
+    session: Option<ExternalAudioSession>,
+    events: async_mpsc::Receiver<SessionEvent>,
+    /// Samples fed so far at the 16 kHz working rate; drives the
+    /// capture-timeline timestamps the pipeline expects.
+    total_samples: u64,
+}
+
+/// Routes recorder audio frames into an active VAD-segmented dictation
+/// session — the batch-path counterpart of [`StreamRouter`]. Shared between
+/// the [`TranscriptionManager`] (opens/closes the route) and the audio
+/// recorder's per-frame callback, so a frame with no session pending costs a
+/// single relaxed atomic load.
+pub struct DictationRouter {
+    route: Mutex<Option<DictationRoute>>,
+    /// True while a segmented dictation session is open. The audio callback
+    /// checks this first to avoid the mutex lock when the batch path runs.
+    open: Arc<AtomicBool>,
+}
+
+impl DictationRouter {
+    fn new() -> Self {
+        Self {
+            route: Mutex::new(None),
+            open: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Publish a freshly started session and begin routing frames into it.
+    fn open(&self, session: ExternalAudioSession, events: async_mpsc::Receiver<SessionEvent>) {
+        let mut guard = self.route.lock().unwrap();
+        // A stale route (a previous start failed before its matching cancel)
+        // is dropped here, which also closes its pipeline.
+        *guard = Some(DictationRoute {
+            session_id: session.session_id(),
+            input_tx: session.input_sender(),
+            session: Some(session),
+            events,
+            total_samples: 0,
+        });
+        self.open.store(true, Ordering::Relaxed);
+    }
+
+    /// Close the route and hand back the session plus its event stream for
+    /// async finalization. `None` when no segmented session is active.
+    fn take(&self) -> Option<(ExternalAudioSession, async_mpsc::Receiver<SessionEvent>)> {
+        self.open.store(false, Ordering::Relaxed);
+        let mut guard = self.route.lock().unwrap();
+        guard.take().and_then(|mut route| {
+            let events = route.events;
+            route.session.take().map(|session| (session, events))
+        })
+    }
+
+    /// Drop an active segmented session without producing text (cancel paths
+    /// and failed starts). Dropping the route closes the pipeline's input and
+    /// its event receiver, which shuts the background tasks down.
+    fn cancel(&self) {
+        self.open.store(false, Ordering::Relaxed);
+        *self.route.lock().unwrap() = None;
+    }
+
+    /// Forward one 16 kHz mono frame to the active segmented dictation
+    /// session. Cheap no-op (a single relaxed atomic load) when no session is
+    /// open. Runs on the recorder's consumer thread: the blocking send applies
+    /// backpressure to capture instead of dropping audio.
+    pub fn feed(&self, frame: &[f32]) {
+        if !self.open.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut guard = self.route.lock().unwrap();
+        let Some(route) = guard.as_mut() else {
+            return;
+        };
+        // Capture-timeline timestamps accumulate from the session's first
+        // frame; the pipeline only uses them for relative segment bounds.
+        let start_ms = route.total_samples * 1000 / u64::from(WHISPER_SAMPLE_RATE);
+        route.total_samples += frame.len() as u64;
+        let _ = route.input_tx.blocking_send(ExternalAudioFrame {
+            session_id: route.session_id,
+            track_id: TrackId::Mic,
+            capture_start_ms: start_ms,
+            sample_rate: WHISPER_SAMPLE_RATE,
+            channels: 1,
+            pcm: frame.to_vec(),
+        });
+    }
+}
+
+/// Join segmented dictation texts into one output. A space is inserted only
+/// between word-script characters (Latin and friends); CJK scripts
+/// concatenate directly, matching how the model would have emitted the text
+/// in a single pass.
+pub(crate) fn join_segment_texts(segments: &[String]) -> String {
+    let mut joined = String::new();
+    for segment in segments {
+        if joined.is_empty() {
+            joined.push_str(segment);
+            continue;
+        }
+        let needs_space = joined
+            .chars()
+            .next_back()
+            .is_some_and(|c: char| c.is_ascii_alphanumeric())
+            && segment
+                .chars()
+                .next()
+                .is_some_and(|c: char| c.is_ascii_alphanumeric());
+        if needs_space {
+            joined.push(' ');
+        }
+        joined.push_str(segment);
+    }
+    joined
 }
 
 enum LoadedEngine {
@@ -222,6 +509,9 @@ struct StreamWorkerGuard {
     active_stream_worker: Arc<AtomicU64>,
     active_engine_lease: Arc<AtomicU64>,
     stream_active: Arc<AtomicBool>,
+    /// Used to close the committed-line channel when the worker exits, so a
+    /// Rust-side consumer (the Listen bridge) sees the stream end.
+    router: Arc<StreamRouter>,
 }
 
 impl Drop for StreamWorkerGuard {
@@ -241,6 +531,9 @@ impl Drop for StreamWorkerGuard {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+        // End the committed-line channel last: the finalize reply has already
+        // been sent by now, so a consumer awaiting the last line wakes up.
+        self.router.clear_lines_sink();
     }
 }
 
@@ -260,6 +553,9 @@ pub struct TranscriptionManager {
     /// [`StreamRouter`]. Shared with the audio recorder so per-frame feeds skip
     /// Tauri state and the manager lock.
     router: Arc<StreamRouter>,
+    /// Routes frames to the active segmented-dictation session; see
+    /// [`DictationRouter`].
+    dictation: Arc<DictationRouter>,
     /// True only while a transcribe-cpp `Stream` is actually in flight (set by
     /// the worker once `stream()` succeeds). Used for overlay/UI decisions.
     stream_active: Arc<AtomicBool>,
@@ -277,6 +573,31 @@ pub struct TranscriptionManager {
     /// `is_model_loaded()` consults this so the model still reports "loaded"
     /// while the worker holds it.
     active_engine_lease: Arc<AtomicU64>,
+    /// Nonzero while a batch `transcribe` owns the engine (it takes the engine
+    /// out of the mutex, same as the streaming worker). `is_model_loaded()`
+    /// consults this so a queued segment's `ensure_model_loaded` does not
+    /// mistake an in-use engine for an unloaded model and trigger a spurious
+    /// full reload mid-transcription.
+    batch_in_flight: Arc<AtomicUsize>,
+    /// Serializes batch transcription on the single shared engine. The
+    /// segmented dictation scheduler drives segments concurrently, but one
+    /// engine can only run one transcription at a time; without this gate a
+    /// second concurrent call finds the engine taken out of the mutex and
+    /// fails with a misleading "model failed to load" error. Held for the
+    /// whole engine usage so a concurrent caller waits for the engine rather
+    /// than erroring.
+    transcribe_gate: Arc<Mutex<()>>,
+}
+
+/// RAII bump of [`TranscriptionManager::batch_in_flight`] for as long as a
+/// batch transcription owns the engine (taken out of the mutex), so
+/// `is_model_loaded` still reports it as loaded while in use.
+struct BatchLease<'a>(&'a AtomicUsize);
+
+impl Drop for BatchLease<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl TranscriptionManager {
@@ -293,10 +614,13 @@ impl TranscriptionManager {
             loading_condvar: Arc::new(Condvar::new()),
             reload_model_on_next_use: Arc::new(AtomicBool::new(false)),
             router: Arc::new(StreamRouter::new()),
+            dictation: Arc::new(DictationRouter::new()),
             stream_active: Arc::new(AtomicBool::new(false)),
             next_stream_worker_id: Arc::new(AtomicU64::new(1)),
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             active_engine_lease: Arc::new(AtomicU64::new(0)),
+            batch_in_flight: Arc::new(AtomicUsize::new(0)),
+            transcribe_gate: Arc::new(Mutex::new(())),
         };
 
         // Start the idle watcher
@@ -328,7 +652,12 @@ impl TranscriptionManager {
                     // model is never unloaded mid-session.
                     let is_recording = app_handle_cloned
                         .try_state::<Arc<AudioRecordingManager>>()
-                        .is_some_and(|a| a.is_recording());
+                        .is_some_and(|a| a.is_recording())
+                        // Listen sessions capture through their own engine,
+                        // which AudioRecordingManager does not see; without
+                        // this check the watcher unloads the model during a
+                        // meeting pause and later segments fail.
+                        || manager_cloned.listen_session_active();
                     if is_recording {
                         manager_cloned.touch_activity();
                         continue;
@@ -382,9 +711,12 @@ impl TranscriptionManager {
     }
 
     pub fn is_model_loaded(&self) -> bool {
-        // The engine may be leased out to the streaming worker (taken out of
-        // the mutex). It's still loaded, just in use, so report true.
-        self.lock_engine().is_some() || self.active_engine_lease.load(Ordering::Acquire) != 0
+        // The engine may be leased out — to the streaming worker or to an
+        // in-flight batch transcription — rather than sitting in the mutex.
+        // It's still loaded, just in use, so report true.
+        self.lock_engine().is_some()
+            || self.active_engine_lease.load(Ordering::Acquire) != 0
+            || self.batch_in_flight.load(Ordering::Acquire) != 0
     }
 
     /// Accelerator changes should not disturb the current transcription. Mark
@@ -455,11 +787,33 @@ impl TranscriptionManager {
         self.last_activity.store(Self::now_ms(), Ordering::Relaxed);
     }
 
+    /// Whether a Listen session (meeting/lecture/dictation) is currently
+    /// holding the engine — recording, paused, or draining at stop time.
+    /// Listen capture runs on its own engine (`listen::SessionManager`),
+    /// not through `AudioRecordingManager`, so the unload paths must check
+    /// this separately; otherwise the model is unloaded mid-session and
+    /// every later segment fails with "Model is not loaded for
+    /// transcription."
+    fn listen_session_active(&self) -> bool {
+        use crate::listen::session::{SessionManager, SessionState};
+        self.app_handle
+            .try_state::<SessionManager>()
+            .is_some_and(|s| {
+                matches!(
+                    s.state(),
+                    SessionState::Recording | SessionState::Paused | SessionState::Finalizing
+                )
+            })
+    }
+
     /// Unloads the model immediately if the setting is enabled and the model is loaded
     pub fn maybe_unload_immediately(&self, context: &str) {
         let settings = get_settings(&self.app_handle);
         if settings.model_unload_timeout == ModelUnloadTimeout::Immediately
             && self.is_model_loaded()
+            // A Listen session needs the engine warm between queued
+            // segments; unloading here fails every subsequent segment.
+            && !self.listen_session_active()
         {
             info!("Immediately unloading model after {}", context);
             if let Err(e) = self.unload_model() {
@@ -732,7 +1086,7 @@ impl TranscriptionManager {
         );
 
         let load_duration = load_start.elapsed();
-        debug!(
+        info!(
             "Successfully loaded transcription model: {} (took {}ms)",
             model_id,
             load_duration.as_millis()
@@ -770,6 +1124,55 @@ impl TranscriptionManager {
         });
     }
 
+    /// Blocking guarantee that a transcription model is ready for use. Waits
+    /// while another thread is loading, returns immediately if a model is
+    /// already loaded and no reload is pending, otherwise performs one
+    /// synchronous load (selected model with downloaded fallback). Failures
+    /// propagate to the caller so session startup can abort cleanly.
+    pub fn ensure_model_loaded(&self) -> Result<()> {
+        ensure_model_loaded_with(
+            &self.is_loading,
+            &self.loading_condvar,
+            &self.reload_model_on_next_use,
+            || self.is_model_loaded(),
+            || self.load_selected_or_fallback_model(),
+        )
+    }
+
+    /// Synchronously load the selected model; if it cannot be loaded (not
+    /// downloaded, corrupted files, unknown id), fall back to any downloaded
+    /// model, preferring one that uses the same engine type as the selection.
+    /// Never writes back to `selected_model` — the user's choice stays intact.
+    fn load_selected_or_fallback_model(&self) -> Result<()> {
+        let selected = get_settings(&self.app_handle).selected_model;
+        if self.load_model(&selected).is_ok() {
+            return Ok(());
+        }
+        let engine_type = self
+            .model_manager
+            .get_model_info(&selected)
+            .map(|m| m.engine_type);
+        match self.find_fallback_model(engine_type) {
+            Some(fallback_id) => {
+                warn!(
+                    "Selected model '{}' is unavailable, falling back to downloaded model '{}'",
+                    selected, fallback_id
+                );
+                self.load_model(&fallback_id)
+            }
+            None => Err(anyhow::anyhow!(
+                "no downloaded transcription model available (selected model '{}' failed to load)",
+                selected
+            )),
+        }
+    }
+
+    /// Two-pass scan of the model list: any downloaded model using the given
+    /// engine type first, then any downloaded model at all.
+    fn find_fallback_model(&self, engine_type: Option<EngineType>) -> Option<String> {
+        select_fallback_model(&self.model_manager.get_available_models(), engine_type)
+    }
+
     pub fn get_current_model(&self) -> Option<String> {
         let current_model = self.current_model_id.lock().unwrap();
         current_model.clone()
@@ -801,6 +1204,22 @@ impl TranscriptionManager {
         Arc::clone(&self.router)
     }
 
+    /// Whether the currently selected model can run the live streaming worker.
+    /// Listen consults this before capture starts to pick its transcription
+    /// source (streaming worker vs VAD-segmented batch pipeline).
+    pub fn model_supports_streaming(&self) -> bool {
+        self.get_current_model()
+            .and_then(|id| self.model_manager.get_model_info(&id))
+            .map(|info| info.supports_streaming)
+            .unwrap_or(false)
+    }
+
+    /// Shared handle to the segmented-dictation router, used by the audio
+    /// recorder to feed frames into the active dictation session.
+    pub fn dictation_router(&self) -> Arc<DictationRouter> {
+        Arc::clone(&self.dictation)
+    }
+
     /// Begin a live streaming transcription on the held engine's session.
     /// Audio frames pushed via [`StreamRouter::feed`] (captured directly by the
     /// audio recorder) are decoded incrementally and emitted to the overlay as
@@ -812,9 +1231,39 @@ impl TranscriptionManager {
     /// `None` so the caller falls back to batch transcription. Frames sent
     /// before the stream begins queue on the channel and are not lost.
     pub fn start_stream(&self) {
+        self.start_stream_inner(None, Self::now_ms() as i64);
+    }
+
+    /// Like [`Self::start_stream`], but also delivers every committed line on
+    /// the returned channel, so a Rust-side caller (the Listen session
+    /// pipeline) can persist exactly the text the overlay shows. `None` means
+    /// a stream worker is already active and nothing was started.
+    ///
+    /// `base_epoch_ms` is the wall-clock epoch ms that the emitted
+    /// [`StreamCaptionEvent`] timestamps are rebased onto, so the UI shows the
+    /// same real time the session persists (the meeting's `started_at`).
+    pub fn start_stream_with_lines(
+        &self,
+        base_epoch_ms: i64,
+    ) -> Option<async_mpsc::UnboundedReceiver<StreamCommittedLine>> {
+        let (tx, rx) = async_mpsc::unbounded_channel();
+        if self.start_stream_inner(Some(tx), base_epoch_ms) {
+            Some(rx)
+        } else {
+            None
+        }
+    }
+
+    /// Shared start path; `lines` optionally attaches a Rust-side committed-line
+    /// consumer. Returns whether a worker was actually spawned.
+    fn start_stream_inner(
+        &self,
+        lines: Option<async_mpsc::UnboundedSender<StreamCommittedLine>>,
+        base_epoch_ms: i64,
+    ) -> bool {
         if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
             warn!("start_stream called while a stream worker is already active");
-            return;
+            return false;
         }
         let worker_id = self.next_stream_worker_id.fetch_add(1, Ordering::Relaxed);
         if self
@@ -823,23 +1272,32 @@ impl TranscriptionManager {
             .is_err()
         {
             warn!("start_stream lost a race with another stream worker");
-            return;
+            return false;
         }
+        self.router.set_lines_sink(lines);
         let rx = self.router.open();
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, worker_id));
+        thread::spawn(move || manager.run_stream_worker(rx, worker_id, base_epoch_ms));
+        true
     }
 
-    fn run_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, worker_id: u64) {
+    fn run_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, worker_id: u64, base_epoch_ms: i64) {
+        // The channel opened just before this worker spawned: frames queue
+        // from here on, so it is the wall-clock origin of the perf backlog.
+        let worker_started = Instant::now();
+        // Absolute wall-clock base (epoch ms) added to the capture-relative
+        // offsets when emitting [`StreamCaptionEvent`], so the live UI shows a
+        // real clock time consistent with the persisted transcript.
+        let base_epoch_ms = base_epoch_ms.max(0) as u64;
         let _worker = StreamWorkerGuard {
             worker_id,
             active_stream_worker: Arc::clone(&self.active_stream_worker),
             active_engine_lease: Arc::clone(&self.active_engine_lease),
             stream_active: Arc::clone(&self.stream_active),
+            router: Arc::clone(&self.router),
         };
-
         // Wait for any in-progress model load to finish (start_stream races the
         // background load kicked off when recording starts).
         {
@@ -953,6 +1411,12 @@ impl TranscriptionManager {
         // (and thus the engine) for its lifetime, so the feed/finalize loop
         // lives in a labeled block — when it exits, the borrow is released and
         // the engine can be moved into return_engine().
+        //
+        // Caption bookkeeping: `LineAssembler` cuts the stream's stable text
+        // into sentence-shaped lines. The open line is rewritten in place
+        // (`is_final=false`, same `line_id`) as text arrives; on a sentence
+        // end, a pause or a length cap it is emitted FINAL, handed to the
+        // Rust-side consumer, and `next_line_id` opens the next line.
         let mut finalize_reply: Option<mpsc::Sender<Option<FinalizedStreamText>>> = None;
         let mut finalize_result: Option<Option<FinalizedStreamText>> = None;
         let stream_started = 'stream: {
@@ -965,6 +1429,11 @@ impl TranscriptionManager {
             // `Stream` borrows `session` mutably for its lifetime, so we can't
             // call `session.model()` once it exists.
             let backend = session.model().backend();
+            // Parakeet commits every decoded token natively, but transcribe-cpp's
+            // committed prefix can stop advancing for the rest of the stream
+            // (its token-concatenation check disagrees with the whitespace-
+            // normalized full text), so lines are cut from the full text there.
+            let cut_lines_from_full = session.model().arch() == "parakeet";
 
             // StreamOptions::default() uses CommitPolicy::Auto and lets the
             // family pick its own streaming strategy (no family-specific ext).
@@ -983,7 +1452,22 @@ impl TranscriptionManager {
                 model_id, backend
             );
 
-            let mut perf = StreamPerf::new();
+            let mut next_line_id: u64 = 1;
+            let mut lines = LineAssembler::new();
+
+            // Initialise with an empty tentative line that rewrites in place
+            // as audio arrives, so the overlay pill and meeting list can show
+            // partial text within one feed interval.
+            let _ = StreamCaptionEvent {
+                line_id: next_line_id,
+                speaker: String::new(),
+                text: String::new(),
+                start_ms: base_epoch_ms,
+                is_final: false,
+            }
+            .emit(&self.app_handle);
+
+            let mut perf = StreamPerf::new(worker_started);
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     StreamCmd::Feed(pcm) => {
@@ -992,19 +1476,48 @@ impl TranscriptionManager {
                         let feed_start = Instant::now();
                         match stream.feed(&pcm) {
                             Ok(update) => {
-                                perf.record_compute(feed_start.elapsed());
+                                let feed_elapsed = feed_start.elapsed();
+                                perf.record_compute(feed_elapsed);
+                                perf.record_feed_latency(feed_elapsed, update.audio_committed_ms);
                                 perf.record_update(
                                     update.revision,
                                     update.input_received_ms,
                                     update.audio_committed_ms,
                                     update.buffered_ms,
                                 );
+                                let audio_ms = update.audio_committed_ms.max(0) as u64;
                                 if update.committed_changed || update.tentative_changed {
                                     let text = stream.text();
-                                    perf.record_emit();
+                                    perf.record_emit(text.committed.len(), text.tentative.len());
                                     self.emit_stream_text(&text.committed, &text.tentative);
+                                    // Families with a real tentative tail keep
+                                    // it out of final lines and only show it.
+                                    let (stable, live_tail) = if cut_lines_from_full {
+                                        (text.full.as_str(), "")
+                                    } else {
+                                        (text.committed.as_str(), text.tentative.as_str())
+                                    };
+                                    let finals = lines.update(stable, audio_ms);
+                                    perf.record_lines(finals.len());
+                                    self.emit_caption_lines(
+                                        &mut next_line_id,
+                                        base_epoch_ms,
+                                        finals,
+                                        &lines,
+                                        live_tail,
+                                    );
+                                } else if let Some(line) = lines.tick(audio_ms) {
+                                    // No new text: a pause may close the line.
+                                    perf.record_lines(1);
+                                    self.emit_caption_lines(
+                                        &mut next_line_id,
+                                        base_epoch_ms,
+                                        vec![line],
+                                        &lines,
+                                        "",
+                                    );
                                 }
-                                perf.maybe_log();
+                                perf.maybe_log(self.router.sent_samples.load(Ordering::Relaxed));
                             }
                             Err(e) => {
                                 perf.record_compute(feed_start.elapsed());
@@ -1025,6 +1538,23 @@ impl TranscriptionManager {
                                     update.audio_committed_ms,
                                     update.buffered_ms,
                                 );
+
+                                // Finalize settles the whole transcript, so the
+                                // last lines are cut from the full text for
+                                // every family. The trailing empty open line
+                                // clears the UIs' "rewriting in place" style.
+                                let flushed_text = stream.text().full;
+                                let finals = lines
+                                    .finish(&flushed_text, update.audio_committed_ms.max(0) as u64);
+                                perf.record_lines(finals.len());
+                                self.emit_caption_lines(
+                                    &mut next_line_id,
+                                    base_epoch_ms,
+                                    finals,
+                                    &lines,
+                                    "",
+                                );
+
                                 // In auto mode the model's own LID is the best
                                 // remaining evidence; the snapshot is only
                                 // materialized when it can change the outcome.
@@ -1038,7 +1568,7 @@ impl TranscriptionManager {
                                     resolved => resolved.clone(),
                                 };
                                 Some(FinalizedStreamText {
-                                    text: stream.text().full,
+                                    text: flushed_text,
                                     output_language,
                                     supported_languages: languages.clone(),
                                 })
@@ -1156,6 +1686,101 @@ impl TranscriptionManager {
         self.stream_active.store(false, Ordering::Release);
     }
 
+    /// Open a VAD-segmented dictation session and start routing recorder
+    /// frames into it via [`DictationRouter::feed`]. The pipeline closes a
+    /// segment on sustained silence (or the hard [`DICTATION_MAX_SEGMENT_MS`]
+    /// cap) and transcribes each closed segment while recording continues,
+    /// instead of holding the whole recording for one batch pass at the end.
+    pub fn start_dictation_session(&self) -> Result<()> {
+        // Fail fast (and clearly) when no usable model exists; otherwise every
+        // segment would fail individually and its audio would be lost.
+        self.ensure_model_loaded()?;
+
+        let vad_factory: VadFactory = {
+            let app_handle = self.app_handle.clone();
+            Arc::new(move || {
+                let backend = get_settings(&app_handle).vad_backend;
+                create_vad_detector(backend, &app_handle)
+            })
+        };
+        let tm = self.clone();
+        let transcriber: SegmentTranscriber = Arc::new(move |pcm: Vec<f32>| {
+            tm.transcribe(pcm).map_err(|e| TranscribeError {
+                message: format!("{e:#}"),
+                retryable: true,
+            })
+        });
+
+        let (event_tx, event_rx) = async_mpsc::channel(DICTATION_EVENT_CAPACITY);
+        let session = ExternalAudioSession::start(
+            SessionOptions {
+                endpoint_silence_ms: DICTATION_ENDPOINT_SILENCE_MS,
+                // Dictation has no chapter-boundary concept.
+                chapter_silence_ms: None,
+                max_segment_ms: Some(DICTATION_MAX_SEGMENT_MS),
+            },
+            &[TrackId::Mic],
+            vad_factory,
+            transcriber,
+            // LLM post-processing runs once on the joined text in the stop
+            // flow, preserving cross-segment context (same as batch dictation).
+            None,
+            event_tx,
+        )?;
+        self.dictation.open(session, event_rx);
+        info!(
+            "Segmented dictation session opened (endpoint silence {} ms, max segment {} ms)",
+            DICTATION_ENDPOINT_SILENCE_MS, DICTATION_MAX_SEGMENT_MS
+        );
+        Ok(())
+    }
+
+    /// Close the segmented dictation session and return the joined text.
+    /// `Ok(None)` when no segmented session was active, so the caller can fall
+    /// back to the plain batch path. Blocks until every open segment has been
+    /// flushed and transcribed; failed segments are logged and their text is
+    /// skipped rather than losing the rest of the recording.
+    pub async fn finalize_dictation(&self) -> Result<Option<String>> {
+        let Some((session, mut events)) = self.dictation.take() else {
+            return Ok(None);
+        };
+        // Flush open segments and wait for the scheduler to deliver every
+        // pending final, then drain the event channel to its close.
+        session.stop().await;
+        let mut segments: Vec<String> = Vec::new();
+        while let Some(event) = events.recv().await {
+            match event {
+                SessionEvent::Transcript(segment) => {
+                    // Chapter markers carry no text (and dictation never
+                    // enables them); skip empties defensively.
+                    if !segment.text.trim().is_empty() {
+                        info!(
+                            "Dictation segment [{}-{} ms] transcribed: {} chars",
+                            segment.start_ms,
+                            segment.end_ms,
+                            segment.text.trim().chars().count()
+                        );
+                        segments.push(segment.text);
+                    }
+                }
+                SessionEvent::Failed(failed) => {
+                    error!(
+                        "Dictation segment [{}-{} ms] failed: {}",
+                        failed.start_ms, failed.end_ms, failed.error
+                    );
+                }
+            }
+        }
+        self.maybe_unload_immediately("segmented dictation");
+        Ok(Some(join_segment_texts(&segments)))
+    }
+
+    /// Abandon any active segmented dictation session without producing text
+    /// (cancel paths). Dropping the route shuts the pipeline down.
+    pub fn cancel_dictation(&self) {
+        self.dictation.cancel();
+    }
+
     /// Emit a working-phase event to the streaming overlay (spinner + label).
     pub fn emit_stream_working(&self, kind: StreamWorkKind) {
         let _ = StreamPhaseEvent {
@@ -1169,6 +1794,44 @@ impl TranscriptionManager {
         let _ = StreamTextEvent {
             committed: committed.to_string(),
             tentative: tentative.to_string(),
+        }
+        .emit(&self.app_handle);
+    }
+
+    /// Emit lines that just became final (UI caption + the Rust-side line
+    /// consumer, so Listen persists exactly what was shown), then rewrite the
+    /// open line in place. `live_tail` is display-only tentative text.
+    fn emit_caption_lines(
+        &self,
+        next_line_id: &mut u64,
+        base_epoch_ms: u64,
+        finals: Vec<FinalLine>,
+        lines: &LineAssembler,
+        live_tail: &str,
+    ) {
+        for line in finals {
+            let _ = StreamCaptionEvent {
+                line_id: *next_line_id,
+                speaker: String::new(),
+                text: line.text.clone(),
+                start_ms: base_epoch_ms + line.start_ms,
+                is_final: true,
+            }
+            .emit(&self.app_handle);
+            self.router.emit_line(StreamCommittedLine {
+                start_ms: line.start_ms,
+                audio_ms: line.end_ms,
+                text: line.text,
+            });
+            *next_line_id = next_line_id.saturating_add(1);
+        }
+        let (open, open_start_ms) = lines.open_line();
+        let _ = StreamCaptionEvent {
+            line_id: *next_line_id,
+            speaker: String::new(),
+            text: format!("{open}{live_tail}").trim().to_string(),
+            start_ms: base_epoch_ms + open_start_ms,
+            is_final: false,
         }
         .emit(&self.app_handle);
     }
@@ -1194,6 +1857,15 @@ impl TranscriptionManager {
             self.maybe_unload_immediately("empty audio");
             return Ok(String::new());
         }
+
+        // Hold the gate for the whole engine usage so concurrent callers
+        // (the segmented dictation scheduler drives segments in parallel)
+        // wait for the engine instead of finding it taken out of the mutex
+        // and failing. Recover from a poisoned gate: it guards no data.
+        let _gate = self
+            .transcribe_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // Check if model is loaded, if not try to load it
         {
@@ -1259,14 +1931,23 @@ impl TranscriptionManager {
             let mut engine = match engine_guard.take() {
                 Some(e) => e,
                 None => {
+                    // The engine was present at the earlier check, so it can
+                    // only be gone here if it was unloaded concurrently (idle
+                    // watcher / manual unload) between the two locks. Concurrent
+                    // batch transcription is excluded by `transcribe_gate`.
                     return Err(anyhow::anyhow!(
-                        "Model failed to load after auto-load attempt. Please check your model settings."
+                        "Transcription model was unloaded before this segment could be transcribed."
                     ));
                 }
             };
 
             // Release the lock before transcribing — no mutex held during the engine call
             drop(engine_guard);
+
+            // Announce the lease so a queued segment's `ensure_model_loaded`
+            // sees the model as loaded instead of reloading it mid-run.
+            self.batch_in_flight.fetch_add(1, Ordering::AcqRel);
+            let _batch_lease = BatchLease(&self.batch_in_flight);
 
             // Probe live transcribe-cpp capabilities once (cheap GGUF-metadata
             // reads); the loaded session is the source of truth, not the
@@ -1536,6 +2217,8 @@ impl TranscriptionManager {
 }
 
 struct StreamPerf {
+    /// Wall-clock origin of the stream (the command channel opening).
+    started: Instant,
     feed_count: u64,
     emit_count: u64,
     streamed_samples: u64,
@@ -1545,11 +2228,17 @@ struct StreamPerf {
     latest_input_received_ms: i64,
     latest_audio_committed_ms: i64,
     latest_buffered_ms: i64,
+    latest_committed_bytes: usize,
+    latest_tentative_bytes: usize,
+    first_chunk_logged: bool,
+    /// Caption lines emitted final so far.
+    final_lines: u64,
 }
 
 impl StreamPerf {
-    fn new() -> Self {
+    fn new(started: Instant) -> Self {
         Self {
+            started,
             feed_count: 0,
             emit_count: 0,
             streamed_samples: 0,
@@ -1559,7 +2248,15 @@ impl StreamPerf {
             latest_input_received_ms: 0,
             latest_audio_committed_ms: 0,
             latest_buffered_ms: 0,
+            latest_committed_bytes: 0,
+            latest_tentative_bytes: 0,
+            first_chunk_logged: false,
+            final_lines: 0,
         }
+    }
+
+    fn record_lines(&mut self, finals: usize) {
+        self.final_lines += finals as u64;
     }
 
     fn record_feed(&mut self, samples: usize) {
@@ -1569,6 +2266,29 @@ impl StreamPerf {
 
     fn record_compute(&mut self, elapsed: Duration) {
         self.stream_compute_elapsed += elapsed;
+    }
+
+    /// Per-feed latency diagnostics: the first feed that ran a model chunk
+    /// (GPU pipeline warmup) and any other feed over the slow threshold.
+    fn record_feed_latency(&mut self, elapsed: Duration, audio_committed_ms: i64) {
+        if !self.first_chunk_logged && audio_committed_ms > 0 {
+            self.first_chunk_logged = true;
+            info!(
+                "Live preview first chunk: feed took {}ms, audio_committed={}ms, \
+                 {:.2}s after stream start, {} frames fed",
+                elapsed.as_millis(),
+                audio_committed_ms,
+                self.started.elapsed().as_secs_f64(),
+                self.feed_count,
+            );
+        } else if elapsed > STREAM_SLOW_FEED_THRESHOLD {
+            info!(
+                "Live preview slow feed: {}ms at audio_committed={}ms, backlog={:.2}s",
+                elapsed.as_millis(),
+                audio_committed_ms,
+                self.backlog_secs(),
+            );
+        }
     }
 
     fn record_update(
@@ -1584,11 +2304,14 @@ impl StreamPerf {
         self.latest_buffered_ms = buffered_ms;
     }
 
-    fn record_emit(&mut self) {
+    fn record_emit(&mut self, committed_bytes: usize, tentative_bytes: usize) {
         self.emit_count += 1;
+        self.latest_committed_bytes = committed_bytes;
+        self.latest_tentative_bytes = tentative_bytes;
     }
 
-    fn maybe_log(&mut self) {
+    /// `sent_samples`: samples the router has sent since the stream opened.
+    fn maybe_log(&mut self, sent_samples: u64) {
         if self.last_log.elapsed() < STREAM_PERF_LOG_INTERVAL {
             return;
         }
@@ -1598,7 +2321,8 @@ impl StreamPerf {
         debug!(
             "Live preview perf: {:.2}s streamed audio, {:.2}s model compute ({:.2}x real-time), \
              input_received={:.2}s, committed_audio={:.2}s, buffered={}ms, revision={}, \
-             {} frames fed, {} updates emitted",
+             {} frames fed, {} updates emitted, backlog={:.2}s (wall-fed), queued={:.2}s, \
+             committed_bytes={}, tentative_bytes={}, final_lines={}",
             audio_secs,
             compute_secs,
             real_time_factor(audio_secs, compute_secs),
@@ -1608,6 +2332,11 @@ impl StreamPerf {
             self.latest_revision,
             self.feed_count,
             self.emit_count,
+            self.backlog_secs(),
+            sent_samples.saturating_sub(self.streamed_samples) as f64 / 16_000.0,
+            self.latest_committed_bytes,
+            self.latest_tentative_bytes,
+            self.final_lines,
         );
         self.last_log = Instant::now();
     }
@@ -1618,7 +2347,7 @@ impl StreamPerf {
         info!(
             "Live preview finalized in {:.2}s model compute for {:.2}s streamed audio ({:.2}x real-time): \
              input_received={:.2}s, committed_audio={:.2}s, buffered={}ms, revision={}, \
-             {} frames fed, {} updates emitted, {} chars",
+             {} frames fed, {} updates emitted, {} final lines, {} chars",
             compute_secs,
             audio_secs,
             real_time_factor(audio_secs, compute_secs),
@@ -1628,6 +2357,7 @@ impl StreamPerf {
             self.latest_revision,
             self.feed_count,
             self.emit_count,
+            self.final_lines,
             chars
         );
     }
@@ -1638,6 +2368,11 @@ impl StreamPerf {
 
     fn compute_secs(&self) -> f64 {
         self.stream_compute_elapsed.as_secs_f64()
+    }
+
+    /// Wall-clock time since the stream opened minus the audio fed so far.
+    fn backlog_secs(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() - self.audio_secs()
     }
 }
 
@@ -2150,6 +2885,7 @@ pub fn get_available_accelerators() -> AvailableAccelerators {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::managers::model::{ModelInfo, ModelSource};
 
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()
@@ -2480,6 +3216,151 @@ mod tests {
         assert!(matches!(plan.task, Task::Transcribe));
         assert_eq!(plan.language.as_deref(), Some("es"));
         assert_eq!(plan.target_language, None);
+    }
+
+    fn model_info(id: &str, engine_type: EngineType, is_downloaded: bool) -> ModelInfo {
+        ModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            filename: String::new(),
+            source: ModelSource::Local,
+            size_mb: 0,
+            is_downloaded,
+            is_downloading: false,
+            partial_size: 0,
+            is_directory: false,
+            engine_type,
+            accuracy_score: 0.0,
+            speed_score: 0.0,
+            supports_translation: false,
+            is_recommended: false,
+            supported_languages: Vec::new(),
+            supports_language_selection: false,
+            is_custom: false,
+            supports_streaming: false,
+            supports_language_detection: false,
+        }
+    }
+
+    #[test]
+    fn ensure_model_loaded_returns_immediately_when_ready() {
+        // Fast path: model loaded + no reload pending -> no load attempt.
+        let attempts = Arc::new(AtomicU64::new(0));
+        let result = ensure_model_loaded_with(
+            &Arc::new(Mutex::new(false)),
+            &Arc::new(Condvar::new()),
+            &AtomicBool::new(false),
+            || true,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn ensure_model_loaded_waits_for_in_flight_load() {
+        // Wait path: a concurrent load holds the flag; ensure() must block
+        // until it clears, then take the fast path without loading again.
+        let is_loading = Arc::new(Mutex::new(true));
+        let condvar = Arc::new(Condvar::new());
+        let is_loaded = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let is_loading = Arc::clone(&is_loading);
+            let condvar = Arc::clone(&condvar);
+            let is_loaded = Arc::clone(&is_loaded);
+            thread::spawn(move || {
+                // Simulate the in-flight load finishing.
+                thread::sleep(Duration::from_millis(50));
+                is_loaded.store(true, Ordering::SeqCst);
+                let mut loading = is_loading.lock().unwrap();
+                *loading = false;
+                condvar.notify_all();
+            })
+        };
+        let result = ensure_model_loaded_with(
+            &is_loading,
+            &condvar,
+            &AtomicBool::new(false),
+            || is_loaded.load(Ordering::SeqCst),
+            || panic!("must not attempt a second load"),
+        );
+        waiter.join().unwrap();
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn ensure_model_loaded_propagates_failed_load() {
+        // Failed-load path: nothing loaded and the attempt errors -> the
+        // underlying error surfaces to the caller instead of being swallowed.
+        let result = ensure_model_loaded_with(
+            &Arc::new(Mutex::new(false)),
+            &Arc::new(Condvar::new()),
+            &AtomicBool::new(false),
+            || false,
+            || Err(anyhow::anyhow!("boom")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "boom");
+    }
+
+    #[test]
+    fn ensure_model_loaded_reloads_when_reload_pending() {
+        // Reload-pending path: the model reports loaded but the stale-engine
+        // flag is set -> one synchronous load runs and consumes the flag.
+        let reload_pending = AtomicBool::new(true);
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempt_counter = Arc::clone(&attempts);
+        let result = ensure_model_loaded_with(
+            &Arc::new(Mutex::new(false)),
+            &Arc::new(Condvar::new()),
+            &reload_pending,
+            || true,
+            || {
+                attempt_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!reload_pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fallback_prefers_downloaded_same_engine_type() {
+        let models = vec![
+            model_info("parakeet-missing", EngineType::Parakeet, false),
+            model_info("parakeet", EngineType::Parakeet, true),
+            model_info("whisper", EngineType::TranscribeCpp, true),
+        ];
+        let picked = select_fallback_model(&models, Some(EngineType::Parakeet));
+        assert_eq!(picked.as_deref(), Some("parakeet"));
+    }
+
+    #[test]
+    fn fallback_crosses_engine_types_or_handles_unknown_selection() {
+        let models = vec![
+            model_info("moonshine-missing", EngineType::Moonshine, false),
+            model_info("sensevoice", EngineType::SenseVoice, true),
+        ];
+        // No downloaded Parakeet -> any downloaded model is accepted.
+        let crossed = select_fallback_model(&models, Some(EngineType::Parakeet));
+        assert_eq!(crossed.as_deref(), Some("sensevoice"));
+        // Unknown selected id -> no engine type known, still finds a model.
+        let unknown = select_fallback_model(&models, None);
+        assert_eq!(unknown.as_deref(), Some("sensevoice"));
+    }
+
+    #[test]
+    fn fallback_returns_none_when_nothing_downloaded() {
+        let models = vec![
+            model_info("sensevoice", EngineType::SenseVoice, false),
+            model_info("parakeet", EngineType::Parakeet, false),
+        ];
+        let picked = select_fallback_model(&models, Some(EngineType::SenseVoice));
+        assert_eq!(picked, None);
     }
 }
 

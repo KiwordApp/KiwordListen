@@ -2,11 +2,11 @@
 
 <div align="center">
 
-<img src="https://www.kiword.top/assets/logo.webp" alt="Kiword Listen — offline AI meeting transcription with speaker recognition" width="96" />
+<img src="https://www.kiword.app/assets/logo.webp" alt="Kiword Listen — offline AI meeting transcription with speaker recognition" width="96" />
 
 **Offline AI meeting & lecture transcription with speaker recognition — 100% on-device, zero cloud.**
 
-[Website](https://www.kiword.top/) · [Download](https://www.kiword.top/download) · [Issue Tracker](https://github.com/KiwordApp/KiwordListen/issues) · [Upstream: Handy](https://github.com/cjpais/Handy)
+[Website](https://www.kiword.app/) · [Download](https://www.kiword.app/download) · [Issue Tracker](https://github.com/KiwordApp/KiwordListen/issues) · [Upstream: Handy](https://github.com/cjpais/Handy)
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows11&logoColor=white)
 ![License](https://img.shields.io/badge/core%20license-MIT-green)
@@ -109,9 +109,9 @@ Kiword Listen is a commercial product built on open-source foundations:
 
 - **14-day full-featured free trial**, no credit card required.
 - **Kiword Pro ($99/year)** unlocks process-level capture, Voice ID, Google sync, MCP server, live subtitles, and unlimited meeting/lecture sessions.
-- Early supporters can join the **Founders Club** on [kiword.top](https://www.kiword.top/).
+- Early supporters can join the **Founders Club** on [kiword.app](https://www.kiword.app/).
 
-See the [website](https://www.kiword.top/) for details and downloads.
+See the [website](https://www.kiword.app/) for details and downloads.
 
 ## Development
 
@@ -145,4 +145,4 @@ Standing on the shoulders of:
 
 ## License
 
-The upstream core (`handy_core/`) is MIT-licensed — see [handy_core/LICENSE](handy_core/LICENSE). Kiword Listen product terms and licensing are described on [kiword.top](https://www.kiword.top/).
+The upstream core (`handy_core/`) is MIT-licensed — see [handy_core/LICENSE](handy_core/LICENSE). Kiword Listen product terms and licensing are described on [kiword.app](https://www.kiword.app/).

@@ -3,7 +3,11 @@ import tsParser from "@typescript-eslint/parser";
 
 export default [
   {
-    files: ["src/**/*.{ts,tsx}"],
+    // `bun run lint` executes ESLint from the repo root with
+    // `--config handy_core/eslint.config.js`, so base path is the repo root
+    // and both the app tree and the sibling `src/listen` business tree are
+    // inside it.
+    files: ["handy_core/src/**/*.{ts,tsx}", "src/listen/**/*.{ts,tsx}"],
     languageOptions: {
       parser: tsParser,
       parserOptions: {
