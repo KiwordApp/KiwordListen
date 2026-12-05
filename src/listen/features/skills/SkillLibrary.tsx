@@ -1,0 +1,509 @@
+import { ArrowLeft, ChevronRight, RefreshCw, Search } from "lucide-react";
+import "./skills.css";
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+
+import { useTranslation } from "react-i18next";
+import { KiwordButton } from "../../ui/components/KiwordButton";
+import { Modal } from "../../ui/components/Modal";
+import { McpSettingsModule } from "../mcp-settings/McpSettingsModule";
+
+import type { Skill, SkillRecord } from "@/bindings";
+import { OfficialPrompt } from "./SkillPrompts";
+type Agent = "codex" | "claude" | "claude-code";
+import {
+  readSkillSnapshot as load,
+  refreshSkills,
+  useSkillCatalog,
+  warmSkillCatalog,
+} from "./skillCatalogStore";
+export function SkillLibrary({
+  recording,
+}: {
+  recording?: { id: number; mode: string; title: string };
+}) {
+  const [full, setFull] = useState(false);
+  const { t } = useTranslation();
+  const label = (key: string) => t("listen.skills." + key);
+  const { snapshot: data, refreshing, problem } = useSkillCatalog();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState("");
+  const [mine, setMine] = useState(false);
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
+  const [selected, setSelected] = useState("");
+  const [target, setTarget] = useState<Agent>();
+  const [confirmed, confirm] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [all, setAll] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [customId, setCustomId] = useState("");
+  const [customDescription, setCustomDescription] = useState("");
+  const [customBody, setCustomBody] = useState("");
+  async function run(key: string, fn: () => Promise<unknown>) {
+    setBusy(key);
+    setError("");
+    try {
+      await fn();
+      if (fn !== load) await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+  useEffect(() => {
+    void warmSkillCatalog();
+  }, []);
+  const listed = data?.cache?.catalog.skills ?? [];
+  const customSkills = (data as (typeof data & { customSkills?: Array<{ id: string; description: string; body: string }> }))?.customSkills ?? [];
+  const customEntries: Skill[] = customSkills.map((s) => ({
+    id: s.id, name: `/${s.id}`, description: s.description, version: "local",
+    category: "other", group: "after", agents: ["codex", "claude-code"], mcp: [], url: "", sha256: "",
+  }));
+  const entries = Object.values({
+    ...data?.records.claude_exports,
+    ...data?.records.codex,
+  });
+  const source = mine
+    ? [...customEntries, ...entries
+        .filter((e): e is SkillRecord => !!e)
+        .filter((e) => !customSkills.some((s) => s.id === e.skill.id))
+        .map((e) => listed.find((s) => s.id === e.skill.id) ?? e.skill),
+      ...listed.filter((s) =>
+        !!data?.registrations?.[s.id]?.claudeCode &&
+        !entries.some((e) => e?.skill.id === s.id),
+      )]
+    : listed;
+  const current = source.find((s) => s.id === selected);
+  const available = (a: Agent) =>
+    a === "codex"
+      ? data?.clients.codex_cli || data?.clients.codex_desktop
+      : a === "claude-code"
+        ? data?.clients.claude_code
+        : data?.clients.claude_desktop;
+  const agents =
+    current?.agents.filter(
+      (a): a is Agent =>
+        (a === "codex" || a === "claude" || a === "claude-code") &&
+        !!available(a),
+    ) ?? [];
+  const agent = target && agents.includes(target) ? target : agents[0];
+  const custom = customSkills.find((s) => s.id === selected);
+  const installed = custom ? !!data?.registrations?.[selected]?.codexIntact : data?.intact.includes(selected);
+  const exported = data?.records.claude_exports[selected];
+  // Per-target registration view from the snapshot drives the claude-code
+  // install/uninstall actions (registered-but-changed folders reinstall
+  // instead of uninstalling, mirroring the Codex "changed" handling).
+  const reg = data?.registrations?.[selected] as ({ codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; codexLinked?: boolean; claudeCodeLinked?: boolean }) | undefined;
+  const ccRegistered = !!reg?.claudeCode;
+  const ccInstalled = !!reg?.claudeCodeIntact;
+  const catalogued = !!custom || listed.some((s) => s.id === selected);
+  function select(id: string) {
+    setSelected(id);
+    setTarget(undefined);
+    confirm(false);
+    setRemoving(false);
+    setCopied(false);
+    setError("");
+  }
+  function action(op: string) {
+    return run(op, () =>
+      invoke("manage_listen_skill", { id: selected, action: op }),
+    );
+  }
+  const historical = (s: Skill) =>
+    s.group !== "during" &&
+    s.mcp.some((m) =>
+      ["get_meeting_overview", "get_transcript_segment"].includes(m),
+    ) &&
+    !s.mcp.some((m) =>
+      ["get_live_transcript", "get_active_participants"].includes(m),
+    );
+  const recommended = (s: Skill) =>
+    recording?.mode === "lecture"
+      ? s.category === "learning"
+      : s.category === "meeting" && s.group === "after";
+  const filtered = source.filter(
+    (s) =>
+      (!category || category === s.category) &&
+      (!recording || (historical(s) && (all || recommended(s)))) &&
+      (!filter ||
+        (filter === "installed"
+          ? data?.intact.includes(s.id)
+          : filter === "update"
+            ? data?.updates.includes(s.id)
+            : !!data?.records.claude_exports[s.id])) &&
+      (s.name + " " + s.description + " " + s.id)
+        .toLowerCase()
+        .includes(query.toLowerCase()),
+  );
+  const prompt = t("listen.skills.prompt", {
+    skill: selected,
+    id: recording?.id,
+  });
+  if (full)
+    return (
+      <>
+        <KiwordButton onClick={() => setFull(false)}>
+          {label("back")}
+        </KiwordButton>
+        <SkillLibrary />
+      </>
+    );
+  const btn = (key: string, fn: () => void, disabled = false) => (
+    <KiwordButton
+      variant="ghost"
+      className="text-kw-text-primary hover:bg-kw-bg-hover"
+      aria-pressed={
+        key === "browse" && !recording
+          ? !mine
+          : key === "mine"
+            ? mine
+            : undefined
+      }
+      disabled={disabled}
+      onClick={fn}
+    >
+      {key === "back" && <ArrowLeft size={16} aria-hidden="true" />}
+      {key === "refresh" && <RefreshCw size={15} aria-hidden="true" />}
+      {label(key)}
+    </KiwordButton>
+  );
+  return (
+    <section className="skill-workspace">
+      <header className="skill-page-heading">
+        <h2>{recording?.title ?? label("title")}</h2>
+        {!current && !settings && (
+          <div className="skill-sync">
+            {data?.cache && (
+              <time
+                title={new Date(data.cache.checked * 1000).toLocaleString()}
+              >
+                {new Date(data.cache.checked * 1000).toLocaleDateString()}
+              </time>
+            )}
+            {btn("refresh", () => void refreshSkills(), !!busy || refreshing)}
+          </div>
+        )}
+      </header>
+      {error && <p role="alert">{error}</p>}
+      {problem && !current && (
+        <p role="status">
+          {label(
+            problem === "noRelease"
+              ? data?.cache
+                ? "noReleaseCached"
+                : "noRelease"
+              : data?.cache
+                ? "offlineCached"
+                : "offline",
+          )}
+        </p>
+      )}
+      {settings ? (
+        <>
+          {btn("back", () => {
+            setSettings(false);
+            void load().catch((e) => setError(String(e)));
+          })}
+          {agent === "claude" ? (
+            <McpSettingsModule />
+          ) : (
+            <p>{label("codexMcp")}</p>
+          )}
+        </>
+      ) : editing ? (
+        <div className="skill-detail space-y-4">
+          {btn("back", () => setEditing(false))}
+          <label>{label("customName")}<input className="w-full" value={customId} disabled={!!custom} onChange={(e) => setCustomId(e.target.value)} /></label>
+          <label>{label("customDescription")}<input className="w-full" value={customDescription} onChange={(e) => setCustomDescription(e.target.value)} /></label>
+          <label>{label("customContent")}<textarea className="w-full" rows={12} value={customBody} onChange={(e) => setCustomBody(e.target.value)} /></label>
+          {btn("saveCustom", () => void run("save-custom", async () => {
+            await invoke("save_listen_custom_skill", { skill: { id: customId, description: customDescription, body: customBody } });
+            setEditing(false);
+            setMine(true);
+            setSelected(customId);
+          }), !!busy)}
+        </div>
+      ) : current ? (
+        <div className="skill-detail space-y-4">
+          {btn("back", () => select(""))}
+          <div className="border-b border-kw-border pb-6 space-y-3">
+            <h3 className="text-2xl font-semibold tracking-tight">
+              {current.name}
+            </h3>
+            <p className="text-base leading-relaxed">{current.description}</p>
+            {custom && <>{<p>{label("customSource")}</p>}{btn("editCustom", () => { setCustomId(custom.id); setCustomDescription(custom.description); setCustomBody(custom.body); setEditing(true); })}</>}
+            {custom && listed.some((s) => s.id === custom.id) && <p role="status">{label("customCollision")}</p>}
+          </div>
+          {recording && current.group === "across" && <p>{label("consent")}</p>}
+          <p>
+            {current.version} · {current.agents.join(", ")}
+          </p>
+          {current.agents
+            .filter(
+              (a): a is Agent =>
+                a === "codex" || a === "claude" || a === "claude-code",
+            )
+            .map((a) => (
+              <label key={a} className="mr-4">
+                <input
+                  type="radio"
+                  checked={agent === a}
+                  disabled={!available(a)}
+                  onChange={() => {
+                    setTarget(a);
+                    confirm(false);
+                    setRemoving(false);
+                    setCopied(false);
+                  }}
+                />{" "}
+                {a} {!available(a) && label("unavailable")}
+              </label>
+            ))}
+          {btn("detect", () => void run("detect", load), !!busy)}
+          {agent !== "claude" && (
+            <p>{label(agent === "codex" ? "codexSkillGuide" : "claudeCodeSkillGuide")}</p>
+          )}
+          {agent === "codex" && <p>{label(installed ? "installed" : data?.records.codex[selected] ? "changed" : "notInstalled")}</p>}
+          {agent === "claude-code" && <p>{label(ccInstalled ? "installed" : ccRegistered ? "changed" : "notInstalled")}</p>}
+          {current.mcp.length > 0 && (
+            <p>
+              {label(data?.mcp[agent ?? "codex"] ?? "unknown")} {label("mcp")}{" "}
+              {btn("settings", () => setSettings(true))}
+            </p>
+          )}
+          {data?.records.codex[selected] && !installed && (
+            <p>
+              {label("changed")} {data.records.codex[selected].location}
+            </p>
+          )}
+          {!catalogued && <p>{label("removed")}</p>}
+          {agent === "codex" &&
+            catalogued &&
+            (!installed || data?.updates.includes(selected)) &&
+            btn(
+              installed ? "update" : recording ? "installContinue" : "install",
+              () => void action("install"),
+              !!busy,
+            )}
+          {agent === "codex" && catalogued && installed && reg?.codex && reg.codexLinked === false &&
+            btn("migrateSkill", () => void action("install"), !!busy)}
+          {agent === "codex" && (data?.records.codex[selected] || (custom && reg?.codex)) &&
+            btn(
+              "uninstall",
+              () => void action("uninstall"),
+              !!busy || !installed,
+            )}
+          {agent === "claude" && (
+            <>
+              <p>{label("claudeGuide")}</p>
+              {catalogued &&
+                btn(
+                  data?.newZips.includes(selected) ? "newZip" : "export",
+                  () => void action("export"),
+                  !!busy,
+                )}
+              {exported && (
+                <p>
+                  {exported.skill.version} · {exported.location}
+                </p>
+              )}
+              {exported &&
+                btn("removeExport", () => setRemoving(true), !!busy)}
+              {recording && btn("enabled", () => confirm(true))}
+            </>
+          )}
+          {agent === "claude-code" && (
+            <>
+              {/* Claude Code discovers ~/.claude/skills live, so no guide or
+                  restart step is needed after an install. */}
+              {catalogued &&
+                !ccInstalled &&
+                btn(
+                  ccRegistered ? "update" : recording ? "installContinue" : "install",
+                  () => void action("install-claude-code"),
+                  !!busy,
+                )}
+              {ccRegistered &&
+                btn(
+                  "uninstall",
+                  () => void action("uninstall-claude-code"),
+                  !!busy || !ccInstalled,
+                )}
+              {catalogued && ccInstalled && reg?.claudeCodeLinked === false &&
+                btn("migrateSkill", () => void action("install-claude-code"), !!busy)}
+            </>
+          )}
+          {recording &&
+            (agent === "codex"
+              ? installed
+              : agent === "claude" && confirmed) && (
+              <>
+                <textarea readOnly className="w-full" value={prompt} />
+                {btn(
+                  data?.clients.codex_cli &&
+                    agent === "codex" &&
+                    !data.clients.codex_desktop
+                    ? "copy"
+                    : "copyOpen",
+                  () =>
+                    void run("copy", async () => {
+                      await navigator.clipboard.writeText(prompt);
+                      setCopied(true);
+                      if (agent === "claude" || data?.clients.codex_desktop)
+                        await invoke("open_listen_skill_agent", { agent });
+                    }),
+                  !!busy,
+                )}
+                {copied && <p>{label("copied")}</p>}
+              </>
+            )}
+          {!custom && <OfficialPrompt key={current.sha256} skill={current} />}
+          {/* Removing an export deletes the ZIP and its record, so it is an
+              explicit user decision (spec: Claude export deregistration). */}
+          <Modal
+            isOpen={removing}
+            label={label("removeExport")}
+            onClose={() => setRemoving(false)}
+            className="w-96 max-w-[90vw] p-5"
+          >
+            <h4 className="font-kw-display pr-6 text-sm font-semibold text-kw-text-primary">
+              {label("removeExport")}
+            </h4>
+            <p className="mt-2 text-xs text-kw-text-secondary">
+              {label("removeExportWarning")}
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <KiwordButton
+                size="sm"
+                variant="outline"
+                onClick={() => setRemoving(false)}
+              >
+                {label("cancel")}
+              </KiwordButton>
+              <KiwordButton
+                size="sm"
+                onClick={() => {
+                  setRemoving(false);
+                  void action("remove-export");
+                }}
+              >
+                {label("removeExport")}
+              </KiwordButton>
+            </div>
+          </Modal>
+        </div>
+      ) : (
+        <>
+          {!recording && (
+            <>
+              <nav className="skill-nav" aria-label={label("title")}>
+                {btn("browse", () => setMine(false))}
+                {btn("mine", () => setMine(true))}
+                {btn("newCustom", () => { select(""); setCustomId(""); setCustomDescription(""); setCustomBody(""); setEditing(true); })}
+              </nav>
+            </>
+          )}
+          <div className="skill-filters flex flex-wrap gap-3">
+            <label className="skill-search">
+              <Search size={16} aria-hidden="true" />
+              <input
+                aria-label={label("search")}
+                placeholder={label("search")}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </label>
+            <select
+              aria-label={label("category")}
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+            >
+              <option value="">{label("category")}</option>
+              {data?.cache?.catalog.categories.map((c) => (
+                <option key={c} value={c}>
+                  {t("listen.skills." + c, { defaultValue: c })}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label={label("status")}
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            >
+              {["", "installed", "update", "export"].map((f) => (
+                <option key={f} value={f}>
+                  {label(f || "status")}
+                </option>
+              ))}
+            </select>
+          </div>
+          {recording && (
+            <>
+              {btn("others", () => setAll(true))}
+              {btn("browse", () => setFull(true))}
+            </>
+          )}
+          {!filtered.length &&
+            (data?.cache || (!!data && !refreshing && !error && !problem)) && (
+              <p>
+                {label(data?.cache ? "empty" : "offline")}{" "}
+                {query && btn("clear", () => setQuery(""))}
+              </p>
+            )}
+          {[...new Set(filtered.map((s) => s.category + "/" + s.group))].map(
+            (group) => (
+              <div key={group} className="pt-5">
+                <h3 className="mb-3 text-sm font-semibold">
+                  {group
+                    .split("/")
+                    .slice(category ? 1 : 0)
+                    .map((k) => t("listen.skills." + k, { defaultValue: k }))
+                    .join(" · ")}
+                </h3>
+                <div className="skill-list">
+                  {filtered
+                    .filter((s) => s.category + "/" + s.group === group)
+                    .map((s) => (
+                      <button
+                        key={s.id}
+                        onClick={() => select(s.id)}
+                        className="skill-row"
+                      >
+                        <div className="skill-row-copy">
+                          <strong className="text-sm">{s.name}</strong>
+                          <p className="mt-1 line-clamp-2 text-sm opacity-70">
+                            {s.description}
+                          </p>
+                        </div>
+                        <span className="skill-client">
+                          {s.agents.join(" · ")}
+                        </span>
+                        <span className="skill-row-state">
+                          {data?.intact.includes(s.id) && label("installed")}{" "}
+                          {data?.updates.includes(s.id) && label("update")}{" "}
+                          {data?.records.claude_exports[s.id] &&
+                            label("exported")}{" "}
+                          {!listed.some((l) => l.id === s.id) &&
+                            label("removed")}
+                        </span>
+                        <ChevronRight size={16} aria-hidden="true" />
+                      </button>
+                    ))}
+                </div>
+              </div>
+            ),
+          )}
+        </>
+      )}
+      {(busy || (!data?.cache && refreshing)) && (
+        <p role="status">{label("working")}</p>
+      )}
+    </section>
+  );
+}

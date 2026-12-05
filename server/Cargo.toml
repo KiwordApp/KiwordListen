@@ -1,0 +1,20 @@
+[package]
+name = "kiword-listen-mcp-server"
+version = "0.1.0"
+description = "Local MCP server for kiword Listen: access to listen.db"
+edition = "2021"
+license = "MIT"
+
+# Deliberately NOT part of any Cargo workspace (design 3.3): this crate must
+# stay independent of handy_core so its Cargo.lock never pulls in
+# transcribe-cpp / ort / cpal (NFR-3).
+
+[dependencies]
+rmcp = { version = "3.3.0", features = ["server", "transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+dirs = "6"
+anyhow = "1"

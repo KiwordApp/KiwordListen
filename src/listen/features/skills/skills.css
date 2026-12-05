@@ -1,0 +1,209 @@
+.skill-workspace {
+  height: 100%;
+  min-width: 0;
+  overflow: auto;
+  container-type: inline-size;
+  padding: clamp(16px, 3vw, 40px);
+  color: var(--kw-text-primary);
+}
+.skill-workspace > * {
+  max-width: 1060px;
+  margin-inline: auto;
+}
+.skill-page-heading,
+.skill-sync,
+.skill-nav,
+.skill-prompt-panel header,
+.skill-prompt-panel h4,
+.skill-prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.skill-page-heading,
+.skill-prompt-panel header {
+  justify-content: space-between;
+}
+.skill-page-heading h2,
+.skill-personal-title {
+  font-size: clamp(24px, 3vw, 34px);
+  font-weight: 650;
+  letter-spacing: -0.035em;
+  line-height: 1.25;
+}
+.skill-sync,
+.skill-client,
+.skill-row svg,
+.skill-editor > p {
+  color: var(--kw-text-secondary);
+}
+.skill-sync time,
+.skill-client {
+  font-size: 12px;
+}
+.skill-nav {
+  gap: 4px;
+  border-bottom: 1px solid var(--kw-border);
+  margin-top: 18px;
+}
+.skill-nav button {
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  min-height: 42px;
+}
+.skill-nav button[aria-pressed="true"] {
+  border-bottom-color: currentColor;
+  font-weight: 650;
+}
+.skill-workspace .skill-filters {
+  margin-top: 18px;
+  align-items: center;
+}
+.skill-search {
+  flex: 1 1 180px;
+  min-width: 0;
+  position: relative;
+}
+.skill-search svg {
+  position: absolute;
+  top: 50%;
+  left: 12px;
+  transform: translateY(-50%);
+  color: var(--kw-text-secondary);
+  pointer-events: none;
+}
+.kiword-theme .skill-search input {
+  width: 100%;
+  padding-left: 36px;
+}
+.skill-list {
+  overflow: hidden;
+  border: 1px solid var(--kw-border-strong);
+  border-radius: 12px;
+  background: var(--kw-bg-card);
+}
+.skill-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  text-align: start;
+  padding: 14px 18px;
+  transition: background-color 0.15s ease;
+}
+.skill-row + .skill-row {
+  border-top: 1px solid var(--kw-border);
+}
+.skill-row:hover,
+.skill-row:focus-visible {
+  background: var(--kw-bg-hover);
+}
+.skill-row:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -3px;
+}
+.skill-row-copy {
+  flex: 1;
+  min-width: 0;
+}
+.skill-row-copy strong {
+  font-size: 15px;
+  font-weight: 620;
+}
+.skill-row-copy p {
+  margin-top: 3px;
+  color: var(--kw-text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.skill-client {
+  white-space: nowrap;
+}
+.skill-row-state {
+  font-size: 12px;
+}
+.skill-row-state:empty {
+  display: none;
+}
+.skill-detail,
+.skill-editor {
+  max-width: 800px;
+  margin-top: 20px;
+  overflow-wrap: anywhere;
+}
+.skill-detail h3 {
+  line-height: 1.2;
+}
+.skill-prompt-panel,
+.skill-editor {
+  background: var(--kw-bg-card);
+  border: 1px solid var(--kw-border-strong);
+  border-radius: 12px;
+  padding: clamp(16px, 2vw, 24px);
+}
+.skill-prompt-panel h4 {
+  font-size: 15px;
+  font-weight: 650;
+}
+.skill-prompt-panel pre {
+  max-height: 52vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+  font: inherit;
+  line-height: 1.65;
+  margin-block: 16px;
+}
+.skill-prompt-actions {
+  margin-top: 14px;
+}
+.skill-workspace [role="status"],
+.skill-workspace [role="alert"] {
+  margin-block: 10px;
+  font-size: 13px;
+}
+.skill-personal-title,
+.skill-personal > .skill-list {
+  margin-block: 16px;
+}
+.skill-editor label {
+  font-size: 14px;
+  font-weight: 600;
+}
+.skill-editor :is(input, textarea) {
+  margin-top: 6px;
+  font-weight: 400;
+  line-height: 1.65;
+  color: var(--kw-text-primary);
+  background: var(--kw-bg-input);
+}
+.skill-editor textarea {
+  min-height: clamp(220px, 40vh, 520px);
+}
+@container (max-width:550px) {
+  .skill-sync time {
+    display: none;
+  }
+  .skill-row {
+    padding: 12px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .skill-client {
+    display: none;
+  }
+  .skill-filters .skill-search {
+    flex-basis: 100%;
+  }
+  .skill-filters select {
+    flex: 1;
+    min-width: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skill-row {
+    transition: none;
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "id": "meeting-recap",
+  "version": "1.0.0",
+  "name": "Meeting recap",
+  "description": "Summarize decisions and action items from a meeting.",
+  "category": "meeting",
+  "group": "after",
+  "agents": ["codex", "claude"],
+  "mcp": ["get_meeting_overview", "get_transcript_segment"]
+}

@@ -1,0 +1,295 @@
+// Tauri commands exposing Listen history (FR-11), capture process discovery
+// (FR-1) and the session lifecycle (FR-2/FR-3/FR-9) to the frontend.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
+
+use super::contacts::{ContactEntry, ContactProvider};
+use crate::adapters::meeting_detection::win_monitor::MeetingDetectedEvent;
+use super::processes::{ensure_process_eligible, list_capture_processes, CaptureProcess};
+use super::session::{SessionManager, SessionMode};
+use super::status_overlay::ListenSessionStateEvent;
+use super::storage::{MeetingDetail, MeetingSummary, StorageManager, SummarySection};
+
+#[tauri::command]
+#[specta::specta]
+pub fn list_listen_meetings(
+    storage: State<'_, Arc<StorageManager>>,
+) -> Result<Vec<MeetingSummary>, String> {
+    storage.list_meetings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_listen_meeting(
+    storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64,
+) -> Result<Option<MeetingDetail>, String> {
+    storage.get_meeting(meeting_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn search_listen_meetings(
+    storage: State<'_, Arc<StorageManager>>,
+    query: String,
+) -> Result<Vec<MeetingSummary>, String> {
+    storage.search_meetings(&query).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn delete_listen_meeting(
+    storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64,
+) -> Result<(), String> {
+    storage.delete_meeting(meeting_id).map_err(|e| e.to_string())
+}
+
+/// Set or clear the user scratchpad of a meeting (FR-5): `None` clears it.
+/// Unknown meeting ids surface as an explicit error string.
+#[tauri::command]
+#[specta::specta]
+pub fn update_listen_meeting_scratchpad(
+    storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64,
+    scratchpad: Option<String>,
+) -> Result<(), String> {
+    storage
+        .set_meeting_scratchpad(meeting_id, scratchpad)
+        .map_err(|e| e.to_string())
+}
+
+/// Compare-and-swap summary write (FR-3). Returns false (nothing written)
+/// when the stored summary no longer equals `base`. Empty `sections`
+/// stores NULL; unknown meeting ids are an error.
+#[tauri::command]
+#[specta::specta]
+pub fn update_listen_meeting_summary(
+    storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64,
+    base: Vec<SummarySection>,
+    sections: Vec<SummarySection>,
+) -> Result<bool, String> {
+    storage
+        .set_meeting_summary(meeting_id, &base, &sections)
+        .map_err(|e| e.to_string())
+}
+
+// Speaker directory CRUD (FR-12). The UI never sees the provider type.
+
+#[tauri::command]
+#[specta::specta]
+pub fn list_listen_speakers(
+    provider: State<'_, Arc<dyn ContactProvider>>,
+) -> Result<Vec<ContactEntry>, String> {
+    provider.list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn create_listen_speaker(
+    provider: State<'_, Arc<dyn ContactProvider>>,
+    name: String,
+) -> Result<i64, String> {
+    provider.create(&name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn rename_listen_speaker(
+    provider: State<'_, Arc<dyn ContactProvider>>,
+    speaker_id: i64,
+    name: String,
+) -> Result<(), String> {
+    provider.rename(speaker_id, &name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn delete_listen_speaker(
+    provider: State<'_, Arc<dyn ContactProvider>>,
+    speaker_id: i64,
+) -> Result<(), String> {
+    provider.delete(speaker_id).map_err(|e| e.to_string())
+}
+
+// Capture process discovery (FR-1).
+
+/// Picker scope (FR8): Meeting lists only the conferencing apps a provider
+/// claims; Lecture/Dictation keep the full eligible list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub enum CaptureProcessKind {
+    All,
+    Meeting,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_listen_capture_processes(
+    kind: CaptureProcessKind,
+) -> Result<Vec<CaptureProcess>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut processes = list_capture_processes().map_err(|error| error.to_string())?;
+        if matches!(kind, CaptureProcessKind::Meeting) {
+            processes.retain(|p| crate::adapters::meeting_detection::matches_any_executable(&p.executable_name));
+        }
+        #[cfg(windows)]
+        for process in &mut processes {
+            process.icon_url = super::processes::process_icon(process.process_id);
+        }
+        Ok(processes)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// Meeting auto-detection (FR5): user dismissal of the overlay prompt card.
+// Delegates to the monitor's state machine; a no-op when no matching card
+// is visible.
+
+#[tauri::command]
+#[specta::specta]
+pub fn dismiss_meeting_prompt(app: AppHandle, provider_id: String, process_id: u32) {
+    #[cfg(windows)]
+    crate::adapters::meeting_detection::win_monitor::dismiss(&app, &provider_id, process_id);
+    #[cfg(not(windows))]
+    let _ = (&app, &provider_id, process_id);
+}
+
+/// Snapshot of the visible meeting-start prompt for overlay (re)initialization;
+/// `None` when no card is showing. The one-shot detection events cannot reach
+/// a webview whose listeners are not up yet (startup race, reload).
+#[tauri::command]
+#[specta::specta]
+pub fn get_pending_meeting_prompt() -> Option<MeetingDetectedEvent> {
+    #[cfg(windows)]
+    return crate::adapters::meeting_detection::win_monitor::pending_prompt();
+    #[cfg(not(windows))]
+    return None;
+}
+
+/// FR12: enable/disable automatic meeting detection. Persisted in the
+/// regular settings store; the monitor re-reads it every tick (≤3 s), so
+/// the toggle applies without a restart.
+#[tauri::command]
+#[specta::specta]
+pub fn change_auto_detect_meetings_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = crate::settings::get_settings(&app);
+    settings.auto_detect_meetings = enabled;
+    crate::settings::write_settings(&app, settings);
+
+    // Notify the frontend (settingsStore refreshes on this event).
+    let _ = app.emit(
+        "settings-changed",
+        serde_json::json!({
+            "setting": "auto_detect_meetings",
+            "value": enabled
+        }),
+    );
+
+    Ok(())
+}
+
+// Session lifecycle (FR-2/FR-3/FR-9). The command boundary validates the
+// arguments (mode/PID pairing and current eligibility); state legality is
+// enforced by the state machine in `session.rs`.
+
+#[tauri::command]
+#[specta::specta]
+pub async fn start_listen_session(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+    mode: SessionMode,
+    process_id: Option<u32>,
+) -> Result<(), String> {
+    // FR-2: Meeting/Lecture require a target application. Dictation accepts
+    // an optional one (its loopback track joins the mic). Any provided PID
+    // must still be eligible at the moment capture starts (the picker list
+    // may have gone stale while the user was looking at it).
+    if matches!(mode, SessionMode::Meeting | SessionMode::Lecture)
+        && process_id.is_none()
+    {
+        return Err("this mode requires selecting a target application".to_string());
+    }
+    if let Some(pid) = process_id {
+        ensure_process_eligible(pid).map_err(|e| e.to_string())?;
+    }
+    manager
+        .start(&app, mode, process_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn pause_listen_session(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+) -> Result<(), String> {
+    manager.pause(&app).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn resume_listen_session(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+) -> Result<(), String> {
+    manager.resume(&app).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn stop_listen_session(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+) -> Result<(), String> {
+    manager.stop(&app).await.map_err(|e| e.to_string())
+}
+
+/// Cancel never fails: it tears the session down and discards the buffer
+/// (P6: safe on every exit path).
+#[tauri::command]
+#[specta::specta]
+pub async fn cancel_listen_session(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+) -> Result<(), String> {
+    manager.cancel(&app).await;
+    Ok(())
+}
+
+/// Authoritative session snapshot for UI initialization; afterwards the
+/// `ListenSessionStateEvent` keeps the UI in sync, so no session state is
+/// duplicated in the frontend.
+#[tauri::command]
+#[specta::specta]
+pub fn get_listen_session_state(manager: State<'_, SessionManager>) -> ListenSessionStateEvent {
+    let mic_gate = manager.mic_gate_state();
+    let (overlay_visible, capture_source, mic_unavailable) = manager.overlay_details();
+    ListenSessionStateEvent {
+        overlay_visible,
+        mic_unavailable,
+        capture_source,
+        state: manager.state(),
+        mode: manager.mode(),
+        mic_gated: mic_gate.map(|(gated, _)| gated),
+        mic_auto_suspended: mic_gate.filter(|(gated, _)| *gated).map(|(_, auto)| auto),
+    }
+}
+
+/// Manual mic-gate toggle (the status overlay badge click): `true` drops the
+/// mic track from the mix, `false` resumes it. Only valid while a mixed
+/// (Meeting) session is live.
+#[tauri::command]
+#[specta::specta]
+pub fn set_listen_mic_gate(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+    gated: bool,
+) -> Result<(), String> {
+    manager.set_mic_gate(&app, gated).map_err(|e| e.to_string())
+}

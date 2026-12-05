@@ -1,0 +1,43 @@
+name: Skill catalog
+
+on:
+  pull_request:
+    paths: ['skill-catalog/**', '.github/workflows/skill-catalog.yml']
+  push:
+    paths: ['skill-catalog/**', '.github/workflows/skill-catalog.yml']
+    tags: ['skills-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python skill-catalog/test_build.py
+      - if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python skill-catalog/check_versions.py "$BASE_SHA"
+      - run: python skill-catalog/build.py --repository "$GITHUB_REPOSITORY" --tag "${GITHUB_REF_NAME}" --output "$RUNNER_TEMP/skill-catalog"
+  publish:
+    if: startsWith(github.ref, 'refs/tags/skills-v')
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python skill-catalog/build.py --repository "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --output "$RUNNER_TEMP/skill-catalog"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/skill-catalog/* --title "Skill catalog $GITHUB_REF_NAME" --notes "Kiword Skill catalog release." --latest=false
