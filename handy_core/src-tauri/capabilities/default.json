@@ -8,7 +8,7 @@
     "opener:default",
     "store:default",
     "updater:default",
-    "process:default",
+    "process:allow-restart",
     "dialog:default",
     "global-shortcut:allow-is-registered",
     "global-shortcut:allow-register",

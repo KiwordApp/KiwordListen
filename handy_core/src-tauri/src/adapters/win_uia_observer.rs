@@ -312,6 +312,9 @@ fn emit_roster_transitions(
 ) -> usize {
     let roster = unsafe { scan_tile_roster(&reg.automation, &reg.element) };
     let Ok(roster) = roster else {
+        // The bound window is gone: close the spans its tiles left open.
+        let now_ms = t0.elapsed().as_millis() as u64;
+        send_tile_events(tx, close_open_spans(prev_open, now_ms));
         return 0;
     };
     // Steady-state breadcrumb: without this, "no speaker names" reports
@@ -332,14 +335,7 @@ fn emit_roster_transitions(
         log::debug!("UIA roster poll: {listed}");
     }
     let now_ms = t0.elapsed().as_millis() as u64;
-    for event in roster_transitions(&roster, prev_open, now_ms) {
-        log::info!(
-            "UIA tile event: {} {}",
-            event.speaker_name,
-            if event.is_speaking { "unmuted" } else { "muted or left" }
-        );
-        let _ = tx.blocking_send(event);
-    }
+    send_tile_events(tx, roster_transitions(&roster, prev_open, now_ms));
     roster.len()
 }
 
@@ -357,6 +353,11 @@ fn emit_roster_transitions(
 /// attribution. Close events (muted, or tile left) use the poll time —
 /// trailing silence wrongly attributed is far less harmful than clipping
 /// the span start.
+///
+/// A muted self tile on first sight emits a zero-length "stopped" event: it
+/// opens no span but names the local user, which the near/far side rule and
+/// the auto mic gate both start from — a session that begins muted would
+/// otherwise record the mic until the first unmute.
 fn roster_transitions(
     roster: &[(String, bool, bool)],
     prev_open: &mut HashMap<String, (bool, bool)>,
@@ -372,6 +373,12 @@ fn roster_transitions(
                 speaker_name: name.clone(),
                 is_speaking: true,
                 is_self: *is_self,
+            }),
+            None if *is_self => events.push(SpeakerEvent {
+                timestamp_ms: now_ms,
+                speaker_name: name.clone(),
+                is_speaking: false,
+                is_self: true,
             }),
             Some(&(false, _)) if *open => events.push(SpeakerEvent {
                 timestamp_ms: started_at,
@@ -401,6 +408,35 @@ fn roster_transitions(
     }
     prev_open.retain(|name, _| roster.iter().any(|(known, _, _)| known == name));
     events
+}
+
+/// Close every span still open in `prev_open` at `now_ms` and reset the
+/// baseline, as if every tile left at once. For when the bound window's
+/// tiles stop being observable — the window vanished (its scans fail) or
+/// observation re-binds to another window: their mute/leave transitions
+/// will never be seen, so the spans would otherwise stay open until the
+/// session ends and win every later segment.
+fn close_open_spans(
+    prev_open: &mut HashMap<String, (bool, bool)>,
+    now_ms: u64,
+) -> Vec<SpeakerEvent> {
+    roster_transitions(&[], prev_open, now_ms)
+}
+
+/// Log and forward tile events to the session.
+fn send_tile_events(tx: &mpsc::Sender<SpeakerEvent>, events: Vec<SpeakerEvent>) {
+    for event in events {
+        log::info!(
+            "UIA tile event: {} {}",
+            event.speaker_name,
+            if event.is_speaking {
+                "unmuted"
+            } else {
+                "muted or left"
+            }
+        );
+        let _ = tx.blocking_send(event);
+    }
 }
 
 /// Registration state kept alive for the whole observe session so the
@@ -467,8 +503,10 @@ unsafe fn observe_worker(
                                 log::info!("UIA re-bound observation to the meeting window");
                                 unregister_observation(&reg);
                                 reg = new_reg;
-                                // Fresh window: seed a new tile baseline.
-                                prev_open.clear();
+                                // Fresh window: close what the old one left
+                                // open, then seed a new tile baseline.
+                                let now_ms = t0.elapsed().as_millis() as u64;
+                                send_tile_events(&tx, close_open_spans(&mut prev_open, now_ms));
                             }
                             Err(e) => log::warn!("UIA window re-bind failed: {e:#}"),
                         }
@@ -883,6 +921,29 @@ mod tests {
     }
 
     #[test]
+    fn muted_self_first_sighting_names_the_local_user() {
+        // A muted self tile opens no span, but its first sighting must still
+        // name the local user: the near/far side rule and the auto mic gate
+        // both start from "who is me", and a session that begins muted would
+        // otherwise record the mic until the first unmute.
+        let mut prev = HashMap::new();
+        let roster = vec![
+            ("Kevin".to_string(), false, true),
+            ("Jazz".to_string(), false, false),
+        ];
+        let events = roster_transitions(&roster, &mut prev, 5_000);
+        assert_eq!(
+            events,
+            vec![SpeakerEvent {
+                is_self: true,
+                ..event("Kevin", false, 5_000)
+            }]
+        );
+        // The steady muted state stays quiet.
+        assert!(roster_transitions(&roster, &mut prev, 7_000).is_empty());
+    }
+
+    #[test]
     fn muted_to_open_opens_backdated_span() {
         let mut prev = HashMap::from([("Moon".to_string(), (false, false))]);
         let events = roster_transitions(&roster(&[("Moon", true)]), &mut prev, 10_000);
@@ -919,6 +980,53 @@ mod tests {
         let mut prev = HashMap::from([("Moon".to_string(), (false, false))]);
         let events = roster_transitions(&roster(&[("Moon", true)]), &mut prev, 1_000);
         assert_eq!(events, vec![event("Moon", true, 0)]);
+    }
+
+    #[test]
+    fn lost_window_closes_every_open_span_at_poll_time() {
+        // Meeting #11: the meeting window vanished with two remote mics
+        // open; their spans dangled until the session ended and won every
+        // later segment.
+        let mut prev = HashMap::from([
+            ("CN TJ".to_string(), (true, false)),
+            ("David".to_string(), (true, false)),
+            ("Jazz".to_string(), (false, false)),
+            ("Kevin".to_string(), (true, true)),
+        ]);
+        let mut events = close_open_spans(&mut prev, 20_000);
+        events.sort_by(|a, b| a.speaker_name.cmp(&b.speaker_name));
+        assert_eq!(
+            events,
+            vec![
+                event("CN TJ", false, 20_000),
+                event("David", false, 20_000),
+                SpeakerEvent {
+                    is_self: true,
+                    ..event("Kevin", false, 20_000)
+                },
+            ]
+        );
+        assert!(prev.is_empty());
+    }
+
+    #[test]
+    fn rebound_window_starts_fresh_spans() {
+        // Kevin's tile reappears open on the new window: his span restarts
+        // there, while CN TJ, absent from it, stays closed.
+        let mut prev = HashMap::new();
+        roster_transitions(
+            &roster(&[("CN TJ", true), ("Kevin", true)]),
+            &mut prev,
+            10_000,
+        );
+        let mut closed = close_open_spans(&mut prev, 20_000);
+        closed.sort_by(|a, b| a.speaker_name.cmp(&b.speaker_name));
+        assert_eq!(
+            closed,
+            vec![event("CN TJ", false, 20_000), event("Kevin", false, 20_000)]
+        );
+        let events = roster_transitions(&roster(&[("Kevin", true)]), &mut prev, 30_000);
+        assert_eq!(events, vec![event("Kevin", true, 30_000 - ROSTER_POLL_MS)]);
     }
 
     #[test]

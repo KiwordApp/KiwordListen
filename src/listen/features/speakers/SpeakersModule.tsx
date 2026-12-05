@@ -159,6 +159,7 @@ export function SpeakersModule() {
 
       <Modal
         isOpen={editing}
+        label={t(dialog?.kind === "rename" ? "listen.speakers.rename" : "listen.speakers.add")}
         onClose={() => setDialog(null)}
         className="w-full max-w-md"
       >
@@ -210,6 +211,7 @@ export function SpeakersModule() {
 
       <Modal
         isOpen={dialog?.kind === "delete"}
+        label={t("listen.speakers.deleteConfirmTitle")}
         onClose={() => setDialog(null)}
         className="w-full max-w-md"
       >

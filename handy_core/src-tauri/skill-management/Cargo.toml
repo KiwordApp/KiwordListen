@@ -1,0 +1,20 @@
+[package]
+name = "listen-skill-management"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+specta = { version = "=2.0.0-rc.22", features = ["derive"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+url = "2"
+reqwest = { version = "0.12", features = ["stream"] }
+tokio = { version = "1", features = ["sync"] }
+tempfile = "3"
+zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros","rt-multi-thread"] }

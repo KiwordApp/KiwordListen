@@ -1,12 +1,12 @@
-import { useState, type ReactNode } from "react";
+import { SkillLibrary } from "@listen/features/skills/SkillLibrary";
+import { warmSkillCatalog } from "@listen/features/skills/skillCatalogStore";
+import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   BookUser,
   History,
   Mic,
-  Presentation,
   Settings,
-  Users,
   type LucideIcon,
 } from "lucide-react";
 import { SECTIONS_CONFIG, type SidebarSection } from "@/components/Sidebar";
@@ -27,9 +27,8 @@ import { cn } from "./utils/cn";
 // not separate OS windows.
 export type ListenModule =
   | "meeting"
-  | "lecture"
-  | "dictation"
   | "history"
+  | "skills"
   | "speakers"
   | "settings";
 
@@ -38,11 +37,10 @@ const NAV_ITEMS: ReadonlyArray<{
   icon: LucideIcon;
   labelKey: string;
 }> = [
-  { id: "meeting", icon: Users, labelKey: "listen.app.nav.meeting" },
-  { id: "lecture", icon: Presentation, labelKey: "listen.app.nav.lecture" },
-  { id: "dictation", icon: Mic, labelKey: "listen.app.nav.dictation" },
+  { id: "meeting", icon: Mic, labelKey: "listen.app.nav.dictation" },
   { id: "history", icon: History, labelKey: "listen.app.nav.history" },
   { id: "speakers", icon: BookUser, labelKey: "listen.app.nav.speakers" },
+  { id: "skills", icon: BookUser, labelKey: "listen.skills.title" },
   { id: "settings", icon: Settings, labelKey: "listen.app.nav.settings" },
 ];
 
@@ -88,7 +86,7 @@ function KiwordSettingsNav({
             className={cn(
               "shrink-0 justify-start gap-2 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
               activeSection === sectionId &&
-                "bg-kw-bg-hover text-kw-text-primary",
+                "bg-kw-bg-hover text-kw-primary-600 font-semibold",
             )}
           >
             <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -102,6 +100,7 @@ function KiwordSettingsNav({
 
 export function ListenApp({ renderSettingsContent }: ListenAppProps) {
   const { t } = useTranslation();
+  useEffect(() => { void warmSkillCatalog(); }, []);
   const [active, setActive] = useState<ListenModule>("meeting");
   const [settingsSection, setSettingsSection] =
     useState<SidebarSection>("general");
@@ -123,7 +122,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             onClick={() => setActive(id)}
             className={cn(
               "w-full justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
-              active === id && "bg-kw-bg-hover text-kw-text-primary",
+              active === id && "bg-kw-bg-hover text-kw-primary-600 font-semibold",
             )}
           >
             <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -146,26 +145,19 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
               {renderSettingsContent?.(settingsSection)}
             </div>
           </div>
-        ) : active === "meeting" ? (
+        ) : active === "skills" ? <SkillLibrary /> : active === "meeting" ? (
           // A completed session routes to History (design §State Model).
           <MeetingModule
-            initialMode={active}
             onSessionComplete={() => setActive("history")}
+            onOpenModelSettings={() => {
+              setSettingsSection("models");
+              setActive("settings");
+            }}
           />
         ) : active === "history" ? (
           <HistoryModule />
         ) : active === "speakers" ? (
           <SpeakersModule />
-        ) : active === "lecture" || active === "dictation" ? (
-          // Lecture and dictation share the meeting module; they only differ
-          // by which capture tracks are enabled (design §Capture Modes)
-          // and the default speaker (Unknown Speaker instead of UIA).
-          // The mode picker inside MeetingModule lets users switch between
-          // any of the three pre-session modes regardless of nav entry.
-          <MeetingModule
-            initialMode={active}
-            onSessionComplete={() => setActive("history")}
-          />
         ) : null}
       </main>
     </div>

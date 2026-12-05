@@ -1,6 +1,6 @@
 [package]
 name = "handy"
-version = "0.9.6"
+version = "0.1.0"
 description = "Listen"
 authors = ["Kiword"]
 edition = "2021"
@@ -50,6 +50,8 @@ tauri-plugin-fs = "2.4.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rdev = { git = "https://github.com/rustdesk-org/rdev" }
+toml = "0.9"
+listen-skill-management = { path = "skill-management" }
 cpal = "0.16.0"
 rtrb = "0.4.0"
 anyhow = "1.0.95"
@@ -81,6 +83,9 @@ sha2 = "0.10"
 # transcribe-rs is now ONNX-only (Parakeet, Moonshine, SenseVoice, GigaAM,
 # Canary, Cohere). Per-platform backend features are added in the target tables.
 transcribe-rs = { version = "0.3.8", features = ["onnx"] }
+# Speaker embeddings (listen speaker attribution). Pinned to the exact
+# version transcribe-rs pulls in so the tree carries a single ort/ort-sys.
+ort = "=2.0.0-rc.12"
 transcribe-cpp = { version = "0.2.3", default-features = false }
 handy-keys = "0.3.4"
 ferrous-opencc = "0.2.3"
@@ -116,6 +121,10 @@ webview2-com = "0.38"
 # with proper runtime CPU dispatch. Base `transcribe-rs` (features = ["onnx"])
 # is inherited here, so Parakeet/Moonshine/etc. still run on CPU.
 windows = { version = "0.61.3", features = [
+  "ApplicationModel",
+  "Win32_Storage_Packaging_Appx",
+  "Storage_FileProperties",
+  "Storage_Streams",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
   "Win32_Security",
@@ -137,6 +146,7 @@ windows = { version = "0.61.3", features = [
 # code referencing the `windows_core` crate by name.
 windows-core = "0.61.2"
 winreg = "0.55"
+base64 = "0.22"
 
 # Whisper backend per Windows arch. x86_64 ships the Vulkan GPU backend and
 # keeps the dynamic-backends posture (loadable per-ISA CPU modules + Vulkan),

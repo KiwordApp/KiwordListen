@@ -17,6 +17,8 @@ pub struct CaptureProcess {
     pub process_id: u32,
     pub executable_name: String,
     pub window_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
 }
 
 /// A raw candidate gathered from one top-level window, before filtering.
@@ -54,6 +56,7 @@ pub(crate) fn filter_eligible(candidates: Vec<RawWindow>, own_pid: u32) -> Vec<C
         out.push(CaptureProcess {
             process_id: candidate.process_id,
             executable_name: executable_name.to_string(),
+            icon_url: None,
             window_title: title.to_string(),
         });
     }
@@ -186,6 +189,62 @@ mod win_impl {
     /// Base file name of the process's executable, or `None` when the
     /// process cannot be opened (it may have exited) or queried.
     fn process_image_name(pid: u32) -> Option<String> {
+        let path = process_image_path(pid)?;
+        std::path::Path::new(&path).file_name()?.to_str().map(str::to_owned)
+    }
+
+    pub(crate) fn process_icon(pid: u32) -> Option<String> {
+        packaged_icon(pid).or_else(|| executable_thumbnail(pid))
+    }
+
+    // Packaged desktop apps can register a shell logo independently of
+    // their executable thumbnail. Resolve the identity from the actual PID.
+    fn packaged_icon(pid: u32) -> Option<String> {
+        use windows::ApplicationModel::AppInfo;
+        use windows::Foundation::Size;
+        use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut id = [0u16; 256];
+        let mut len = id.len() as u32;
+        let result = unsafe { GetApplicationUserModelId(handle, &mut len, Some(PWSTR(id.as_mut_ptr()))) };
+        unsafe { let _ = CloseHandle(handle); }
+        result.ok().ok()?;
+        let id = windows::core::HSTRING::from_wide(id.get(..(len as usize).checked_sub(1)?)?);
+        let display = AppInfo::GetFromAppUserModelId(&id).ok()?.DisplayInfo().ok()?;
+        let logo = display.GetLogo(Size { Width: 48.0, Height: 48.0 }).ok()?;
+        let stream = logo.OpenReadAsync().ok()?.get().ok()?;
+        icon_data(stream.GetInputStreamAt(0).ok()?, stream.Size().ok()?)
+    }
+
+    fn executable_thumbnail(pid: u32) -> Option<String> {
+        use windows::Storage::{FileProperties::ThumbnailMode, StorageFile};
+        let path = process_image_path(pid)?;
+        let file = StorageFile::GetFileFromPathAsync(&path.into()).ok()?.get().ok()?;
+        let thumb = file.GetThumbnailAsyncOverloadDefaultOptions(ThumbnailMode::SingleItem, 32).ok()?.get().ok()?;
+        icon_data(thumb.GetInputStreamAt(0).ok()?, thumb.Size().ok()?)
+    }
+
+    fn icon_data(stream: windows::Storage::Streams::IInputStream, size: u64) -> Option<String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use windows::Storage::Streams::DataReader;
+        let size = u32::try_from(size).ok()?;
+        if size == 0 || size > 512 * 1024 { return None; }
+        let reader = DataReader::CreateDataReader(&stream).ok()?;
+        if reader.LoadAsync(size).ok()?.get().ok()? != size { return None; }
+        let mut bytes = vec![0; size as usize];
+        reader.ReadBytes(&mut bytes).ok()?;
+        // Some shell providers return an empty or generic MIME type.
+        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
+            else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { "image/jpeg" }
+            else if bytes.starts_with(b"BM") { "image/bmp" }
+            else if bytes.starts_with(&[0, 0, 1, 0]) { "image/x-icon" }
+            else if bytes.starts_with(b"GIF8") { "image/gif" }
+            else { return None; };
+        Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+    }
+
+    fn process_image_path(pid: u32) -> Option<String> {
         let handle =
             unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
         let mut buf = [0u16; MAX_IMAGE_PATH_CHARS];
@@ -201,17 +260,12 @@ mod win_impl {
         unsafe { let _ = CloseHandle(handle); };
         queried.ok()?;
         let full = String::from_utf16_lossy(&buf[..(len as usize).min(MAX_IMAGE_PATH_CHARS)]);
-        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
-        if base.is_empty() {
-            None
-        } else {
-            Some(base.to_string())
-        }
+        Some(full)
     }
 }
 
 #[cfg(windows)]
-pub(crate) use win_impl::{enumerate_windows, resolve_executable_names};
+pub(crate) use win_impl::{enumerate_windows, resolve_executable_names, process_icon};
 
 #[cfg(test)]
 mod tests {

@@ -8,8 +8,8 @@ pub struct CliArgs {
     #[arg(long)]
     pub start_hidden: bool,
 
-    /// Disable the system tray icon
-    #[arg(long)]
+    /// Legacy flag accepted for compatibility; Listen always provides a tray.
+    #[arg(long, hide = true)]
     pub no_tray: bool,
 
     /// Toggle transcription on/off (sent to running instance)

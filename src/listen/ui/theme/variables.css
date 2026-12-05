@@ -91,10 +91,13 @@
     --kw-border-strong: rgba(0, 0, 0, 0.12);
 
     /* Input 输入控件背景 */
+    --kw-native-scheme: light;
     --kw-bg-input: #ffffff;
 
     /* Semantic Colors 语义色（浅色） */
     --kw-bg-page: #f9f9ff;
+    --kw-icon-light-backing: transparent;
+    --kw-icon-dark-backing: #343438;
     --kw-bg-card: #ffffff; /* 与 bg-page 区分的纯净卡片底色 */
     --kw-text-primary: var(--kw-color-gray-900);
     --kw-text-secondary: var(--kw-color-gray-600);
@@ -136,7 +139,10 @@
   [data-theme="dark"] .kiword-theme {
     /* 背景层级：从深到浅的冷灰 */
     --kw-bg-page: #09090b;
+    --kw-icon-light-backing: #eeeef0;
+    --kw-icon-dark-backing: transparent;
     --kw-bg-card: #18181b;
+    --kw-native-scheme: dark;
     --kw-bg-input: #27272a;
     /* 文本层级：高对比度三级 */
     --kw-text-primary: #fafafa;
@@ -156,8 +162,11 @@
     :root:not(.light) .kiword-theme,
     .kiword-theme:not(.light) {
       --kw-bg-page: #09090b;
+      --kw-icon-light-backing: #eeeef0;
+      --kw-icon-dark-backing: transparent;
       --kw-bg-card: #18181b;
-      --kw-bg-input: #27272a;
+      --kw-native-scheme: dark;
+    --kw-bg-input: #27272a;
       --kw-text-primary: #fafafa;
       --kw-text-secondary: #a1a1aa;
       --kw-text-muted: #71717a;
@@ -175,7 +184,10 @@
   .kiword-theme.light,
   :root[data-theme="light"] .kiword-theme {
     --kw-bg-page: var(--kw-color-gray-50);
+    --kw-icon-light-backing: transparent;
+    --kw-icon-dark-backing: #343438;
     --kw-bg-card: #fdfcfb;
+    --kw-native-scheme: light;
     --kw-bg-input: #ffffff;
     --kw-text-primary: var(--kw-color-gray-900);
     --kw-text-secondary: var(--kw-color-gray-600);
@@ -286,3 +298,18 @@
     border-color: var(--kw-color-primary-500) !important;
   }
 }
+
+.kiword-theme .skill-filters :is(input, select) {
+  color-scheme: var(--kw-native-scheme);
+  background-color: var(--kw-bg-input);
+  color: var(--kw-text-primary);
+  border: 1px solid var(--kw-border-strong);
+  border-radius: .5rem;
+  padding: .4rem .65rem;
+}
+.kiword-theme .skill-filters option {
+  color: var(--kw-text-primary);
+  background-color: var(--kw-bg-input);
+}
+.kiword-theme .skill-filters input::placeholder { color: var(--kw-text-secondary); }
+.kiword-theme .skill-filters :focus-visible { outline: 2px solid var(--kw-color-info); outline-offset: 2px; }

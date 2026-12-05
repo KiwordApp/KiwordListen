@@ -619,13 +619,6 @@ pub fn set_tray_visibility(app: &AppHandle, visible: bool) {
 /// relaunch brings the icon back without a full quit.
 #[cfg(target_os = "macos")]
 pub fn recreate_tray_icon(app: &AppHandle) {
-    let no_tray = app
-        .try_state::<crate::cli::CliArgs>()
-        .map(|args| args.no_tray)
-        .unwrap_or(false);
-    if no_tray || !settings::get_settings(app).show_tray_icon {
-        return;
-    }
     let Some(tray) = app.try_state::<TrayIcon>() else {
         return;
     };

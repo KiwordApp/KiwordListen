@@ -325,6 +325,19 @@ pub enum VadBackend {
     Earshot,
 }
 
+/// Speaker-attribution grey release (design D10). `off` keeps UIA attribution
+/// (plus the near-end voiced threshold); `shadow` computes and records the
+/// cluster result alongside UIA without changing any label; `on` enables the
+/// full speaker-attribution behaviour. The first version ships `shadow`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerAttributionMode {
+    Off,
+    #[default]
+    Shadow,
+    On,
+}
+
 #[derive(Clone, Serialize, Deserialize, Type)]
 #[serde(transparent)]
 pub(crate) struct SecretMap(HashMap<String, String>);
@@ -519,6 +532,10 @@ pub struct AppSettings {
     /// the Meeting picker filter is independent and always applies.
     #[serde(default = "default_auto_detect_meetings")]
     pub auto_detect_meetings: bool,
+    /// FR: speaker-attribution grey release (design D10). `shadow` (default)
+    /// only records the cluster result alongside UIA; `on` applies it.
+    #[serde(default = "default_speaker_attribution_mode")]
+    pub speaker_attribution_mode: SpeakerAttributionMode,
 }
 
 fn default_model() -> String {
@@ -541,6 +558,10 @@ fn default_always_on_microphone() -> bool {
 
 fn default_auto_detect_meetings() -> bool {
     true
+}
+
+fn default_speaker_attribution_mode() -> SpeakerAttributionMode {
+    SpeakerAttributionMode::Shadow
 }
 
 fn default_translate_to_english() -> bool {
@@ -980,6 +1001,7 @@ pub fn get_default_settings() -> AppSettings {
         vad_backend: VadBackend::default(),
         overlay_style: default_overlay_style(),
         auto_detect_meetings: default_auto_detect_meetings(),
+        speaker_attribution_mode: default_speaker_attribution_mode(),
     }
 }
 

@@ -12,6 +12,7 @@
 # tauri.conf.json on Linux.
 /transcribe-libs/
 
-# Staged by scripts/sync-mcp-server.ts: kiword-mcp-server sidecar copies
-# named for Tauri's externalBin bundling (kiword-mcp-server-<triple>.exe).
+# Staged by scripts/sync-mcp-server.ts: kiword-listen-mcp-server sidecar
+# copies named for Tauri's externalBin bundling
+# (kiword-listen-mcp-server-<triple>.exe).
 /binaries/

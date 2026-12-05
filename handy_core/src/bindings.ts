@@ -1008,9 +1008,61 @@ async deleteListenSpeaker(speakerId: number) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async readListenSkillPrompt(id: string, version: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_listen_skill_prompt", { id, version }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listenSkillSnapshot() : Promise<Result<SkillSnapshot, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_skill_snapshot") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async refreshListenSkills() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("refresh_listen_skills") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async manageListenSkill(id: string, action: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("manage_listen_skill", { id, action }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async openListenSkillAgent(agent: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("open_listen_skill_agent", { agent }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async connectListenClaudeDesktop() : Promise<Result<ClaudeConnectResult, ClaudeConnectError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("connect_listen_claude_desktop") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One-click disconnect for Claude Desktop: removes the kiword-listen entry
+ * from claude_desktop_config.json, leaving every other MCP server intact.
+ */
+async disconnectListenClaudeDesktop() : Promise<Result<ClaudeDisconnectResult, ClaudeConnectError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("disconnect_listen_claude_desktop") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1025,6 +1077,46 @@ async connectListenClaudeDesktop() : Promise<Result<ClaudeConnectResult, ClaudeC
 async restartListenClaudeDesktop() : Promise<Result<ClaudeRestartResult, ClaudeRestartError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("restart_listen_claude_desktop") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One-click connect for Claude Code: registers the kiword-listen MCP server
+ * at user scope via `claude mcp add` so the standalone server binary is
+ * launched by Claude Code on demand over stdio.
+ */
+async connectListenClaudeCode() : Promise<Result<ClaudeCodeConnectResult, ClaudeCodeError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("connect_listen_claude_code") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One-click disconnect for Claude Code: unregisters the kiword-listen MCP
+ * server at user scope via `claude mcp remove`. Not being registered is a
+ * no-op success, so the action is always safe to press (design D4).
+ */
+async disconnectListenClaudeCode() : Promise<Result<ClaudeCodeDisconnectResult, ClaudeCodeError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("disconnect_listen_claude_code") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Per-client MCP connection status snapshot for the settings UI (design D3,
+ * FR-16): each supported client reports whether the kiword-listen entry is
+ * registered, so the UI can render the correct action (connect vs
+ * disconnect).
+ */
+async getMcpStatus() : Promise<Result<McpStatusSnapshot, ClaudeConnectError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_mcp_status") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1111,8 +1203,24 @@ async setListenMicGate(gated: boolean) : Promise<Result<null, string>> {
 async setListenStatusOverlayExpanded(expanded: boolean) : Promise<void> {
     await TAURI_INVOKE("set_listen_status_overlay_expanded", { expanded });
 },
+async setListenStatusOverlayVisible(visible: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_listen_status_overlay_visible", { visible }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async dismissMeetingPrompt(providerId: string, processId: number) : Promise<void> {
     await TAURI_INVOKE("dismiss_meeting_prompt", { providerId, processId });
+},
+/**
+ * Snapshot of the visible meeting-start prompt for overlay (re)initialization;
+ * `None` when no card is showing. The one-shot detection events cannot reach
+ * a webview whose listeners are not up yet (startup race, reload).
+ */
+async getPendingMeetingPrompt() : Promise<MeetingDetectedEvent | null> {
+    return await TAURI_INVOKE("get_pending_meeting_prompt");
 },
 /**
  * FR12: enable/disable automatic meeting detection. Persisted in the
@@ -1138,6 +1246,7 @@ listenLoopbackSilentEvent: ListenLoopbackSilentEvent,
 listenMicGateEvent: ListenMicGateEvent,
 listenSessionStateEvent: ListenSessionStateEvent,
 listenSpeakerActiveEvent: ListenSpeakerActiveEvent,
+listenSpeakerAttributionEvent: ListenSpeakerAttributionEvent,
 listenTranscriptEvent: ListenTranscriptEvent,
 listenTranscriptFailed: ListenTranscriptFailed,
 meetingDetectedEvent: MeetingDetectedEvent,
@@ -1151,6 +1260,7 @@ listenLoopbackSilentEvent: "listen-loopback-silent-event",
 listenMicGateEvent: "listen-mic-gate-event",
 listenSessionStateEvent: "listen-session-state-event",
 listenSpeakerActiveEvent: "listen-speaker-active-event",
+listenSpeakerAttributionEvent: "listen-speaker-attribution-event",
 listenTranscriptEvent: "listen-transcript-event",
 listenTranscriptFailed: "listen-transcript-failed",
 meetingDetectedEvent: "meeting-detected-event",
@@ -1243,21 +1353,74 @@ overlay_style?: OverlayStyle;
  * overlay. Off stops the monitor entirely (no prompts, no end hints);
  * the Meeting picker filter is independent and always applies.
  */
-auto_detect_meetings?: boolean }
+auto_detect_meetings?: boolean; 
+/**
+ * FR: speaker-attribution grey release (design D10). `shadow` (default)
+ * only records the cluster result alongside UIA; `on` applies it.
+ */
+speaker_attribution_mode?: SpeakerAttributionMode }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
 export type AvailableAccelerators = { transcribe: string[]; ort: string[]; gpu_devices: GpuDeviceOption[] }
 export type BindingResponse = { success: boolean; binding: ShortcutBinding | null; error: string | null }
+export type Cache = { release: number; etag: string | null; checked: number; catalog: Catalog }
 /**
  * One eligible capture target (FR-1): a visible application window the
  * user can pick as the Meeting loopback source.
  */
-export type CaptureProcess = { process_id: number; executable_name: string; window_title: string }
+export type CaptureProcess = { process_id: number; executable_name: string; window_title: string; icon_url?: string | null }
 /**
  * Picker scope (FR8): Meeting lists only the conferencing apps a provider
  * claims; Lecture/Dictation keep the full eligible list.
  */
 export type CaptureProcessKind = "All" | "Meeting"
+export type Catalog = { schemaVersion: number; categories: string[]; skills: Skill[] }
+/**
+ * Success metadata of the Claude Code connect command.
+ */
+export type ClaudeCodeConnectResult = { 
+/**
+ * CLI scope the entry is registered in (always "user").
+ */
+scope: string; 
+/**
+ * Absolute path of the MCP server executable passed to `mcp add`.
+ */
+serverExePath: string; 
+/**
+ * Absolute listen.db path passed to the MCP server via --db.
+ */
+dbPath: string }
+/**
+ * Success metadata of the Claude Code disconnect command.
+ */
+export type ClaudeCodeDisconnectResult = { 
+/**
+ * CLI scope the entry was removed from (always "user").
+ */
+scope: string }
+/**
+ * Failure kinds of the Claude Code flows. kiword never writes Claude Code's
+ * config itself, so no variant leaves a half-written file behind.
+ */
+export type ClaudeCodeError = 
+/**
+ * The sibling MCP server binary is missing (incomplete install).
+ */
+{ kind: "missingServerExecutable"; detail: { exe_path: string } } | 
+/**
+ * The `claude` CLI is not on PATH. `manual_command` carries the exact
+ * registration command for copy-paste guidance (design D2).
+ */
+{ kind: "cliUnavailable"; detail: { manual_command: string } } | 
+/**
+ * The CLI ran but failed in an unexpected way.
+ */
+{ kind: "cliFailed"; detail: { operation: string; message: string } } | 
+/**
+ * Environment failures with no better category.
+ */
+{ kind: "unexpected"; detail: { message: string } }
 /**
  * Failure kinds the UI maps to localized recovery guidance (FR-16). No
  * variant is returned after the config file has been modified.
@@ -1299,6 +1462,14 @@ serverExePath: string;
  */
 dbPath: string }
 /**
+ * Success metadata of the Claude Desktop disconnect command.
+ */
+export type ClaudeDisconnectResult = { 
+/**
+ * Absolute path of claude_desktop_config.json the entry was removed from.
+ */
+configPath: string }
+/**
  * Failure kinds of the restart flow. Nothing is relaunched on `KillFailed`.
  */
 export type ClaudeRestartError = 
@@ -1327,6 +1498,12 @@ killed: boolean;
  * Whether Claude Desktop was (re)launched afterwards.
  */
 launched: boolean }
+export type Clients = { codex_cli: boolean; codex_desktop: boolean; claude_desktop: boolean; 
+/**
+ * Claude Code CLI (`claude` on PATH), the registration channel for the
+ * user-scope MCP entry and the `~/.claude/skills` install target.
+ */
+claude_code: boolean }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 /**
  * One directory entry as seen by the UI.
@@ -1359,9 +1536,10 @@ key_down: number; key_up: number; flags_changed: number; mouse: number; duration
 export type KeyboardImplementation = "tauri" | "handy_keys"
 export type LLMPrompt = { id: string; name: string; prompt: string }
 /**
- * Broadcast when the meeting app is audibly playing but its loopback track
- * stays digitally silent (Teams call audio): the other participants are not
- * being transcribed.
+ * Broadcast when the meeting app is audibly playing but every capture path
+ * failed: process loopback stayed digitally silent and the device-loopback
+ * fallback could not be activated, so the other participants are not being
+ * transcribed.
  */
 export type ListenLoopbackSilentEvent = { process_id: number }
 /**
@@ -1383,7 +1561,7 @@ auto_suspended: boolean }
  * Session state broadcast to the status overlay webview and the main
  * window; mirrors the shape of upstream `StreamPhaseEvent`.
  */
-export type ListenSessionStateEvent = { state: SessionState; mode?: SessionMode | null; 
+export type ListenSessionStateEvent = { overlay_visible: boolean; mic_unavailable: boolean; capture_source: CaptureProcess | null; state: SessionState; mode?: SessionMode | null; 
 /**
  * Mic gate of a mixed (Meeting) session: `Some(true)` while mic audio
  * is dropped from the mix (auto or manual), `Some(false)` while the
@@ -1402,10 +1580,29 @@ mic_auto_suspended?: boolean | null }
  */
 export type ListenSpeakerActiveEvent = { 
 /**
- * Currently unmuted participant (newest unmute wins); `None` when
- * nobody is speaking — the UI hides the label.
+ * Live talker under the same rules as the persisted attribution (see
+ * `speaker::live_speaker`); `None` when nobody is backed — the UI hides
+ * the label.
  */
 speaker?: string | null }
+/**
+ * Speaker-attribution availability broadcast (spec 运行模式与自动退回). Sent
+ * on a change only, so the UI can show one notice while audio-based
+ * attribution is off and hide it once it recovers. Attribution falls back
+ * to the `off` behaviour while the bundled model is missing or fails its
+ * self-check (`active: false`, reason `"model_unavailable"`) or while the
+ * embedding queue backs up past 5 s (reason `"embedding_backlog"`); clearing
+ * the backlog restores it (`active: true`).
+ */
+export type ListenSpeakerAttributionEvent = { 
+/**
+ * True while audio-based attribution runs; false while it is off.
+ */
+active: boolean; 
+/**
+ * Stable token for why attribution is off; `None` when `active` is true.
+ */
+reason?: string | null }
 /**
  * Live transcript segment broadcast while a session records; the
  * Meeting/Lecture UI shows these as they are recognized. Timestamps are
@@ -1419,6 +1616,31 @@ export type ListenTranscriptEvent = { meeting_id: number; start_ms: number; end_
  */
 export type ListenTranscriptFailed = { meeting_id: number; start_ms: number; end_ms: number; error: string }
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
+/**
+ * Connection status of the kiword-listen entry in one MCP client.
+ */
+export type McpClientStatus = 
+/**
+ * The client has no kiword-listen entry (or no config file at all).
+ */
+"not-installed" | 
+/**
+ * The entry is registered exactly as kiword would write it.
+ */
+"installed" | 
+/**
+ * An entry with our key exists but points somewhere else.
+ */
+"diverged" | 
+/**
+ * The probe could not run (client not installed, CLI missing, config
+ * corrupt), so the state cannot be determined.
+ */
+"unavailable"
+/**
+ * Per-client status snapshot consumed by the settings UI (design D3).
+ */
+export type McpStatusSnapshot = { claudeDesktop: McpClientStatus; claudeCode: McpClientStatus }
 /**
  * Detail payload for one meeting: metadata plus its segments on the
  * capture timeline (P1), sorted by `start_ms` so both tracks interleave
@@ -1481,6 +1703,7 @@ export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_
 export type PermissionAccess = "allowed" | "denied" | "unknown"
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean }
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
+export type Records = { codex: Partial<{ [key in string]: SkillRecord }>; claude_exports: Partial<{ [key in string]: SkillRecord }> }
 export type SecretMap = Partial<{ [key in string]: string }>
 export type SecureInputStatus = { 
 /**
@@ -1535,7 +1758,21 @@ export type ShortcutActivation =
  */
 "hold_or_toggle"
 export type ShortcutBinding = { id: string; name: string; description: string; default_binding: string; current_binding: string }
+export type Skill = { id: string; version: string; name: string; description: string; category: string; group: string; agents: string[]; mcp: string[]; url: string; sha256: string }
+export type SkillRecord = { skill: Skill; location: string; files: Partial<{ [key in string]: string }> }
+/**
+ * Registration state of one skill across the three agent targets.
+ */
+export type SkillRegistration = { codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean }
+export type SkillSnapshot = { cache: Cache | null; records: Records; intact: string[]; updates: string[]; newZips: string[]; registrations: Partial<{ [key in string]: SkillRegistration }>; clients: Clients; mcp: Partial<{ [key in string]: string }> }
 export type SoundTheme = "marimba" | "pop" | "custom"
+/**
+ * Speaker-attribution grey release (design D10). `off` keeps UIA attribution
+ * (plus the near-end voiced threshold); `shadow` computes and records the
+ * cluster result alongside UIA without changing any label; `on` enables the
+ * full speaker-attribution behaviour. The first version ships `shadow`.
+ */
+export type SpeakerAttributionMode = "off" | "shadow" | "on"
 /**
  * One stored segment as rendered in the detail view: display name resolved
  * through the speakers table. `speaker_label` only carries historical

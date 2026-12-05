@@ -66,7 +66,7 @@ Kiword Listen is built on top of [Handy](https://github.com/cjpais/Handy), the o
 
 ### Claude Integration via Local MCP Server
 
-Kiword Listen ships a local MCP server (`kiword-mcp-server.exe`, stdio protocol). A **"One-Click Connect to Claude Desktop"** button writes the config into `%APPDATA%\Claude\claude_desktop_config.json` for you.
+Kiword Listen ships a local MCP server (`kiword-listen-mcp-server.exe`, stdio protocol). A **"One-Click Connect to Claude Desktop"** button writes the config into `%APPDATA%\Claude\claude_desktop_config.json` for you.
 
 Tools exposed to Claude and other AI agents:
 
@@ -146,3 +146,9 @@ Standing on the shoulders of:
 ## License
 
 The upstream core (`handy_core/`) is MIT-licensed — see [handy_core/LICENSE](handy_core/LICENSE). Kiword Listen product terms and licensing are described on [kiword.app](https://www.kiword.app/).
+
+### Listen Skill 管理
+
+在 Listen 侧栏打开 **Skill → 浏览**，按场景搜索。首次检查需要联网，之后可离线浏览最近的目录。**我的 Skill** 显示 Codex 的安装记录和 Claude 的 ZIP 导出记录。Codex 更新和卸载前会核对文件；提示冲突时，请到显示的目录检查自己的改动。
+
+在历史录音详情选择 **使用 Skill**。Codex 可安装后继续；Claude 需将导出的 ZIP 上传并启用，再确认本次交接。复制开场提示后在 Agent 中粘贴并发送。仅安装 Codex CLI 时，请自行启动 codex。首次使用 MCP 时，请在 Agent 内验证工具可用。

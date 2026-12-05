@@ -9,6 +9,7 @@
 // rewrites sample order: every chunk carries a session-relative
 // `capture_start_ms` and the jitter buffer is keyed on that shared timeline.
 
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 use crate::adapters::AudioChunk;
@@ -46,14 +47,17 @@ const MIN_GAIN: f32 = 0.1;
 const NOISE_FLOOR_RMS: f32 = 0.005;
 /// Gain time constant (~1 s attack/release) so levels never pump.
 const GAIN_TAU_SECS: f32 = 1.0;
+/// Tap channel depth (~0.8 s of mixed spans): enough slack for a briefly
+/// busy consumer without an unbounded queue.
+pub(crate) const TAP_CHANNEL_FRAMES: usize = 8;
 
 /// Session-relative milliseconds to a working-rate sample index.
-fn ms_to_sample(ms: u64) -> u64 {
+pub(crate) fn ms_to_sample(ms: u64) -> u64 {
     ms * MIX_SAMPLE_RATE as u64 / 1000
 }
 
 /// Working-rate sample index back to session-relative milliseconds.
-fn sample_to_ms(sample: u64) -> u64 {
+pub(crate) fn sample_to_ms(sample: u64) -> u64 {
     sample * 1000 / MIX_SAMPLE_RATE as u64
 }
 
@@ -260,6 +264,19 @@ impl TrackMixState {
     }
 }
 
+/// One read-only tap frame: the session-relative sample index of the first
+/// sample plus each side's raw (pre-AGC) samples over exactly the span that
+/// was just mixed. A side that was silent or lagging within the span is
+/// zeros, so both slices always cover the same timeline span.
+pub(crate) struct MixerTapFrame {
+    /// Session-relative sample index of `near[0]` / `far[0]`.
+    pub start_sample: u64,
+    /// Raw microphone (near-end) samples over the span.
+    pub near: Vec<f32>,
+    /// Raw process-loopback (far-end) samples over the span.
+    pub far: Vec<f32>,
+}
+
 /// Aligns and sums the mic and process-loopback tracks into one 16 kHz mono
 /// stream. One instance owns one dual-track capture epoch; a resumed epoch
 /// (post pause) starts with fresh, empty buffers.
@@ -271,6 +288,12 @@ pub(crate) struct TrackMixer {
     pending: Vec<f32>,
     /// Session-relative sample index of `pending[0]`.
     pending_base: u64,
+    /// Read-only tap for the speaker-attribution worker (`None` when the
+    /// session runs without one): per-side raw samples keyed on the unified
+    /// timeline, handed over a bounded channel that never blocks mixing.
+    tap: Option<SyncSender<MixerTapFrame>>,
+    /// Tap frames dropped because the consumer fell behind.
+    tap_dropped: u64,
 }
 
 impl TrackMixer {
@@ -280,7 +303,15 @@ impl TrackMixer {
             cursor: None,
             pending: Vec::new(),
             pending_base: 0,
+            tap: None,
+            tap_dropped: 0,
         }
+    }
+
+    /// Attach the speaker-attribution tap. Called by the session pump before
+    /// any audio flows; every mixed span is then mirrored to the worker.
+    pub fn set_tap(&mut self, sender: SyncSender<MixerTapFrame>) {
+        self.tap = Some(sender);
     }
 
     /// Ingest one capture chunk and return any mixed chunks it closes.
@@ -407,6 +438,32 @@ impl TrackMixer {
                 }
             }
         }
+        // Speaker-attribution tap: a read-only copy of each side's raw
+        // (pre-AGC) samples over the exact span just mixed, keyed on the
+        // unified timeline. `try_send` never blocks the mixing pump; a full
+        // channel only drops the frame and counts it.
+        if let Some(tap) = self.tap.as_ref() {
+            let mut frame = MixerTapFrame {
+                start_sample: cursor,
+                near: vec![0.0f32; n],
+                far: vec![0.0f32; n],
+            };
+            for (i, t) in self.tracks.iter().enumerate() {
+                let start = cursor.max(t.base_sample);
+                let end = target.min(t.buf_end());
+                if start >= end {
+                    continue;
+                }
+                let i0 = (start - t.base_sample) as usize;
+                let i1 = (end - t.base_sample) as usize;
+                let off = (start - cursor) as usize;
+                let dst = if i == 0 { &mut frame.near } else { &mut frame.far };
+                dst[off..off + i1 - i0].copy_from_slice(&t.buf[i0..i1]);
+            }
+            if tap.try_send(frame).is_err() {
+                self.tap_dropped += 1;
+            }
+        }
         // FR3: the summed signal never exceeds full scale.
         for s in mixed.iter_mut() {
             *s = s.clamp(-1.0, 1.0);
@@ -445,14 +502,16 @@ impl TrackMixer {
     }
 
     /// One-line diagnostics summary for the session's periodic mixer log:
-    /// the output cursor plus each track's late drops, re-anchors and padded
-    /// silence (stall grace timeouts in `advance`, capture gaps in `ingest`).
+    /// the output cursor plus each track's late drops, re-anchors, padded
+    /// silence (stall grace timeouts in `advance`, capture gaps in `ingest`)
+    /// and dropped tap frames.
     pub fn stats(&self) -> String {
         let [mic, lb] = &self.tracks;
         let secs = |samples: u64| samples as f64 / MIX_SAMPLE_RATE as f64;
         format!(
             "cursor={:.2}s | mic late_dropped={} reanchored={} stall_pad={:.2}s gap_fill={:.2}s \
-             | loopback late_dropped={} reanchored={} stall_pad={:.2}s gap_fill={:.2}s",
+             | loopback late_dropped={} reanchored={} stall_pad={:.2}s gap_fill={:.2}s \
+             | tap_dropped={}",
             secs(self.cursor.unwrap_or(0)),
             mic.late_dropped,
             mic.reanchored,
@@ -462,6 +521,7 @@ impl TrackMixer {
             lb.reanchored,
             secs(lb.stall_padded),
             lb.gap_filled_ms / 1000.0,
+            self.tap_dropped,
         )
     }
 

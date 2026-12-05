@@ -7,17 +7,20 @@
 // client exposes no IAudioClient2 to change that). VoIP apps such as new
 // Teams tag their call audio that way, so the loopback track records pure
 // digital zero for the whole call while the app's render sessions meter
-// real speech. Listen never widens the capture beyond the meeting app (it
-// would record unrelated audio), so the remedy is telling the user.
+// real speech.
 //
 // This module is the pure decision core; the Windows monitor that feeds it
-// lives in `adapters::win_loopback`.
+// lives in `adapters::win_loopback`. A positive detection asks the capture
+// worker to fall back to the default render device's loopback, which does
+// carry Communications streams. Only when that fallback fails too is
+// `ListenLoopbackSilentEvent` broadcast so the UI can tell the user.
 
 /// Session peak at or above which the target app counts as audibly playing
 /// (about -40 dBFS; call speech meters 0.3-0.9).
 pub const TARGET_ACTIVE_PEAK: f32 = 0.01;
 
-/// Evidence windows (about one second each) required before reporting.
+/// Evidence windows (about one second each) required before the deafness is
+/// confirmed.
 pub const REPORT_AFTER_WINDOWS: u32 = 3;
 
 /// One observation window of the loopback track.
@@ -32,11 +35,12 @@ pub struct LoopbackWindow {
     pub target_peak: f32,
 }
 
-/// Reports, once per capture, that process loopback stayed pure digital zero
-/// while the target app was audibly playing for `REPORT_AFTER_WINDOWS`
-/// windows. Any non-zero sample proves the capture works and resets the
-/// evidence; windows in which the target is quiet are neutral, so pauses
-/// between sentences neither count nor reset.
+/// Fires exactly once per capture when process loopback stayed pure digital
+/// zero while the target app was audibly playing for `REPORT_AFTER_WINDOWS`
+/// windows — proof the capture cannot hear the call. Any non-zero sample
+/// proves the capture works and resets the evidence; windows in which the
+/// target is quiet are neutral, so pauses between sentences neither count
+/// nor reset.
 #[derive(Debug, Default)]
 pub struct LoopbackSilenceDetector {
     evidence: u32,
@@ -44,7 +48,8 @@ pub struct LoopbackSilenceDetector {
 }
 
 impl LoopbackSilenceDetector {
-    /// Feed one window; true exactly once, when the evidence is complete.
+    /// Feed one window; true exactly once, when the evidence is complete
+    /// and the device-loopback fallback must be requested.
     pub fn observe(&mut self, window: &LoopbackWindow) -> bool {
         if self.reported {
             return false;
@@ -62,9 +67,10 @@ impl LoopbackSilenceDetector {
     }
 }
 
-/// Broadcast when the meeting app is audibly playing but its loopback track
-/// stays digitally silent (Teams call audio): the other participants are not
-/// being transcribed.
+/// Broadcast when the meeting app is audibly playing but every capture path
+/// failed: process loopback stayed digitally silent and the device-loopback
+/// fallback could not be activated, so the other participants are not being
+/// transcribed.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type, tauri_specta::Event)]
 pub struct ListenLoopbackSilentEvent {
     pub process_id: u32,

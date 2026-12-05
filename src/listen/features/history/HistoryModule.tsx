@@ -3,8 +3,9 @@
 // cascading delete. The detail view renders the shared record tabs
 // (Transcript / My Note / AI Summary / Todo List) from features/record.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SkillLibrary } from "@listen/features/skills/SkillLibrary";
 import { ArrowLeft, Search, Trash2 } from "lucide-react";
 import { commands } from "@/bindings";
 import type { MeetingDetail, MeetingSummary } from "@/bindings";
@@ -144,9 +145,12 @@ function DetailSegments({ detail }: { detail: MeetingDetail }) {
 // one `getListenMeeting`; only the active tab's panel is mounted. Keyed by
 // meeting id at the call site so switching meetings resets to Transcript.
 function RecordDetailView({ detail }: { detail: MeetingDetail }) {
+  const { t } = useTranslation();
+  const [skills, setSkills] = useState(false);
   const [tab, setTab] = useState<RecordTabId>("transcript");
   return (
-    <RecordTabs
+    <><KiwordButton variant="ghost" onClick={() => setSkills(!skills)}>{t(skills ? "listen.skills.back" : "listen.skills.use")}</KiwordButton>
+    {skills ? <SkillLibrary recording={detail} /> : <RecordTabs
       active={tab}
       onChange={setTab}
       panels={{
@@ -170,7 +174,7 @@ function RecordDetailView({ detail }: { detail: MeetingDetail }) {
           />
         ),
       }}
-    />
+    />}</>
   );
 }
 
@@ -181,15 +185,17 @@ export function HistoryModule() {
   const [query, setQuery] = useState("");
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<MeetingSummary | null>(null);
+  const requestId = useRef(0);
 
   const refresh = useCallback(async (search: string) => {
+    const currentRequest = ++requestId.current;
     const trimmed = search.trim();
     const res = trimmed
       ? await commands.searchListenMeetings(trimmed)
       : await commands.listListenMeetings();
+    if (currentRequest !== requestId.current) return;
     if (res.status === "error") {
       setError(res.error);
-      setMeetings([]);
       return;
     }
     setError(null);
@@ -303,6 +309,7 @@ export function HistoryModule() {
 
       <Modal
         isOpen={deleteTarget !== null}
+        label={t("listen.history.deleteConfirmTitle")}
         onClose={() => setDeleteTarget(null)}
         className="w-full max-w-md"
       >

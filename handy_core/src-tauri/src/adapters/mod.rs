@@ -5,8 +5,12 @@
 // Windows ships first and macOS can implement the same contracts later.
 // Shapes follow docs/tech/speacker_resolver_pipeline.md §4 verbatim.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tokio::sync::mpsc;
+
+use crate::listen::speaker::FarEndActivity;
 
 pub mod meeting_detection;
 
@@ -64,6 +68,13 @@ pub trait AudioCaptureEngine: Send + Sync {
     /// rebases onto the current session timestamp instead, preserving the
     /// pause gap instead of restarting at zero.
     fn begin_session(&self) {}
+
+    /// When the captured meeting app audibly played, on the session clock;
+    /// speaker attribution uses it to tell local from remote speech. `None`
+    /// when the engine cannot meter the app.
+    fn far_end_activity(&self) -> Option<Arc<FarEndActivity>> {
+        None
+    }
 
     /// Stop all active capture streams started by this engine.
     async fn stop(&self) -> anyhow::Result<()>;

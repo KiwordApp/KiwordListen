@@ -1,4 +1,4 @@
-// Sync the standalone kiword-mcp-server binary next to the main app
+// Sync the standalone kiword-listen-mcp-server binary next to the main app
 // executable. claude_connect.rs looks up the MCP server as a sibling of
 // the main exe, but the server crate lives outside the Cargo workspace
 // (server/, with its own target dir), so dev builds and local `tauri
@@ -22,15 +22,17 @@ const serverDir = path.join(repoRoot, "server");
 const destDir = path.join(__dirname, "..", "src-tauri", "target", profile);
 
 // Cargo emits extensionless binaries on Unix, but claude_connect.rs
-// expects the sibling file to be named kiword-mcp-server.exe on every
-// platform, so the destination name is fixed.
+// expects the sibling file to be named kiword-listen-mcp-server.exe on
+// every platform, so the destination name is fixed.
 const srcName =
-  process.platform === "win32" ? "kiword-mcp-server.exe" : "kiword-mcp-server";
+  process.platform === "win32"
+    ? "kiword-listen-mcp-server.exe"
+    : "kiword-listen-mcp-server";
 const srcExe = path.join(serverDir, "target", profile, srcName);
-const destExe = path.join(destDir, "kiword-mcp-server.exe");
+const destExe = path.join(destDir, "kiword-listen-mcp-server.exe");
 
 // Tauri's externalBin bundling expects the sidecar source to carry the
-// target triple suffix (kiword-mcp-server-<triple>.exe); the bundler then
+// target triple suffix (kiword-listen-mcp-server-<triple>.exe); the bundler then
 // installs it triple-stripped next to the main binary, which is exactly
 // what the NSIS template's {{#each binaries}} loops pick up.
 function hostTargetTriple(): string {
@@ -44,19 +46,19 @@ function hostTargetTriple(): string {
 }
 
 const stagedDir = path.join(__dirname, "..", "src-tauri", "binaries");
-const stagedName = `kiword-mcp-server-${hostTargetTriple()}${
+const stagedName = `kiword-listen-mcp-server-${hostTargetTriple()}${
   process.platform === "win32" ? ".exe" : ""
 }`;
 const stagedExe = path.join(stagedDir, stagedName);
 
-console.log(`Building kiword-mcp-server (${profile})...`);
+console.log(`Building kiword-listen-mcp-server (${profile})...`);
 execSync(`cargo build${release ? " --release" : ""}`, {
   cwd: serverDir,
   stdio: "inherit",
 });
 
 if (!fs.existsSync(srcExe)) {
-  console.error(`kiword-mcp-server binary not found at ${srcExe}`);
+  console.error(`kiword-listen-mcp-server binary not found at ${srcExe}`);
   process.exit(1);
 }
 
@@ -78,7 +80,7 @@ function copyOverwrite(src: string, dest: string): void {
         if (retriable) {
           console.error(
             `Failed to overwrite ${dest}: the file is locked. ` +
-              `Quit apps holding kiword-mcp-server (e.g. Claude Desktop) and retry.`
+              `Quit apps holding kiword-listen-mcp-server (e.g. Claude Desktop) and retry.`
           );
         }
         throw err;
@@ -104,9 +106,9 @@ function copyOverwrite(src: string, dest: string): void {
 //    running the built exe straight from target/.
 fs.mkdirSync(destDir, { recursive: true });
 copyOverwrite(srcExe, destExe);
-console.log(`Synced kiword-mcp-server -> ${destExe}`);
+console.log(`Synced kiword-listen-mcp-server -> ${destExe}`);
 
 // 2. Bundler staging copy: picked up by `tauri build` via bundle.externalBin.
 fs.mkdirSync(stagedDir, { recursive: true });
 copyOverwrite(srcExe, stagedExe);
-console.log(`Staged kiword-mcp-server -> ${stagedExe}`);
+console.log(`Staged kiword-listen-mcp-server -> ${stagedExe}`);

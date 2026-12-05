@@ -20,6 +20,7 @@
 - 业务能力只放 Listen（根 `src/listen`、`src/types` 等），桥接只放 adapters，不在 handy_core 加业务
 - UI 相关业务代码放在 `src/listen/ui`，避免修改 handy_core 里的旧 UI 实现
 - 文案必须走 i18next，不写 JSX 硬编码
+- 本项目为公开开源项目，代码注释、commit message、文档与脚本一律使用英文（界面文案除外，仍走 i18next）
 - 使用 @/ 路径别名，避免深层相对路径
 - TypeScript 严格模式，避免 any
 - 所有 `bun` / `cargo` 命令默认在 `handy_core/` 目录内执行

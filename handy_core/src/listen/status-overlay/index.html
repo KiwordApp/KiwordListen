@@ -191,13 +191,15 @@
         color: color-mix(in srgb, var(--kw-color-white) 85%, transparent);
       }
 
-      .status-mode {
-        color: color-mix(in srgb, var(--kw-color-white) 65%, transparent);
-      }
-      .status-mode::before {
-        content: "·";
-        margin-right: 8px;
-        color: color-mix(in srgb, var(--kw-color-white) 40%, transparent);
+      .capture-icons {
+        --kw-icon-light-backing: #eeeef0;
+        --kw-icon-dark-backing: transparent;
+        display: inline-flex;
+        align-items: center;
+        flex: none;
+        gap: 3px;
+        border-inline-start: 1px solid rgb(255 255 255 / 24%);
+        padding-inline-start: 7px;
       }
 
       /* Compact capsule marquee — single-row sibling alongside the status
@@ -226,7 +228,7 @@
         font-weight: 400;
       }
 
-      /* Meeting prompt card (task 3.2): the start-prompt / end-hint form.
+      /* Meeting prompt card (task 3.2): the start-prompt form.
          Geometry mirrors the Rust constants in status_overlay.rs
          (PROMPT_WIDTH=360, PROMPT_HEIGHT=176): card = 360 - 2*8 wide.
          Same dark "island" family styling as the pill so both forms read
@@ -380,6 +382,11 @@
 
       /* Selection */
       .select-text { user-select: text; -webkit-user-select: text; }
+      .status-pill { box-sizing: border-box; max-width: calc(100% - 8px); padding: 0 8px; gap: 4px; }
+      .pill-action, .pill-close { display: inline-flex; align-items: center; gap: 6px; font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; min-height: 30px; }
+      .pill-action { min-width: 0; }
+      .pill-action .status-mode, .pill-action .status-label { flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; }
+      .pill-close { flex: none; padding: 4px; }
     </style>
   </head>
   <body>

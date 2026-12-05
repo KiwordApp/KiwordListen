@@ -47,6 +47,11 @@ const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// A single `stream.feed` slower than this gets its own diagnostics line.
 const STREAM_SLOW_FEED_THRESHOLD: Duration = Duration::from_millis(300);
 const STREAM_FINALIZE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// No audio fed to the worker for this long means the capture tracks died
+/// silently (e.g. an invalidated audio device): neither track delivers chunks
+/// any more — silence alone still produces zero-sample chunks. End the stream
+/// instead of idling forever while the session looks alive but never emits.
+const STREAM_FEED_STARVATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Trailing silence that closes one segmented-dictation segment. Kept in
 /// step with Listen's ENDPOINT_SILENCE_MS so the standalone dictation path and the
 /// full Listen session share the same caption latency profile.
@@ -1279,7 +1284,18 @@ impl TranscriptionManager {
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, worker_id, base_epoch_ms));
+        thread::spawn(move || {
+            // A panic inside the streaming worker (engine glue, feed path, ...)
+            // would kill the thread with output to stderr only, leaving the log
+            // file silent while the session keeps running. Catch it here so the
+            // failure lands in the log file; the worker's RAII guard still
+            // cleans up router/lease/active flags during the unwind.
+            if let Err(payload) =
+                catch_unwind(AssertUnwindSafe(|| manager.run_stream_worker(rx, worker_id, base_epoch_ms)))
+            {
+                error!("stream worker panicked: {}", panic_payload_message(payload.as_ref()));
+            }
+        });
         true
     }
 
@@ -1419,6 +1435,9 @@ impl TranscriptionManager {
         // Rust-side consumer, and `next_line_id` opens the next line.
         let mut finalize_reply: Option<mpsc::Sender<Option<FinalizedStreamText>>> = None;
         let mut finalize_result: Option<Option<FinalizedStreamText>> = None;
+        // Why the feed loop ended; logged once the stream is over so a silent
+        // worker death can always be traced to its exit reason in the log file.
+        let mut exit_reason = "feed channel closed";
         let stream_started = 'stream: {
             let session = match &mut engine {
                 LoadedEngine::TranscribeCpp(s) => s,
@@ -1468,7 +1487,22 @@ impl TranscriptionManager {
             .emit(&self.app_handle);
 
             let mut perf = StreamPerf::new(worker_started);
-            while let Ok(cmd) = rx.recv() {
+            loop {
+                // Bound the idle wait: a session that feeds no audio for this
+                // long has lost its capture tracks, so end the stream (the
+                // router close below also unblocks a later finalize handshake).
+                let cmd = match rx.recv_timeout(STREAM_FEED_STARVATION_TIMEOUT) {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        error!(
+                            "stream worker received no audio for {STREAM_FEED_STARVATION_TIMEOUT:?}; \
+                             capture looks dead, ending the live stream"
+                        );
+                        exit_reason = "starvation timeout";
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 match cmd {
                     StreamCmd::Feed(pcm) => {
                         self.touch_activity();
@@ -1589,10 +1623,12 @@ impl TranscriptionManager {
                         perf.log_finalized(chars);
                         finalize_reply = Some(reply);
                         finalize_result = Some(result);
+                        exit_reason = "finalize";
                         break;
                     }
                     StreamCmd::Cancel => {
                         stream.reset();
+                        exit_reason = "cancel";
                         break;
                     }
                 }
@@ -1612,6 +1648,14 @@ impl TranscriptionManager {
             return;
         }
 
+        info!("Live streaming transcription ended ({exit_reason})");
+
+        // Close the route before releasing the engine. After a Finalize or
+        // Cancel this is a no-op (the channel is already taken/cleared); after
+        // a starvation exit it marks the route closed so `finalize_stream`
+        // returns `Ok(None)` immediately instead of waiting out its reply
+        // timeout on a worker that is already gone.
+        self.router.clear();
         self.return_engine(engine, &model_id);
         if let (Some(reply), Some(result)) = (finalize_reply, finalize_result) {
             let _ = reply.send(result);

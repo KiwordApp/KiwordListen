@@ -4,20 +4,12 @@
 // source of truth; local state is limited to the fetched process list, the
 // selected source, the in-flight action, and a transient error line.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  Info,
-  Loader2,
-  Mic,
-  Pause,
-  Play,
-  Presentation,
-  RefreshCw,
-  Square,
-  Users,
-  Volume2,
-} from "lucide-react";
+import { Loader2, Pause, Play, Square } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
+import { captureSourceLabel } from "@listen/ui/utils/captureSource";
 import { commands, events } from "@/bindings";
 import type {
   CaptureProcess,
@@ -31,6 +23,11 @@ import { KiwordCard } from "@listen/ui/components/KiwordCard";
 import { Modal } from "@listen/ui/components/Modal";
 import { TranscriptLine } from "@listen/ui/components/TranscriptLine";
 import { cn } from "@listen/ui/utils/cn";
+import {
+  persistedSpeaker,
+  stampCaptionSpeaker,
+} from "@listen/ui/utils/captionSpeaker";
+import { ApplicationPicker } from "./ApplicationPicker";
 import { RecordActionItems } from "@listen/features/record/RecordActionItems";
 import { RecordNote } from "@listen/features/record/RecordNote";
 import { RecordSummary } from "@listen/features/record/RecordSummary";
@@ -42,51 +39,16 @@ import type { RecordTabId } from "@listen/features/record/RecordTabs";
 // is still in flight (each success releases the gate via a state event).
 type PendingAction = "start" | "pause" | "resume" | "stop" | "cancel";
 
-// Module-level cache so the active source label survives an unmount when
-// the user navigates away and back mid-session. Display-only: session
-// truth stays in the backend.
-let lastSource: CaptureProcess | null = null;
-
-// Module-level cache for the mode picker selection; keeps the last chosen
-// mode across unmounts so dictation/lecture users don't have to
-// re-pick a mode every time they switch to History and back.
-let lastMode: SessionMode = "meeting";
-
 interface MeetingModuleProps {
-  /** Initial mode when the user enters via a sidebar nav entry such as
-   *  the standalone "Lecture" or "Dictation" item. Passing undefined falls
-   *  back to the user's last successful choice or "meeting". */
-  initialMode?: SessionMode;
   /** Called once per completed session so ListenApp can route to History. */
   onSessionComplete?: () => void;
-}
-
-// UI states we consider "preflight" (pick a source and start a new
-// session). `done` from a previous session is treated as preflight: the
-// backend keeps the session slot populated (speaker attribution runs
-// during `stop_with`) so the user can start fresh without the module
-// redirecting on remount.
-//
-// `finalizing` is also treated as preflight here. The backend slot can
-// linger in `Finalizing` when stop-time persistence bailed out (transient
-// DB errors, segment retries still failing): the runtime resources were
-// already torn down by `stop_with`, so the only remaining action is to
-// either retry stop or reclaim the slot by starting a new session.
-// Treating Finalizing as preflight here lets the user recover from a
-// persist failure instead of being trapped in a spinner with no start
-// button.
-function isPreflight(state: SessionState | null): boolean {
-  return (
-    state === null ||
-    state === "idle" ||
-    state === "done" ||
-    state === "finalizing"
-  );
+  /** Opens Settings → Models so the user can download a speech model. */
+  onOpenModelSettings?: () => void;
 }
 
 export function MeetingModule({
-  initialMode,
   onSessionComplete,
+  onOpenModelSettings,
 }: MeetingModuleProps) {
   const { t } = useTranslation();
 
@@ -95,15 +57,20 @@ export function MeetingModule({
   const [session, setSession] = useState<ListenSessionStateEvent | null>(null);
   const [processes, setProcesses] = useState<CaptureProcess[] | null>(null);
   const [selectedPid, setSelectedPid] = useState<string>("");
-  const [source, setSource] = useState<CaptureProcess | null>(lastSource);
+  const [changingOverlay, setChangingOverlay] = useState(false);
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // No downloaded speech model: shown as a guided block with a shortcut to
+  // Settings → Models instead of the backend's internal error string.
+  const [modelMissing, setModelMissing] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  // User's desired session mode. The mode is pinned by the parent
-  // navigation (Meeting/Lecture/Dictation tabs) rather than picked from
-  // an in-page selector: design intent is "one tab = one capture mode,
-  // no second step to choose 'which kind of meeting'".
-  const [mode, setMode] = useState<SessionMode>(initialMode ?? lastMode);
+  const [micEnabled, setMicEnabled] = useState(true);
+  const [appEnabled, setAppEnabled] = useState(true);
+  const mode: SessionMode = appEnabled
+    ? micEnabled
+      ? "meeting"
+      : "lecture"
+    : "dictation";
   // Live transcript segments streamed from the backend collector; kept
   // newest-last so the list reads like a conversation transcript.
   const [transcripts, setTranscripts] = useState<ListenTranscriptEvent[]>([]);
@@ -121,7 +88,6 @@ export function MeetingModule({
   const [captions, setCaptions] = useState<CaptionLine[]>([]);
   // Live talker label (ListenSpeakerActiveEvent): caption lines arrive
   // speaker-less from the stream worker, so stamp them on arrival.
-  const [activeSpeaker, setActiveSpeaker] = useState<string | null>(null);
   const activeSpeakerRef = useRef<string | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   // Newest persisted end time (wall-clock ms) at rehydration; while the
@@ -145,110 +111,38 @@ export function MeetingModule({
   const [tab, setTab] = useState<RecordTabId>("transcript");
 
   const state = session?.state ?? null;
-  // If a session is already active (recording/paused/finalizing) we show
-  // whatever the backend reports so a user switching tabs mid-session
-  // always sees the truth; otherwise use the nav-pinned mode.
-  const activeMode: SessionMode = (session?.mode ?? mode) as SessionMode;
-  const preflight = isPreflight(state);
   const activeState = state === "recording" || state === "paused";
+  const activeMode =
+    (activeState || state === "finalizing" ? session?.mode : mode) ?? mode;
   const busy = pending !== null || session === null;
-  // Meeting/Lecture require a target application before start (loopback
-  // track capture). Dictation shows the same selector but optional: picking
-  // an app there adds its loopback track alongside the mic.
-  const requiresProcess =
-    activeMode === "meeting" || activeMode === "lecture";
-
-  const selected =
-    processes?.find((p) => String(p.process_id) === selectedPid) ?? null;
-
-  // Keep the local mode in sync with the nav-pinned initialMode so if the
-  // parent navigates from Meeting → Lecture → Dictation, we switch the
-  // preflight surface even without a full unmount/remount. We only
-  // override while idle (doing it during recording would be a lie).
-  useEffect(() => {
-    if (initialMode && preflight) {
-      setMode(initialMode);
-      lastMode = initialMode;
-    }
-  }, [initialMode, preflight]);
-
-  // Static per-mode info — no longer used to build a picker, just to drive
-  // a single hero card that explains *this tab's* capture profile and
-  // start-cta label.
-  const modeOptions = useMemo<
-    Record<
-      SessionMode,
-      {
-        icon: typeof Users;
-        label: string;
-        description: string;
-        scenarios: string;
-        micEnabled: boolean;
-        loopbackEnabled: boolean;
-        startKey: string;
-      }
-    >
-  >(
-    () => ({
-      meeting: {
-        icon: Users,
-        label: t("listen.meeting.modeMeeting"),
-        description: t("listen.meeting.modeMeetingDesc"),
-        scenarios: t("listen.meeting.modeMeetingScenarios"),
-        micEnabled: true,
-        loopbackEnabled: true,
-        startKey: "listen.meeting.startMeeting",
-      },
-      lecture: {
-        icon: Presentation,
-        label: t("listen.meeting.modeLecture"),
-        description: t("listen.meeting.modeLectureDesc"),
-        scenarios: t("listen.meeting.modeLectureScenarios"),
-        micEnabled: false,
-        loopbackEnabled: true,
-        startKey: "listen.meeting.startLecture",
-      },
-      dictation: {
-        icon: Mic,
-        label: t("listen.meeting.modeDictation"),
-        description: t("listen.meeting.modeDictationDesc"),
-        scenarios: t("listen.meeting.modeDictationScenarios"),
-        micEnabled: true,
-        // Selection-driven (see loopbackActive): lit only while an app is
-        // picked, so this static value is never read for dictation.
-        loopbackEnabled: false,
-        startKey: "listen.meeting.startDictation",
-      },
-    }),
-    [t],
+  const requiresProcess = mode !== "dictation";
+  const selected = requiresProcess
+    ? (processes?.find((p) => String(p.process_id) === selectedPid) ?? null)
+    : null;
+  const sourceLabel = captureSourceLabel(
+    t,
+    activeMode,
+    session?.capture_source,
+    true,
+    session?.mic_unavailable,
   );
-  const currentModeOption = modeOptions[activeMode];
-  // Dictation's loopback chip lights up only once the user picked an app to
-  // capture; the other modes keep their static profile.
-  const loopbackActive =
-    activeMode === "dictation"
-      ? Boolean(selected)
-      : currentModeOption.loopbackEnabled;
-
-  const sourceLabel = source
-    ? `${source.executable_name} — ${source.window_title}`
-    : t(`listen.app.nav.${activeMode}`);
-
-  const startLabel = t(currentModeOption.startKey);
-  // Dictation-only labels apply while no app is being captured; with the
-  // optional loopback pick the generic "recording from" labels are used.
-  const statusLabelPaused =
-    activeMode === "dictation" && !source
-      ? t("listen.meeting.pausedDictation")
-      : t("listen.meeting.pausedFrom", { source: sourceLabel });
-  const statusLabelRecording =
-    activeMode === "dictation" && !source
-      ? t("listen.meeting.recordingDictation")
-      : t("listen.meeting.recordingFrom", { source: sourceLabel });
   // Initialize from the backend so a session started elsewhere (or before
   // a remount) is reflected immediately.
   useEffect(() => {
     void commands.getListenSessionState().then(setSession);
+  }, []);
+
+  useEffect(() => {
+    const subscription = listen<boolean>(
+      "listen-overlay-visibility",
+      ({ payload }) =>
+        setSession(
+          (current) => current && { ...current, overlay_visible: payload },
+        ),
+    );
+    return () => {
+      void subscription.then((dispose) => dispose());
+    };
   }, []);
 
   // Previous backend state so we can detect the exact transition
@@ -275,7 +169,6 @@ export function MeetingModule({
       // new session starts clean.
       if (event.payload.state === "idle" || event.payload.state === "done") {
         activeSpeakerRef.current = null;
-        setActiveSpeaker(null);
         setLoopbackSilent(false);
       }
 
@@ -383,8 +276,14 @@ export function MeetingModule({
           line_id,
           start_ms,
           // The caption worker sends no name; stamp the line with the
-          // live talker (restamped on every tentative rewrite).
-          speaker: speaker?.trim() || activeSpeakerRef.current || "",
+          // live talker while it is first spoken. The stamp sticks (see
+          // stampCaptionSpeaker) and a final line shows its persisted row.
+          speaker: stampCaptionSpeaker(
+            speaker,
+            idx >= 0 ? prev[idx].speaker : undefined,
+            text ?? "",
+            activeSpeakerRef.current,
+          ),
           text: text ?? "",
           is_final,
         };
@@ -412,7 +311,6 @@ export function MeetingModule({
     const unlisten = events.listenSpeakerActiveEvent.listen((event) => {
       const name = event.payload.speaker?.trim() || null;
       activeSpeakerRef.current = name;
-      setActiveSpeaker(name);
     });
     return () => {
       void unlisten.then((unlistenFn) => unlistenFn());
@@ -446,9 +344,8 @@ export function MeetingModule({
   }, [transcripts, captions]);
 
   const loadProcesses = useCallback(async () => {
-    // Meeting mode lists only conferencing apps a provider claims (FR8);
-    // Lecture/Dictation keep the full eligible list.
-    const kind = mode === "meeting" ? "Meeting" : "All";
+    if (mode === "dictation") return;
+    const kind = "All";
     const res = await commands.listListenCaptureProcesses(kind);
     if (res.status === "error") {
       setProcesses([]);
@@ -488,11 +385,20 @@ export function MeetingModule({
   );
 
   const onStart = async () => {
-    if (busy) return;
+    if (busy || (!micEnabled && !appEnabled)) return;
     if (requiresProcess && !selected) return;
-    lastMode = mode;
     setPending("start");
     setError(null);
+    setModelMissing(false);
+    // A session cannot transcribe without a downloaded model. Probe up front
+    // so a missing model is surfaced as actionable guidance instead of the
+    // backend's internal "no downloaded transcription model available" error.
+    const models = await commands.getAvailableModels();
+    if (models.status === "ok" && !models.data.some((m) => m.is_downloaded)) {
+      setPending(null);
+      setModelMissing(true);
+      return;
+    }
     // Loopback modes always have a selection here (gated above); dictation
     // passes the picked app only when one is selected (optional loopback).
     const pid = selected?.process_id ?? null;
@@ -509,13 +415,14 @@ export function MeetingModule({
             name: selected!.executable_name,
           }),
         );
+      } else if (res.error.includes("no downloaded transcription model")) {
+        // The model disappeared between the probe above and the start.
+        setModelMissing(true);
       } else {
         setError(`${t("listen.meeting.startError")} (${res.error})`);
       }
       return;
     }
-    if (selected) lastSource = selected;
-    setSource(selected);
     setTranscripts([]);
     setCaptions([]);
     setTranscriptError(null);
@@ -542,6 +449,19 @@ export function MeetingModule({
     void act("stop", "listen.meeting.stopError", () =>
       commands.stopListenSession(),
     );
+  const toggleFloatingWindow = async () => {
+    if (!session || changingOverlay) return;
+    const visible = !session.overlay_visible;
+    setChangingOverlay(true);
+    try {
+      await invoke("set_listen_status_overlay_visible", { visible });
+      setSession(current => current && { ...current, overlay_visible: visible });
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setChangingOverlay(false);
+    }
+  };
   const onDiscard = () => {
     setConfirmDiscard(false);
     void act("cancel", "listen.meeting.cancelError", () =>
@@ -553,8 +473,23 @@ export function MeetingModule({
     <div className="flex h-full flex-col">
       <header className="flex shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card px-6 py-4">
         <h2 className="font-kw-display text-lg font-semibold text-kw-text-primary">
-          {t(`listen.app.nav.${activeMode}`)}
+          {t("listen.app.nav.dictation")}
         </h2>
+        {(activeState || state === "finalizing") && (
+          <KiwordButton
+            variant="outline"
+            className="ms-auto"
+            disabled={changingOverlay}
+            aria-busy={changingOverlay}
+            onClick={toggleFloatingWindow}
+          >
+            {t(
+              session?.overlay_visible
+                ? "listen.capture.hide"
+                : "listen.capture.show",
+            )}
+          </KiwordButton>
+        )}
       </header>
 
       <div className="flex flex-1 flex-col items-center overflow-y-auto p-6">
@@ -567,8 +502,32 @@ export function MeetingModule({
           </p>
         )}
 
+        {modelMissing && (
+          <div
+            role="alert"
+            className="mb-4 w-full max-w-xl rounded-kw-md bg-kw-error/10 p-3 text-sm"
+          >
+            <p className="font-medium text-kw-error">
+              {t("listen.meeting.modelMissingTitle")}
+            </p>
+            <p className="mt-1 text-kw-text-secondary">
+              {t("listen.meeting.modelMissingHint")}
+            </p>
+            {onOpenModelSettings && (
+              <KiwordButton
+                variant="secondary"
+                size="sm"
+                className="mt-3"
+                onClick={onOpenModelSettings}
+              >
+                {t("listen.meeting.modelMissingAction")}
+              </KiwordButton>
+            )}
+          </div>
+        )}
+
         {activeState ? (
-          <KiwordCard className="w-full max-w-xl p-6">
+          <KiwordCard className="w-full max-w-4xl p-6">
             <div
               aria-live="polite"
               aria-label={t("listen.meeting.sessionAria")}
@@ -584,7 +543,7 @@ export function MeetingModule({
                 )}
               />
               <p className="min-w-0 truncate text-sm font-medium text-kw-text-primary">
-                {state === "recording" ? statusLabelRecording : statusLabelPaused}
+                {t(`listen.statusOverlay.${state}`)} · {sourceLabel}
               </p>
             </div>
             <div className="mt-6">
@@ -596,7 +555,7 @@ export function MeetingModule({
                     <div
                       aria-label={t("listen.meeting.transcriptTitle")}
                       aria-live="polite"
-                      className="max-h-56 overflow-y-auto rounded-kw-md border border-kw-border bg-kw-bg-page p-3"
+                      className="h-[clamp(12rem,48vh,42rem)] select-text overflow-y-auto rounded-kw-md border border-kw-border bg-kw-bg-page p-3"
                     >
                       {transcripts.length === 0 && captions.length === 0 ? (
                         <p className="text-xs text-kw-text-secondary">
@@ -620,24 +579,34 @@ export function MeetingModule({
                             const history =
                               captions.length > 0
                                 ? transcripts.filter(
-                                    (tr) => tr.end_ms <= historyCutoffRef.current,
+                                    (tr) =>
+                                      tr.end_ms <= historyCutoffRef.current,
                                   )
                                 : transcripts;
                             const lines = [...history, ...captions];
+                            // A final caption shows the name of the persisted
+                            // row that covers it, not its live stamp.
+                            const nameOf = (l: (typeof lines)[number]) =>
+                              "line_id" in l && l.is_final
+                                ? (persistedSpeaker(transcripts, l.start_ms) ??
+                                  l.speaker)
+                                : (l.speaker ?? "");
                             return lines.map((line, i) => {
                               const prev = lines[i - 1];
                               const curr = line;
-                              const currSp = curr.speaker?.trim() ?? "";
-                              const prevSp = prev?.speaker?.trim() ?? "";
+                              const speaker = nameOf(curr);
+                              const currSp = speaker.trim();
+                              const prevSp = prev ? nameOf(prev).trim() : "";
                               const isChange =
                                 i === 0 ||
                                 (currSp.length === 0 && prevSp.length === 0
                                   ? false
                                   : currSp !== prevSp);
-                              const start = "start_ms" in curr ? curr.start_ms : 0;
+                              const start =
+                                "start_ms" in curr ? curr.start_ms : 0;
                               const text = "text" in curr ? curr.text : "";
-                              const speaker = "speaker" in curr ? curr.speaker ?? "" : "";
-                              const isTentative = "is_final" in curr ? !curr.is_final : false;
+                              const isTentative =
+                                "is_final" in curr ? !curr.is_final : false;
                               const lastIndex = lines.length - 1;
                               return (
                                 <TranscriptLine
@@ -704,7 +673,10 @@ export function MeetingModule({
                   aria-busy={pending === "pause"}
                 >
                   {pending === "pause" ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <Loader2
+                      className="h-4 w-4 animate-spin"
+                      aria-hidden="true"
+                    />
                   ) : (
                     <Pause className="h-4 w-4" aria-hidden="true" />
                   )}
@@ -718,7 +690,10 @@ export function MeetingModule({
                   aria-busy={pending === "resume"}
                 >
                   {pending === "resume" ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <Loader2
+                      className="h-4 w-4 animate-spin"
+                      aria-hidden="true"
+                    />
                   ) : (
                     <Play className="h-4 w-4" aria-hidden="true" />
                   )}
@@ -731,7 +706,10 @@ export function MeetingModule({
                 aria-busy={pending === "stop"}
               >
                 {pending === "stop" ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <Loader2
+                    className="h-4 w-4 animate-spin"
+                    aria-hidden="true"
+                  />
                 ) : (
                   <Square className="h-4 w-4" aria-hidden="true" />
                 )}
@@ -755,157 +733,73 @@ export function MeetingModule({
                 aria-hidden="true"
               />
               <p className="text-sm text-kw-text-secondary">
-                {t("listen.meeting.finalizing")}
+                {t("listen.statusOverlay.finalizing")} · {sourceLabel}
               </p>
             </div>
           </KiwordCard>
         ) : (
-          // Preflight (uninitialized / idle / done). Mode is pinned by the
-          // sidebar tab — this surface therefore shows ONE mode's hero
-          // info card (signals + scenarios) followed by the mode-specific
-          // next step (pick an app for loopback modes, or a mic hint for
-          // dictation). The user never picks a "type of meeting" here.
-          <KiwordCard className="w-full max-w-xl p-6">
-            <div className="space-y-6">
-              <div
-                className={cn(
-                  "relative flex flex-col gap-3 rounded-kw-md border p-4",
-                  "border-kw-primary-500/50 bg-kw-bg-hover shadow-kw-sm",
-                )}
-              >
-                <div className="flex items-start gap-3">
-                  <span
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-kw-md border border-kw-primary-500/50 bg-kw-primary-50 text-kw-primary-600"
-                    aria-hidden="true"
+          <KiwordCard className="flex min-h-0 max-h-full w-full max-w-xl flex-col p-6">
+            <div className="flex min-h-0 flex-col gap-6 [&>button]:shrink-0 [&>p]:shrink-0">
+              <fieldset disabled={busy} className="shrink-0 space-y-3">
+                <legend className="mb-2 font-medium">
+                  {t("listen.capture.tracks")}
+                </legend>
+                {(
+                  [
+                    ["mic", micEnabled, setMicEnabled],
+                    ["app", appEnabled, setAppEnabled],
+                  ] as const
+                ).map(([key, checked, toggle]) => (
+                  <label
+                    key={key}
+                    className="flex cursor-pointer items-center gap-3"
                   >
-                    <currentModeOption.icon className="h-5 w-5" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium text-kw-text-primary">
-                      {currentModeOption.label}
-                    </p>
-                    <p className="mt-1 text-xs text-kw-text-secondary">
-                      {currentModeOption.description}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Signal-source chips: two fixed slots so the user can see
-                 * at a glance which audio tracks this tab records. */}
-                <div className="flex gap-2 text-xs">
-                  <span
-                    title={
-                      currentModeOption.micEnabled
-                        ? t("listen.meeting.signalMic")
-                        : `${t("listen.meeting.signalMic")} · ${t("listen.meeting.signalOff")}`
-                    }
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-kw-sm border px-2 py-0.5",
-                      currentModeOption.micEnabled
-                        ? "border-kw-primary-500/40 bg-kw-primary-50 text-kw-primary-700"
-                        : "border-kw-border bg-kw-bg-page text-kw-text-muted line-through opacity-70",
-                    )}
-                  >
-                    <Mic className="h-3 w-3" aria-hidden="true" />
-                    {t("listen.meeting.signalMic")}
-                  </span>
-                  <span
-                    title={
-                      loopbackActive
-                        ? t("listen.meeting.signalLoopback")
-                        : `${t("listen.meeting.signalLoopback")} · ${t("listen.meeting.signalOff")}`
-                    }
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-kw-sm border px-2 py-0.5",
-                      loopbackActive
-                        ? "border-kw-primary-500/40 bg-kw-primary-50 text-kw-primary-700"
-                        : "border-kw-border bg-kw-bg-page text-kw-text-muted line-through opacity-70",
-                    )}
-                  >
-                    <Volume2 className="h-3 w-3" aria-hidden="true" />
-                    {t("listen.meeting.signalLoopback")}
-                  </span>
-                </div>
-
-                <p className="text-xs text-kw-text-muted">
-                  {currentModeOption.scenarios}
-                </p>
-              </div>
-
-              {/* Mode-specific next-step block: the process picker shows
-               * for every mode — required for loopback modes, optional for
-               * dictation (adds the app's audio to the mic track). The mic
-               * hint above applies to dictation only. */}
-              {activeMode === "dictation" && (
-                <div className="flex items-start gap-2 rounded-kw-md border border-kw-border bg-kw-bg-page p-3 text-xs text-kw-text-secondary">
-                  <Info
-                    className="mt-0.5 h-4 w-4 shrink-0 text-kw-primary-500"
-                    aria-hidden="true"
-                  />
-                  <p>{t("listen.meeting.requiresMicHint")}</p>
-                </div>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => toggle(e.target.checked)}
+                      className="size-4 accent-kw-primary-600"
+                    />
+                    <span>{t(`listen.capture.${key}`)}</span>
+                  </label>
+                ))}
+              </fieldset>
+              {appEnabled && (
+                <ApplicationPicker
+                  processes={processes}
+                  selected={selected}
+                  disabled={busy}
+                  onSelect={(pid) => setSelectedPid(String(pid))}
+                  onRefresh={loadProcesses}
+                />
               )}
-              <div className="space-y-2 border-t border-kw-border pt-4">
-                <p className="text-xs text-kw-text-secondary">
-                  {requiresProcess
-                    ? t("listen.meeting.requiresProcess")
-                    : t("listen.meeting.optionalProcess")}
+              {!micEnabled && !appEnabled && (
+                <p role="status">{t("listen.capture.chooseTrack")}</p>
+              )}
+              {(selected || (!appEnabled && micEnabled)) && (
+                <p role="status" className="text-sm text-kw-text-secondary">
+                  {t("listen.capture.willCapture", {
+                    source: captureSourceLabel(t, mode, selected, true),
+                  })}
                 </p>
-                <label
-                  htmlFor="listen-meeting-process"
-                  className="block text-sm font-medium text-kw-text-primary"
-                >
-                  {requiresProcess
-                    ? t("listen.meeting.pickLabel")
-                    : t("listen.meeting.pickLabelOptional")}
-                </label>
-                  <div className="mt-2 flex items-center gap-2">
-                    <select
-                      id="listen-meeting-process"
-                      value={selectedPid}
-                      onChange={(e) => setSelectedPid(e.target.value)}
-                      disabled={processes === null || processes.length === 0}
-                      className="h-10 min-w-0 flex-1 rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary focus:outline-none focus:ring-2 focus:ring-kw-primary-500 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      <option value="">
-                        {processes === null
-                          ? t("listen.meeting.loading")
-                          : t("listen.meeting.pickPlaceholder")}
-                      </option>
-                      {processes?.map((p) => (
-                        <option key={p.process_id} value={String(p.process_id)}>
-                          {p.executable_name} — {p.window_title}
-                        </option>
-                      ))}
-                    </select>
-                    <KiwordButton
-                      variant="outline"
-                      size="icon"
-                      onClick={() => void loadProcesses()}
-                      disabled={processes === null}
-                      aria-label={t("listen.meeting.refresh")}
-                      title={t("listen.meeting.refresh")}
-                    >
-                      <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                    </KiwordButton>
-                  </div>
-                  {processes !== null && processes.length === 0 && (
-                    <p className="text-xs text-kw-text-secondary">
-                      {t("listen.meeting.empty")}
-                    </p>
-                  )}
-              </div>
-
+              )}
               <KiwordButton
                 className="w-full"
                 onClick={() => void onStart()}
-                disabled={busy || (requiresProcess && !selected)}
+                disabled={
+                  busy ||
+                  (!micEnabled && !appEnabled) ||
+                  (requiresProcess && !selected)
+                }
                 aria-busy={pending === "start"}
               >
                 {pending === "start" && (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <Loader2
+                    className="h-4 w-4 animate-spin"
+                    aria-hidden="true"
+                  />
                 )}
-                {startLabel}
+                {t("listen.capture.start")}
               </KiwordButton>
             </div>
           </KiwordCard>
@@ -914,6 +808,7 @@ export function MeetingModule({
 
       <Modal
         isOpen={confirmDiscard}
+        label={t("listen.meeting.discardConfirmTitle")}
         onClose={() => setConfirmDiscard(false)}
         className="w-full max-w-md"
       >

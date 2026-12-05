@@ -2,12 +2,19 @@ import React, { useEffect, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { Mic, MicOff } from "lucide-react";
+import type { CaptureProcess } from "@/bindings";
+import { captureSourceLabel } from "@listen/ui/utils/captureSource";
+import { CaptureAppIcon } from "@listen/ui/components/CaptureAppIcon";
+import { AppWindow, Mic, MicOff, Plus, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import "@listen/ui/theme/variables.css";
 import "@listen/ui/theme/listen.css";
 import { TranscriptLine } from "@listen/ui/components/TranscriptLine";
+import {
+  persistedSpeaker,
+  stampCaptionSpeaker,
+} from "@listen/ui/utils/captionSpeaker";
 
 // Mirrors listen::session::{SessionState, SessionMode} and the
 // ListenSessionStateEvent payload (bindings are regenerated in 4.6).
@@ -15,6 +22,8 @@ type SessionState = "idle" | "recording" | "paused" | "finalizing" | "done";
 type SessionMode = "meeting" | "lecture" | "dictation";
 
 interface ListenSessionStateEvent {
+  mic_unavailable?: boolean;
+  capture_source?: CaptureProcess | null;
   state: SessionState;
   mode?: SessionMode;
   mic_gated?: boolean | null;
@@ -86,8 +95,6 @@ const startListenSession = (
   mode: SessionMode,
   processId: number | null,
 ): Promise<unknown> => invoke("start_listen_session", { mode, processId });
-const stopListenSession = (): Promise<unknown> =>
-  invoke("stop_listen_session");
 const dismissMeetingPrompt = (
   providerId: string,
   processId: number,
@@ -96,6 +103,11 @@ const dismissMeetingPrompt = (
 // Hand-written invoke, same bundle-isolation rationale as the mirrors above.
 const getListenSessionState = (): Promise<ListenSessionStateEvent> =>
   invoke("get_listen_session_state");
+// Snapshot of the visible detection card (bindings.ts getPendingMeetingPrompt),
+// same hand-written invoke / bundle-isolation rationale.
+const getPendingMeetingPrompt =
+  (): Promise<MeetingDetectedEventMirror | null> =>
+    invoke("get_pending_meeting_prompt");
 
 // Manual mic-gate toggle (bindings.ts setListenMicGate): the mic badge
 // click. Backend re-emits ListenMicGateEvent, so the UI updates via the
@@ -103,15 +115,22 @@ const getListenSessionState = (): Promise<ListenSessionStateEvent> =>
 const setListenMicGate = (gated: boolean): Promise<void> =>
   invoke("set_listen_mic_gate", { gated });
 
+// Bring the main Handy window to the foreground (bindings.ts
+// showMainWindowCommand wraps show_main_window). Used by the pill's
+// double-click escape hatch so a session can return to the full app UI;
+// hand-written for the same bundle-isolation reason as the mirrors above.
+const showMainWindow = (): Promise<void> =>
+  invoke("show_main_window_command");
+
 // Transcript buffer cap shown in the expanded panel (FR-5); display-only,
 // the meeting record keeps every segment.
 const TRANSCRIPT_BUFFER_LIMIT = 50;
 
-const MODE_I18N_KEY: Record<SessionMode, string> = {
-  meeting: "listen.statusOverlay.modeMeeting",
-  lecture: "listen.statusOverlay.modeLecture",
-  dictation: "listen.statusOverlay.modeDictation",
-};
+// Short delay used to disambiguate the pill's single click (toggle the
+// transcript panel) from a double click (open the main window). Kept below
+// the OS double-click threshold so a fast double-click never flashes the
+// panel open first.
+const PILL_CLICK_DISAMBIGUATION_MS = 250;
 
 function formatElapsed(totalSeconds: number): string {
   const minutes = Math.floor(totalSeconds / 60);
@@ -119,9 +138,9 @@ function formatElapsed(totalSeconds: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-// Meeting prompt card (task 3.2): shared shell for the start prompt and
-// the end-hint variant. Hand-styled on kw-* tokens (see .prompt-card in
-// index.html); the overlay bundle cannot import KiwordButton.
+// Meeting prompt card (task 3.2): the meeting-start prompt. Hand-styled on
+// kw-* tokens (see .prompt-card in index.html); the overlay bundle cannot
+// import KiwordButton.
 interface PromptCardProps {
   eyebrow: string;
   subject: string;
@@ -147,7 +166,11 @@ const PromptCard: React.FC<PromptCardProps> = ({
       <div className="prompt-subject">{subject}</div>
       {identity && <div className="prompt-identity">{identity}</div>}
       <div className="prompt-actions">
-        <button type="button" className="prompt-btn primary" onClick={onPrimary}>
+        <button
+          type="button"
+          className="prompt-btn primary"
+          onClick={onPrimary}
+        >
           {primaryLabel}
         </button>
         <button
@@ -164,6 +187,9 @@ const PromptCard: React.FC<PromptCardProps> = ({
 
 const StatusOverlay: React.FC = () => {
   const { t } = useTranslation();
+  const [micUnavailable, setMicUnavailable] = useState(false);
+  const [source, setSource] = useState<CaptureProcess | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const [state, setState] = useState<SessionState>("idle");
   const [mode, setMode] = useState<SessionMode | null>(null);
   // Mic-gate badge state (meeting mode only): null when the session has no
@@ -184,21 +210,17 @@ const StatusOverlay: React.FC = () => {
   // Meeting prompt card state (task 3.2). The backend emits the detection
   // events unconditionally but only drives the native window for the real
   // card, so the webview mirrors the same gating: the start prompt shows
-  // only while Idle, the end hint only while a session this overlay started
-  // is recording that process (the event carries no session PID, and a
-  // session started from the main-window picker must never get a false
-  // hint here).
+  // only while Idle (meeting end auto-stops the session backend-side).
   const [meetingPrompt, setMeetingPrompt] =
     useState<MeetingDetectedEventMirror | null>(null);
-  const [endHint, setEndHint] = useState<MeetingEndedEventMirror | null>(null);
   // Latest session state for the event handlers (their closures register
   // once, so they read through refs instead of the hook state).
   const stateRef = useRef<SessionState>("idle");
-  // PID of the session started from this overlay's Start button; null when
-  // the session was started elsewhere (or not at all).
-  const overlaySessionPidRef = useRef<number | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
+  // Pending single-click toggle, held briefly so a double-click can cancel
+  // it and open the main window instead (see the handlers below).
+  const pillClickTimer = useRef<number | null>(null);
 
   // Apply a session-state payload to the UI; shared by the live event and
   // the mount-time snapshot so both paths stay in sync.
@@ -208,6 +230,7 @@ const StatusOverlay: React.FC = () => {
     // window reset is owned by the Rust side (set_session_state), so we
     // deliberately do NOT call the expanded command here (design D3).
     if (payload.state === "idle" || payload.state === "done") {
+      setWarning(null);
       setElapsed(0);
       setMode(null);
       setMicGate(null);
@@ -216,16 +239,15 @@ const StatusOverlay: React.FC = () => {
       setCaptions([]);
       pinnedRef.current = true;
       activeSpeakerRef.current = null;
-      overlaySessionPidRef.current = null;
       setMeetingPrompt(null);
-      setEndHint(null);
     } else {
       // Session wins: any live session retires a visible meeting card
       // (task 6.2d); the Rust side already reset the native form.
       setMeetingPrompt(null);
-      setEndHint(null);
     }
-    if (payload.state === "recording" && payload.mode) {
+    setMicUnavailable(Boolean(payload.mic_unavailable));
+    setSource(payload.capture_source ?? null);
+    if (payload.state !== "done" && payload.state !== "idle" && payload.mode) {
       setMode(payload.mode);
     }
     // Sync the badge from the authoritative snapshot (event payloads omit
@@ -233,7 +255,10 @@ const StatusOverlay: React.FC = () => {
     setMicGate(
       payload.mic_gated == null
         ? null
-        : { gated: payload.mic_gated, auto: payload.mic_auto_suspended ?? false },
+        : {
+            gated: payload.mic_gated,
+            auto: payload.mic_auto_suspended ?? false,
+          },
     );
     stateRef.current = payload.state;
     setState(payload.state);
@@ -245,6 +270,12 @@ const StatusOverlay: React.FC = () => {
       (event) => applySessionState(event.payload),
     );
     // Live talker transitions from the meeting observer (FR-5 live view).
+    const unlistenError = listen("listen-transcript-failed", () =>
+      setWarning("listen.meeting.transcriptErrorTitle"),
+    );
+    const unlistenSilent = listen("listen-loopback-silent-event", () =>
+      setWarning("listen.meeting.loopbackSilentTitle"),
+    );
     const unlistenSpeaker = listen<ListenSpeakerActiveEventMirror>(
       "listen-speaker-active-event",
       (event) => {
@@ -268,6 +299,9 @@ const StatusOverlay: React.FC = () => {
     const unlistenTranscript = listen<ListenTranscriptEventMirror>(
       "listen-transcript-event",
       (event) => {
+        setWarning((current) =>
+          current === "listen.meeting.transcriptErrorTitle" ? null : current,
+        );
         const segment = event.payload;
         setSegments((prev) => {
           // A changed meeting_id means a new session: start a fresh buffer
@@ -307,8 +341,14 @@ const StatusOverlay: React.FC = () => {
           const next: StreamCaptionEventMirror = {
             line_id: cap.line_id,
             // The caption worker sends no name; stamp the line with the
-            // live talker (restamped on every tentative rewrite).
-            speaker: cap.speaker?.trim() || activeSpeakerRef.current || "",
+            // live talker while it is first spoken. The stamp sticks (see
+            // stampCaptionSpeaker) and a final line shows its persisted row.
+            speaker: stampCaptionSpeaker(
+              cap.speaker,
+              idx >= 0 ? prev[idx].speaker : undefined,
+              cap.text ?? "",
+              activeSpeakerRef.current,
+            ),
             text: cap.text ?? "",
             start_ms: cap.start_ms ?? 0,
             is_final: cap.is_final ?? false,
@@ -325,15 +365,13 @@ const StatusOverlay: React.FC = () => {
         });
       },
     );
-    // Meeting detection cards (task 3.2): start prompt while Idle, end
-    // hint while this overlay's session records the ended process. The
+    // Meeting detection card (task 3.2): start prompt while Idle. The
     // MeetingEndedEvent arrives for every meeting, so a stale start prompt
     // for the same anchor is dropped in all cases.
     const unlistenDetected = listen<MeetingDetectedEventMirror>(
       "meeting-detected-event",
       (event) => {
         if (stateRef.current !== "idle") return;
-        setEndHint(null);
         setMeetingPrompt(event.payload);
       },
     );
@@ -347,13 +385,6 @@ const StatusOverlay: React.FC = () => {
             ? null
             : prev,
         );
-        if (
-          (stateRef.current === "recording" ||
-            stateRef.current === "paused") &&
-          overlaySessionPidRef.current === event.payload.process_id
-        ) {
-          setEndHint(event.payload);
-        }
       },
     );
     // Authoritative snapshot on mount: state events are one-shot, so one
@@ -362,8 +393,17 @@ const StatusOverlay: React.FC = () => {
     void getListenSessionState()
       .then(applySessionState)
       .catch(() => {});
+    // Same race applies to the detection card: the native window may
+    // already show the Prompt form while the one-shot event was lost.
+    void getPendingMeetingPrompt()
+      .then((prompt) => {
+        if (prompt && stateRef.current === "idle") setMeetingPrompt(prompt);
+      })
+      .catch(() => {});
     return () => {
       unlistenState.then((dispose) => dispose());
+      unlistenError.then((dispose) => dispose());
+      unlistenSilent.then((dispose) => dispose());
       unlistenSpeaker.then((dispose) => dispose());
       unlistenMicGate.then((dispose) => dispose());
       unlistenTranscript.then((dispose) => dispose());
@@ -392,8 +432,7 @@ const StatusOverlay: React.FC = () => {
   const handleScroll = () => {
     const el = listRef.current;
     if (!el) return;
-    pinnedRef.current =
-      el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+    pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
   };
 
   const toggleExpanded = () => {
@@ -403,6 +442,36 @@ const StatusOverlay: React.FC = () => {
     // Rust-side only, so the terminal path never reaches this call.
     void setListenStatusOverlayExpanded(next).catch(() => {});
   };
+
+  // The pill carries two gestures: a single click toggles the transcript
+  // panel, a double click opens the main window. Hold the single-click
+  // toggle briefly so a fast double click cancels it instead of flashing
+  // the panel open and immediately closed.
+  const handlePillClick = () => {
+    if (pillClickTimer.current != null) return;
+    pillClickTimer.current = window.setTimeout(() => {
+      pillClickTimer.current = null;
+      toggleExpanded();
+    }, PILL_CLICK_DISAMBIGUATION_MS);
+  };
+
+  const handlePillDoubleClick = () => {
+    if (pillClickTimer.current != null) {
+      window.clearTimeout(pillClickTimer.current);
+      pillClickTimer.current = null;
+    }
+    void showMainWindow().catch(() => {});
+  };
+
+  // Drop any pending toggle if the overlay unmounts mid-gesture.
+  useEffect(
+    () => () => {
+      if (pillClickTimer.current != null) {
+        window.clearTimeout(pillClickTimer.current);
+      }
+    },
+    [],
+  );
 
   // Idle/done fall through to "starting": the pill is hidden in terminal
   // states, so that branch only renders in the start-up gap between the
@@ -423,44 +492,51 @@ const StatusOverlay: React.FC = () => {
   // Mic badge (meeting mode): mic icon while the mic feeds the mix, mic-off
   // while suspended by meeting self-mute detection or a manual toggle.
   // Clicking toggles the gate (backend re-emits the gate event).
-  const micBadge = micGate ? (
-    <span
-      role="button"
-      tabIndex={0}
-      className={`mic-badge ${micGate.gated ? "gated" : "open"}`}
-      aria-label={
-        micGate.gated
-          ? micGate.auto
-            ? t("listen.statusOverlay.micAutoSuspended")
-            : t("listen.statusOverlay.micSuspended")
-          : t("listen.statusOverlay.micRecording")
-      }
-      title={
-        micGate.gated
-          ? micGate.auto
-            ? t("listen.statusOverlay.micAutoSuspended")
-            : t("listen.statusOverlay.micSuspended")
-          : t("listen.statusOverlay.micRecording")
-      }
-      onClick={(e) => {
-        // The pill itself toggles expand/collapse; the badge must not.
-        e.stopPropagation();
-        void setListenMicGate(!micGate.gated).catch(() => {});
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
+  const micBadge =
+    micGate && !micUnavailable ? (
+      <span
+        role="button"
+        tabIndex={0}
+        className={`mic-badge ${micGate.gated ? "gated" : "open"}`}
+        aria-label={
+          micGate.gated
+            ? micGate.auto
+              ? t("listen.statusOverlay.micAutoSuspended")
+              : t("listen.statusOverlay.micSuspended")
+            : t("listen.statusOverlay.micRecording")
+        }
+        title={
+          micGate.gated
+            ? micGate.auto
+              ? t("listen.statusOverlay.micAutoSuspended")
+              : t("listen.statusOverlay.micSuspended")
+            : t("listen.statusOverlay.micRecording")
+        }
+        onClick={(e) => {
+          // The pill itself toggles expand/collapse; the badge must not.
           e.stopPropagation();
           void setListenMicGate(!micGate.gated).catch(() => {});
-        }
-      }}
-    >
-      {micGate.gated ? <MicOff size={13} /> : <Mic size={13} />}
-    </span>
-  ) : null;
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            e.stopPropagation();
+            void setListenMicGate(!micGate.gated).catch(() => {});
+          }
+        }}
+      >
+        {micGate.gated ? <MicOff size={13} /> : <Mic size={13} />}
+      </span>
+    ) : null;
 
-  // Meeting card (start prompt or end hint) replaces the whole session UI;
-  // the native window is already sized for the Prompt form Rust-side.
+  const hasMic = mode != null && mode !== "lecture";
+  const hasApp = mode != null && (mode !== "dictation" || source != null);
+  const sourceLabel = mode
+    ? captureSourceLabel(t, mode, source, true, micUnavailable)
+    : "";
+
+  // Meeting start prompt replaces the whole session UI; the native window
+  // is already sized for the Prompt form Rust-side.
   if (meetingPrompt) {
     const prompt = meetingPrompt;
     return (
@@ -471,10 +547,7 @@ const StatusOverlay: React.FC = () => {
         primaryLabel={t("listen.statusOverlay.startTranscription")}
         onPrimary={() => {
           setMeetingPrompt(null);
-          overlaySessionPidRef.current = prompt.process_id;
-          void startListenSession("meeting", prompt.process_id).catch(
-            () => {},
-          );
+          void startListenSession("meeting", prompt.process_id).catch(() => {});
         }}
         secondaryLabel={t("listen.statusOverlay.dismiss")}
         onSecondary={() => {
@@ -483,27 +556,6 @@ const StatusOverlay: React.FC = () => {
             prompt.provider_id,
             prompt.process_id,
           ).catch(() => {});
-        }}
-      />
-    );
-  }
-  if (endHint) {
-    const hint = endHint;
-    return (
-      <PromptCard
-        eyebrow={t("listen.statusOverlay.meetingEnded")}
-        subject={hint.meeting_title}
-        primaryLabel={t("listen.statusOverlay.stopTranscription")}
-        onPrimary={() => {
-          setEndHint(null);
-          void stopListenSession().catch(() => {});
-        }}
-        secondaryLabel={t("listen.statusOverlay.continueRecording")}
-        onSecondary={() => {
-          setEndHint(null);
-          void dismissMeetingPrompt(hint.provider_id, hint.process_id).catch(
-            () => {},
-          );
         }}
       />
     );
@@ -530,17 +582,25 @@ const StatusOverlay: React.FC = () => {
                 </div>
               );
             }
+            // A final caption shows the name of the persisted row that
+            // covers it, not its live stamp.
+            const nameOf = (
+              l: StreamCaptionEventMirror | ListenTranscriptEventMirror,
+            ) =>
+              "line_id" in l && l.is_final
+                ? (persistedSpeaker(segments, l.start_ms) ?? l.speaker)
+                : (l.speaker ?? "");
             return lines.map((line, index) => {
               const prev = lines[index - 1];
-              const currSp = line.speaker?.trim() ?? "";
-              const prevSp = prev?.speaker?.trim() ?? "";
+              const speaker = nameOf(line);
+              const currSp = speaker.trim();
+              const prevSp = prev ? nameOf(prev).trim() : "";
               const isChange =
                 index === 0 ||
                 (currSp.length === 0 && prevSp.length === 0
                   ? false
                   : currSp !== prevSp);
               const start = "start_ms" in line ? line.start_ms : 0;
-              const speaker = "speaker" in line ? line.speaker ?? "" : "";
               const text = "text" in line ? line.text : "";
               const isTentative = "is_final" in line ? !line.is_final : false;
               const key =
@@ -562,21 +622,53 @@ const StatusOverlay: React.FC = () => {
           })()}
         </div>
       )}
-      <button
-        type="button"
-        className="status-pill"
-        aria-label={expandLabel}
-        title={expandLabel}
-        onClick={toggleExpanded}
-      >
-        <span className={`status-dot ${state}`} />
-        {micBadge}
-        <span className="status-label">{label}</span>
-        {state !== "finalizing" && (
-          <span className="status-time">{formatElapsed(elapsed)}</span>
+      <div className="status-pill" onDoubleClick={handlePillDoubleClick}>
+        <button
+          type="button"
+          className="pill-action"
+          aria-label={expandLabel}
+          title={expandLabel}
+          onClick={handlePillClick}
+        >
+          <span className={`status-dot ${state}`} />
+          <span className="status-label">{warning ? t(warning) : label}</span>
+          {state !== "finalizing" && (
+            <span className="status-time">{formatElapsed(elapsed)}</span>
+          )}
+        </button>
+        {mode && (
+          <span
+            className="capture-icons"
+            role="group"
+            aria-label={sourceLabel}
+            title={sourceLabel}
+          >
+            {hasMic &&
+              (micBadge ??
+                (micUnavailable ? <MicOff size={16} /> : <Mic size={16} />))}
+            {hasMic && hasApp && <Plus size={10} aria-hidden="true" />}
+            {hasApp &&
+              (source ? (
+                <CaptureAppIcon app={source} size={19} />
+              ) : (
+                <AppWindow size={18} />
+              ))}
+          </span>
         )}
-        {mode && <span className="status-mode">{t(MODE_I18N_KEY[mode])}</span>}
-      </button>
+        <button
+          type="button"
+          className="pill-close"
+          aria-label={t("listen.capture.hide")}
+          title={t("listen.capture.hide")}
+          onClick={() =>
+            void invoke("set_listen_status_overlay_visible", {
+              visible: false,
+            }).catch(console.error)
+          }
+        >
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
     </div>
   );
 };

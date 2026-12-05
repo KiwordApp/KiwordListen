@@ -6,6 +6,9 @@ dist/
 # Internal docs (reference only, not published)
 docs/
 
+# Reference project (competitor analysis, not published)
+Meetily/
+
 # 日志与环境变量
 *.log
 .env
@@ -14,3 +17,11 @@ docs/
 # 编辑器与系统文件
 .DS_Store
 Thumbs.db
+
+# Local build output, scratch files, and agent tooling (not published)
+server/target/
+.dbg/
+.worktrees/
+.agents/
+skills-lock.json
+handy_core/src-tauri/fit_out.txt

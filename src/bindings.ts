@@ -1201,7 +1201,7 @@ export type BindingResponse = { success: boolean; binding: ShortcutBinding | nul
  * One eligible capture target (FR-1): a visible application window the
  * user can pick as the Meeting loopback source.
  */
-export type CaptureProcess = { process_id: number; executable_name: string; window_title: string }
+export type CaptureProcess = { icon_url?: string | null; process_id: number; executable_name: string; window_title: string }
 /**
  * Picker scope (FR8): Meeting lists only the conferencing apps a provider
  * claims; Lecture/Dictation keep the full eligible list.
@@ -1311,7 +1311,7 @@ export type LLMPrompt = { id: string; name: string; prompt: string }
  * Session state broadcast to the status overlay webview and the main
  * window; mirrors the shape of upstream `StreamPhaseEvent`.
  */
-export type ListenSessionStateEvent = { state: SessionState; mode?: SessionMode | null }
+export type ListenSessionStateEvent = { overlay_visible: boolean; mic_unavailable: boolean; capture_source: CaptureProcess | null; state: SessionState; mode?: SessionMode | null }
 /**
  * Live "who is talking right now" broadcast (FR-5 live view). The streaming
  * caption worker is decoupled from the speaker timeline, so the overlay
@@ -1320,8 +1320,9 @@ export type ListenSessionStateEvent = { state: SessionState; mode?: SessionMode 
  */
 export type ListenSpeakerActiveEvent = { 
 /**
- * Currently unmuted participant (newest unmute wins); `None` when
- * nobody is speaking — the UI hides the label.
+ * Live talker under the same rules as the persisted attribution (see
+ * `speaker::live_speaker`); `None` when nobody is backed — the UI hides
+ * the label.
  */
 speaker?: string | null }
 /**

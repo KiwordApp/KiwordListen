@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
 use super::contacts::{ContactEntry, ContactProvider};
+use crate::adapters::meeting_detection::win_monitor::MeetingDetectedEvent;
 use super::processes::{ensure_process_eligible, list_capture_processes, CaptureProcess};
 use super::session::{SessionManager, SessionMode};
 use super::status_overlay::ListenSessionStateEvent;
@@ -127,22 +128,22 @@ pub enum CaptureProcessKind {
 
 #[tauri::command]
 #[specta::specta]
-pub fn list_listen_capture_processes(
+pub async fn list_listen_capture_processes(
     kind: CaptureProcessKind,
 ) -> Result<Vec<CaptureProcess>, String> {
-    list_capture_processes()
-        .map(|processes| match kind {
-            CaptureProcessKind::All => processes,
-            CaptureProcessKind::Meeting => processes
-                .into_iter()
-                .filter(|p| {
-                    crate::adapters::meeting_detection::matches_any_executable(
-                        &p.executable_name,
-                    )
-                })
-                .collect(),
-        })
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut processes = list_capture_processes().map_err(|error| error.to_string())?;
+        if matches!(kind, CaptureProcessKind::Meeting) {
+            processes.retain(|p| crate::adapters::meeting_detection::matches_any_executable(&p.executable_name));
+        }
+        #[cfg(windows)]
+        for process in &mut processes {
+            process.icon_url = super::processes::process_icon(process.process_id);
+        }
+        Ok(processes)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // Meeting auto-detection (FR5): user dismissal of the overlay prompt card.
@@ -156,6 +157,18 @@ pub fn dismiss_meeting_prompt(app: AppHandle, provider_id: String, process_id: u
     crate::adapters::meeting_detection::win_monitor::dismiss(&app, &provider_id, process_id);
     #[cfg(not(windows))]
     let _ = (&app, &provider_id, process_id);
+}
+
+/// Snapshot of the visible meeting-start prompt for overlay (re)initialization;
+/// `None` when no card is showing. The one-shot detection events cannot reach
+/// a webview whose listeners are not up yet (startup race, reload).
+#[tauri::command]
+#[specta::specta]
+pub fn get_pending_meeting_prompt() -> Option<MeetingDetectedEvent> {
+    #[cfg(windows)]
+    return crate::adapters::meeting_detection::win_monitor::pending_prompt();
+    #[cfg(not(windows))]
+    return None;
 }
 
 /// FR12: enable/disable automatic meeting detection. Persisted in the
@@ -256,7 +269,11 @@ pub async fn cancel_listen_session(
 #[specta::specta]
 pub fn get_listen_session_state(manager: State<'_, SessionManager>) -> ListenSessionStateEvent {
     let mic_gate = manager.mic_gate_state();
+    let (overlay_visible, capture_source, mic_unavailable) = manager.overlay_details();
     ListenSessionStateEvent {
+        overlay_visible,
+        mic_unavailable,
+        capture_source,
         state: manager.state(),
         mode: manager.mode(),
         mic_gated: mic_gate.map(|(gated, _)| gated),

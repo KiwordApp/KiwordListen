@@ -23,7 +23,7 @@ export const CloseButton: React.FC<CloseButtonProps> = ({
       onClick={onClick}
       aria-label={ariaLabel}
       className={cn(
-        "absolute right-4 top-4 grid h-8 w-8 place-items-center rounded-full bg-kw-gray-100 text-kw-text-secondary transition-colors hover:bg-kw-gray-200 hover:text-kw-text-primary dark:bg-kw-gray-800 dark:hover:bg-kw-gray-700",
+        "absolute right-4 top-4 grid h-8 w-8 place-items-center rounded-kw-md text-kw-text-secondary transition-colors hover:bg-kw-bg-hover hover:text-kw-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kw-primary-500",
         className,
       )}
     >

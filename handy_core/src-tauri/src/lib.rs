@@ -151,9 +151,7 @@ fn apply_startup_activation_policy(app: &mut tauri::App, headless_mode: bool) {
     let settings = settings::get_settings(app.handle());
 
     let should_hide = settings.start_hidden || cli_args.start_hidden;
-    let tray_available = settings.show_tray_icon && !cli_args.no_tray;
-
-    if should_hide && tray_available {
+    if should_hide {
         log::info!("Starting hidden with tray available: launching as Accessory (no Dock icon)");
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
@@ -365,11 +363,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // Initialize tray menu with idle state
     tray::update_tray_menu(app_handle);
 
-    // Apply show_tray_icon setting
     let settings = settings::get_settings(app_handle);
-    if !settings.show_tray_icon {
-        tray::set_tray_visibility(app_handle, false);
-    }
 
     // Refresh tray menu when model state changes
     let app_handle_for_listener = app_handle.clone();
@@ -789,8 +783,18 @@ pub fn run(cli_args: CliArgs) {
             listen::commands::create_listen_speaker,
             listen::commands::rename_listen_speaker,
             listen::commands::delete_listen_speaker,
+            listen::skills::read_listen_skill_prompt,
+            listen::skills::listen_skill_snapshot,
+            listen::skills::save_listen_custom_skill,
+            listen::skills::refresh_listen_skills,
+            listen::skills::manage_listen_skill,
+            listen::skills::open_listen_skill_agent,
             listen::claude_connect::connect_listen_claude_desktop,
+            listen::claude_connect::disconnect_listen_claude_desktop,
             listen::claude_connect::restart_listen_claude_desktop,
+            listen::claude_connect::connect_listen_claude_code,
+            listen::claude_connect::disconnect_listen_claude_code,
+            listen::claude_connect::get_mcp_status,
             listen::commands::list_listen_capture_processes,
             listen::commands::start_listen_session,
             listen::commands::pause_listen_session,
@@ -800,7 +804,9 @@ pub fn run(cli_args: CliArgs) {
             listen::commands::get_listen_session_state,
             listen::commands::set_listen_mic_gate,
             listen::status_overlay::set_listen_status_overlay_expanded,
+            listen::status_overlay::set_listen_status_overlay_visible,
             listen::commands::dismiss_meeting_prompt,
+            listen::commands::get_pending_meeting_prompt,
             listen::commands::change_auto_detect_meetings_setting,
         ])
         .events(collect_events![
@@ -812,6 +818,7 @@ pub fn run(cli_args: CliArgs) {
             listen::session::ListenTranscriptEvent,
             listen::session::ListenTranscriptFailed,
             listen::session::ListenSpeakerActiveEvent,
+            listen::session::ListenSpeakerAttributionEvent,
             listen::session::ListenMicGateEvent,
             listen::loopback_silence::ListenLoopbackSilentEvent,
             crate::adapters::meeting_detection::win_monitor::MeetingDetectedEvent,
@@ -848,7 +855,10 @@ pub fn run(cli_args: CliArgs) {
         .plugin(
             LogBuilder::new()
                 .level(log::LevelFilter::Trace) // Set to most verbose level globally
-                .max_file_size(500_000)
+                // Large enough that a debug-verbosity session keeps hours of
+                // history; 500KB rotated away the log line explaining a
+                // mid-session stream worker death within ~4 minutes.
+                .max_file_size(2_000_000)
                 .rotation_strategy(RotationStrategy::KeepOne)
                 .clear_targets()
                 .targets([
@@ -1086,48 +1096,26 @@ pub fn run(cli_args: CliArgs) {
                 let _ = crate::managers::transcription::get_available_accelerators();
             });
 
-            // Hide tray icon if --no-tray was passed
-            if cli_args.no_tray {
-                tray::set_tray_visibility(&app_handle, false);
-            }
-
             // Show main window only if not starting hidden.
             // CLI --start-hidden flag overrides the setting.
             // But if permission onboarding is required, always show the window.
             let should_hide = settings.start_hidden || cli_args.start_hidden;
             let should_force_show = should_force_show_permissions_window(&app_handle);
 
-            // If start_hidden but tray is disabled, we must show the window
-            // anyway. Without a tray icon, the dock is the only way back in.
-            // Keep in sync with `apply_startup_activation_policy` (macOS).
-            let tray_available = settings.show_tray_icon && !cli_args.no_tray;
-            if should_force_show || !should_hide || !tray_available {
+            if should_force_show || !should_hide {
                 show_main_window(&app_handle);
             }
 
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            tauri::WindowEvent::CloseRequested { api, .. } => {
+            tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                 api.prevent_close();
-                let _res = window.hide();
-
-                #[cfg(target_os = "macos")]
-                {
-                    let settings = get_settings(window.app_handle());
-                    let tray_visible =
-                        settings.show_tray_icon && !window.app_handle().state::<CliArgs>().no_tray;
-                    if tray_visible {
-                        // Tray is available: hide the dock icon, app lives in the tray
-                        let res = window
-                            .app_handle()
-                            .set_activation_policy(tauri::ActivationPolicy::Accessory);
-                        if let Err(e) = res {
-                            log::error!("Failed to set activation policy: {}", e);
-                        }
-                    }
-                    // No tray: keep the dock icon visible so the user can reopen
+                if let Err(error) = window.hide() {
+                    log::error!("Failed to hide the main window to the tray: {error}");
                 }
+                #[cfg(target_os = "macos")]
+                let _ = window.app_handle().set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
             tauri::WindowEvent::ThemeChanged(theme) => {
                 log::info!("Theme changed to: {:?}", theme);
@@ -1166,7 +1154,7 @@ pub fn run(cli_args: CliArgs) {
         // exit until the live session is finalized; the listen module then
         // re-requests it, so the teardown below runs last.
         tauri::RunEvent::ExitRequested { code, api, .. } => {
-            if listen::session::hold_exit_for_finalize(app, *code) {
+            if code.is_none() || listen::session::hold_exit_for_finalize(app, *code) {
                 api.prevent_exit();
             }
         }

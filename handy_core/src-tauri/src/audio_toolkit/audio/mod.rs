@@ -10,7 +10,7 @@ pub use device::{list_input_devices, list_output_devices, CpalDeviceInfo};
 pub use external_session::{
     next_session_id, ExternalAudioFrame, ExternalAudioSession, FailedSegment, PostProcessor,
     ReadySegment, SegmentTranscriber, SessionEvent, SessionId, SessionOptions, TrackId,
-    TranscribeError, TranscriptSegment, VadFactory,
+    TrackSegmenter, TranscribeError, TranscriptSegment, VadFactory,
 };
 pub use recorder::{
     is_microphone_access_denied, is_no_input_device_error, AudioRecorder, VadPolicy,

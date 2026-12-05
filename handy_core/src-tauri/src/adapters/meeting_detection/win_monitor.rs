@@ -7,10 +7,9 @@
 // the two tauri-specta events the frontend listens to:
 //
 //   Started → announce `MeetingDetectedEvent`; show the start prompt when
-//             the session is Idle and the anchor is not dismissed.
+//             the session is Idle and the meeting instance was not declined.
 //   Ended   → announce `MeetingEndedEvent`; hide a stale start prompt, or
-//             offer the end hint when a session is recording this process
-//             (exactly once per hint cycle).
+//             auto-stop a session that is recording the ended process.
 //
 // All mutating state lives in one global `MonitorState`; the tick computes
 // state transitions under the lock and applies overlay/event side effects
@@ -18,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -70,8 +69,8 @@ enum StartAction {
 enum EndAction {
     /// A visible start prompt for the ended meeting must go.
     HidePrompt,
-    /// Offer the end hint for this anchor (session is recording it).
-    Hint(SessionAnchor),
+    /// A session is recording the ended process: stop and finalize it.
+    AutoStop,
     /// Nothing.
     None,
 }
@@ -80,105 +79,122 @@ enum EndAction {
 #[derive(Debug, PartialEq, Eq)]
 enum DismissAction {
     HidePrompt,
-    HideHint,
     None,
+}
+
+/// Identity of one meeting instance: the process plus the instant its
+/// detection crossed the Started threshold. A declined meeting is muted by
+/// this pair, so mid-meeting title changes and quick re-joins (same
+/// instance) can never re-arm the prompt, while a genuinely new meeting
+/// (fresh start time) prompts again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EndedMeeting {
+    process_id: u32,
+    ended_at: Instant,
+    started_at: Instant,
+}
+
+/// A detection loss shorter than this is the same meeting coming back
+/// (window minimized past the debounce, lock screen, …); anything later is
+/// a new meeting on the same process.
+const REJOIN_COOLDOWN: Duration = Duration::from_secs(90);
+
+/// Start time of a detection reappearing within the cooldown: continues
+/// the ended instance; anything else starts fresh at `now`.
+fn continue_or_start(last_ended: Option<&EndedMeeting>, process_id: u32, now: Instant) -> Instant {
+    match last_ended {
+        Some(ended)
+            if ended.process_id == process_id
+                && now.duration_since(ended.ended_at) < REJOIN_COOLDOWN =>
+        {
+            ended.started_at
+        }
+        _ => now,
+    }
 }
 
 /// Backend prompt state machine (FR5). Pure logic: the monitor applies the
 /// returned actions through the overlay seam and the event bus.
-///
-/// Note: `end_hint_dismissed` keys on the anchor (not a bare bool) so the
-/// dismissal mutes exactly the meeting the user pressed Continue on; a new
-/// subject or process starts a fresh hint cycle (task 6.2e: "Continue
-/// keeps recording without further hints" — for THIS meeting).
 #[derive(Debug, Default)]
 struct PromptState {
-    /// Start prompt currently visible (session is Idle).
-    active: Option<DetectedMeeting>,
-    /// Anchor of the end hint currently visible.
-    end_hint_shown: Option<SessionAnchor>,
-    /// Anchor the user dismissed (start prompt); never re-raised while
-    /// current; lifted when the meeting ends or the anchor changes.
-    suppressed: Option<SessionAnchor>,
-    /// Anchor whose end hint the user dismissed (Continue).
-    end_hint_dismissed: Option<SessionAnchor>,
+    /// Start prompt currently visible (session is Idle), with the start
+    /// time that identifies its meeting instance.
+    active: Option<(DetectedMeeting, Instant)>,
+    /// The meeting instance the user declined: never re-prompted, even
+    /// across title changes or a re-join within the cooldown.
+    suppressed: Option<(u32, Instant)>,
+    /// Most recent ended meeting, for rejoin-cooldown bookkeeping.
+    last_ended: Option<EndedMeeting>,
 }
 
 impl PromptState {
     /// A meeting just crossed the Started threshold.
-    fn on_started(&mut self, meeting: DetectedMeeting, session_idle: bool) -> StartAction {
-        let anchor = SessionAnchor::of(&meeting);
-        // A different anchor ends the previous hint cycle (subject/PID
-        // change ⇒ fresh hints); the same anchor stays muted (6.2e).
-        if self.end_hint_dismissed.as_ref() != Some(&anchor) {
-            self.end_hint_dismissed = None;
-        }
-        // Observing a different anchor lifts the dismissal (FR5).
-        if self.suppressed.as_ref() != Some(&anchor) {
-            self.suppressed = None;
-        }
+    fn on_started(
+        &mut self,
+        meeting: DetectedMeeting,
+        session_idle: bool,
+        started_at: Instant,
+    ) -> StartAction {
         // Session wins (task 6.2d): never interrupt a live session, and a
-        // dismissed anchor stays quiet while it remains current.
-        if !session_idle || self.suppressed.as_ref() == Some(&anchor) {
+        // declined meeting instance stays quiet for its whole life.
+        if !session_idle || self.suppressed == Some((meeting.process_id, started_at)) {
             return StartAction::None;
         }
-        self.active = Some(meeting.clone());
+        self.active = Some((meeting.clone(), started_at));
         StartAction::Prompt(meeting)
     }
 
     /// A meeting just crossed the Ended threshold (task 2.4 routing).
-    fn on_ended(&mut self, anchor: &SessionAnchor, session_pid: Option<u32>) -> EndAction {
-        // Housekeeping per task 2.4: a dismissal of the ended anchor is
-        // stale (the next meeting cycle prompts again).
-        if self.suppressed.as_ref() == Some(anchor) {
-            self.suppressed = None;
-        }
+    fn on_ended(
+        &mut self,
+        anchor: &SessionAnchor,
+        session_pid: Option<u32>,
+        started_at: Instant,
+        now: Instant,
+    ) -> EndAction {
+        // Bookkeeping: remember the end so a quick re-join continues this
+        // meeting instance (and its suppression) instead of re-arming.
+        self.last_ended = Some(EndedMeeting {
+            process_id: anchor.process_id,
+            ended_at: now,
+            started_at,
+        });
         // A visible start prompt for this meeting just became stale.
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|meeting| SessionAnchor::of(meeting) == *anchor)
-        {
-            self.active = None;
-            return EndAction::HidePrompt;
+        if let Some((meeting, _)) = &self.active {
+            if SessionAnchor::of(meeting) == *anchor {
+                self.active = None;
+                return EndAction::HidePrompt;
+            }
         }
-        // Recording this very meeting? Offer stop-and-finalize once per
-        // hint cycle; a dismissed hint mutes exactly this anchor.
-        if session_pid == Some(anchor.process_id)
-            && self.end_hint_dismissed.as_ref() != Some(anchor)
-        {
-            self.end_hint_shown = Some(anchor.clone());
-            return EndAction::Hint(anchor.clone());
+        // Recording this very meeting? Stop and finalize automatically.
+        if session_pid == Some(anchor.process_id) {
+            return EndAction::AutoStop;
         }
         EndAction::None
     }
 
     /// The user pressed Dismiss on the visible card (task 2.6). Only the
-    /// currently shown anchor is affected.
+    /// currently shown meeting is affected; it is muted by its instance
+    /// identity (process + start time), not its title.
     fn on_dismiss(&mut self, provider_id: &str, process_id: u32) -> DismissAction {
-        if let Some(meeting) = &self.active {
+        if let Some((meeting, started_at)) = &self.active {
             if meeting.provider_id == provider_id && meeting.process_id == process_id {
-                let meeting = self.active.take().expect("checked above");
-                self.suppressed = Some(SessionAnchor::of(&meeting));
+                let (_, started_at) = self.active.take().expect("checked above");
+                self.suppressed = Some((process_id, started_at));
                 return DismissAction::HidePrompt;
-            }
-        }
-        if let Some(anchor) = &self.end_hint_shown {
-            if anchor.provider_id == provider_id && anchor.process_id == process_id {
-                let anchor = self.end_hint_shown.take().expect("checked above");
-                self.end_hint_dismissed = Some(anchor);
-                return DismissAction::HideHint;
             }
         }
         DismissAction::None
     }
 }
 
-/// One per-(provider, pid) debounce slot plus the last confirmed subject,
-/// which the Ended transition needs to build the anchor/event payload.
+/// One per-(provider, pid) debounce slot plus the meeting's start time and
+/// last confirmed subject, which the Ended transition needs to build the
+/// anchor/event payload.
 #[derive(Default)]
 struct DebounceEntry {
     state: DebounceState,
+    meeting_started_at: Option<Instant>,
     last_title: Option<String>,
 }
 
@@ -233,11 +249,31 @@ pub fn dismiss(app: &AppHandle, provider_id: &str, process_id: u32) {
         state.prompt.on_dismiss(provider_id, process_id)
     };
     match action {
-        DismissAction::HidePrompt | DismissAction::HideHint => {
-            status_overlay::hide_meeting_prompt(app)
-        }
+        DismissAction::HidePrompt => status_overlay::hide_meeting_prompt(app),
         DismissAction::None => {}
     }
+}
+
+/// Snapshot of the visible start prompt for an overlay webview that
+/// (re)attaches late: the native window is already showing the Prompt form,
+/// but the one-shot `MeetingDetectedEvent` fired before its listeners
+/// registered (app startup racing a live meeting, webview reload), so the
+/// card would render as an empty Pill forever. Same pattern as
+/// `get_listen_session_state`.
+pub fn pending_prompt() -> Option<MeetingDetectedEvent> {
+    let state = monitor_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state
+        .prompt
+        .active
+        .as_ref()
+        .map(|(meeting, _)| MeetingDetectedEvent {
+            provider_id: meeting.provider_id.to_string(),
+            process_id: meeting.process_id,
+            meeting_title: meeting.meeting_title.clone(),
+            user_identity: meeting.user_identity.clone(),
+        })
 }
 
 /// Side effects to apply after the state lock is released.
@@ -249,7 +285,7 @@ enum Action {
         process_id: u32,
         title: String,
     },
-    ShowEndHint(SessionAnchor),
+    AutoStop,
     HidePrompt,
 }
 
@@ -314,15 +350,21 @@ fn tick(app: &AppHandle) -> anyhow::Result<()> {
 
         // Positive polls.
         for (key, meeting) in &confirmed {
+            let last_ended = state.prompt.last_ended;
             let entry = state.debounce.entry(*key).or_default();
             let transition = entry.state.feed(true);
             entry.last_title = Some(meeting.meeting_title.clone());
             if transition == DebounceTransition::Started {
                 // Every started meeting is announced; whether to prompt is
                 // the state machine's decision (Idle-only + suppression).
+                // The start time continues a re-joined instance so a
+                // declined meeting stays muted across quick re-joins.
+                let started_at =
+                    continue_or_start(last_ended.as_ref(), key.1, Instant::now());
+                entry.meeting_started_at = Some(started_at);
                 actions.push(Action::EmitDetected(meeting.clone()));
                 if let StartAction::Prompt(prompt) =
-                    state.prompt.on_started(meeting.clone(), session_idle)
+                    state.prompt.on_started(meeting.clone(), session_idle, started_at)
                 {
                     actions.push(Action::ShowPrompt(prompt));
                 }
@@ -347,6 +389,7 @@ fn tick(app: &AppHandle) -> anyhow::Result<()> {
                 continue;
             }
             let title = entry.last_title.clone().unwrap_or_default();
+            let started_at = entry.meeting_started_at.take().unwrap_or_else(Instant::now);
             state.debounce.remove(&key);
             let anchor = SessionAnchor {
                 provider_id: key.0,
@@ -358,9 +401,9 @@ fn tick(app: &AppHandle) -> anyhow::Result<()> {
                 process_id: key.1,
                 title,
             });
-            match state.prompt.on_ended(&anchor, session_pid) {
+            match state.prompt.on_ended(&anchor, session_pid, started_at, Instant::now()) {
                 EndAction::HidePrompt => actions.push(Action::HidePrompt),
-                EndAction::Hint(hint) => actions.push(Action::ShowEndHint(hint)),
+                EndAction::AutoStop => actions.push(Action::AutoStop),
                 EndAction::None => {}
             }
         }
@@ -397,7 +440,17 @@ fn tick(app: &AppHandle) -> anyhow::Result<()> {
                 }
                 .emit(app);
             }
-            Action::ShowEndHint(anchor) => status_overlay::show_meeting_end_hint(app, &anchor),
+            Action::AutoStop => {
+                // SessionManager::stop is async (finalizing flush) while the
+                // tick is sync: run it on the tauri runtime.
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let manager = app.state::<SessionManager>();
+                    if let Err(e) = manager.stop(&app).await {
+                        log::warn!("auto-stop on meeting end failed: {e:#}");
+                    }
+                });
+            }
             Action::HidePrompt => status_overlay::hide_meeting_prompt(app),
         }
     }
@@ -406,8 +459,11 @@ fn tick(app: &AppHandle) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
-        DismissAction, EndAction, PromptState, SessionAnchor, StartAction, DetectedMeeting,
+        continue_or_start, DismissAction, EndAction, EndedMeeting, PromptState, REJOIN_COOLDOWN,
+        SessionAnchor, StartAction, DetectedMeeting,
     };
 
     fn meeting(title: &str, pid: u32) -> DetectedMeeting {
@@ -423,89 +479,159 @@ mod tests {
         SessionAnchor::of(&meeting(title, pid))
     }
 
+    fn ago(secs: u64) -> std::time::Instant {
+        std::time::Instant::now() - Duration::from_secs(secs)
+    }
+
     #[test]
     fn started_prompts_when_idle_and_session_wins_when_live() {
         let mut prompt = PromptState::default();
         assert_eq!(
-            prompt.on_started(meeting("standup", 7), true),
+            prompt.on_started(meeting("standup", 7), true, ago(10)),
             StartAction::Prompt(meeting("standup", 7))
         );
         // A live session never gets a start prompt (6.2d).
-        assert_eq!(prompt.on_started(meeting("1:1", 8), false), StartAction::None);
+        assert_eq!(
+            prompt.on_started(meeting("1:1", 8), false, ago(5)),
+            StartAction::None
+        );
     }
 
     #[test]
-    fn dismissed_anchor_survives_until_ended() {
+    fn declined_instance_is_never_reprompted() {
+        let started = ago(100);
         let mut prompt = PromptState::default();
         assert!(matches!(
-            prompt.on_started(meeting("standup", 7), true),
+            prompt.on_started(meeting("standup", 7), true, started),
             StartAction::Prompt(_)
         ));
         assert_eq!(
             prompt.on_dismiss("teams", 7),
             DismissAction::HidePrompt
         );
-        // Debounce re-fired Started (single negative dipped the streak) with
-        // no Ended in between: the dismissal holds.
-        assert_eq!(prompt.on_started(meeting("standup", 7), true), StartAction::None);
-        // The meeting ends: the dismissal is cleared (task 2.4)...
-        assert_eq!(prompt.on_ended(&anchor("standup", 7), None), EndAction::None);
-        // ...so the same anchor re-raising afterwards prompts again.
-        assert!(matches!(
-            prompt.on_started(meeting("standup", 7), true),
-            StartAction::Prompt(_)
-        ));
+        // The same instance (same process, same start time) stays muted no
+        // matter how its title changes (FR5, instance identity).
+        assert_eq!(
+            prompt.on_started(meeting("1:1", 7), true, started),
+            StartAction::None
+        );
+        assert_eq!(
+            prompt.on_started(meeting("standup", 7), true, started),
+            StartAction::None
+        );
     }
 
     #[test]
-    fn dismissal_tracks_the_anchor_not_the_process() {
+    fn rejoin_within_cooldown_continues_the_declined_instance() {
+        let started = ago(300);
         let mut prompt = PromptState::default();
         assert!(matches!(
-            prompt.on_started(meeting("standup", 7), true),
+            prompt.on_started(meeting("standup", 7), true, started),
             StartAction::Prompt(_)
         ));
         assert_eq!(prompt.on_dismiss("teams", 7), DismissAction::HidePrompt);
-        // Subject change on the same process lifts the suppression (FR5).
+        // Detection briefly drops (e.g. minimized): the Ended bookkeeping
+        // stamps the end so a quick re-join keeps the same start time.
+        assert_eq!(
+            prompt.on_ended(&anchor("standup", 7), None, started, ago(30)),
+            EndAction::None
+        );
+        let continued = continue_or_start(prompt.last_ended.as_ref(), 7, ago(20));
+        assert_eq!(continued, started, "re-join inside the cooldown inherits");
+        assert_eq!(
+            prompt.on_started(meeting("standup", 7), true, continued),
+            StartAction::None,
+            "the declined instance is still muted after the re-join"
+        );
+    }
+
+    #[test]
+    fn fresh_meeting_after_cooldown_prompts_again() {
+        let started = ago(600);
+        let mut prompt = PromptState::default();
         assert!(matches!(
-            prompt.on_started(meeting("1:1", 7), true),
+            prompt.on_started(meeting("standup", 7), true, started),
+            StartAction::Prompt(_)
+        ));
+        assert_eq!(prompt.on_dismiss("teams", 7), DismissAction::HidePrompt);
+        assert_eq!(
+            prompt.on_ended(&anchor("standup", 7), None, started, ago(200)),
+            EndAction::None
+        );
+        // Past the cooldown a later detection is a genuinely new meeting.
+        let fresh = continue_or_start(prompt.last_ended.as_ref(), 7, ago(5));
+        assert_ne!(fresh, started);
+        assert!(fresh > started);
+        assert!(matches!(
+            prompt.on_started(meeting("standup", 7), true, fresh),
             StartAction::Prompt(_)
         ));
     }
 
     #[test]
-    fn end_hint_routes_to_recorded_meeting_and_dismisses_once() {
-        let mut prompt = PromptState::default();
+    fn cooldown_expiry_is_instance_agnostic() {
+        // A different process never continues a previous instance.
+        let ended = EndedMeeting {
+            process_id: 7,
+            ended_at: ago(1),
+            started_at: ago(100),
+        };
+        assert_ne!(continue_or_start(Some(&ended), 99, std::time::Instant::now()), ended.started_at);
+    }
+
+    #[test]
+    fn ended_stops_the_session_recording_that_process() {
+        let started = ago(60);
         let ended = anchor("standup", 7);
+        let mut prompt = PromptState::default();
         // Not recording, or recording another process: silent.
-        assert_eq!(prompt.on_ended(&ended, None), EndAction::None);
-        assert_eq!(prompt.on_ended(&ended, Some(99)), EndAction::None);
-        // Recording THIS process: hint.
         assert_eq!(
-            prompt.on_ended(&ended, Some(7)),
-            EndAction::Hint(ended.clone())
+            prompt.on_ended(&ended, None, started, ago(1)),
+            EndAction::None
         );
-        // Continue mutes exactly this anchor (6.2e).
-        assert_eq!(prompt.on_dismiss("teams", 7), DismissAction::HideHint);
-        assert_eq!(prompt.on_ended(&ended, Some(7)), EndAction::None);
-        // A new subject (same process) starts a fresh hint cycle.
-        let next = anchor("1:1", 7);
-        assert_eq!(prompt.on_started(meeting("1:1", 7), false), StartAction::None);
         assert_eq!(
-            prompt.on_ended(&next, Some(7)),
-            EndAction::Hint(next)
+            prompt.on_ended(&ended, Some(99), started, ago(1)),
+            EndAction::None
+        );
+        // Recording THIS process: stop and finalize automatically (task 2.4).
+        assert_eq!(
+            prompt.on_ended(&ended, Some(7), started, ago(1)),
+            EndAction::AutoStop
+        );
+    }
+
+    #[test]
+    fn stale_prompt_hides_before_autostop() {
+        let started = ago(60);
+        let ended = anchor("standup", 7);
+        let mut prompt = PromptState::default();
+        assert!(matches!(
+            prompt.on_started(meeting("standup", 7), true, started),
+            StartAction::Prompt(_)
+        ));
+        // A visible start prompt for the ended meeting wins the routing.
+        assert_eq!(
+            prompt.on_ended(&ended, Some(7), started, ago(1)),
+            EndAction::HidePrompt
         );
     }
 
     #[test]
     fn dismissal_targets_only_the_visible_card() {
+        let started = ago(10);
         let mut prompt = PromptState::default();
         assert!(matches!(
-            prompt.on_started(meeting("standup", 7), true),
+            prompt.on_started(meeting("standup", 7), true, started),
             StartAction::Prompt(_)
         ));
         // Wrong pid/provider: nothing dismisses, prompt stays.
         assert_eq!(prompt.on_dismiss("teams", 99), DismissAction::None);
         assert_eq!(prompt.on_dismiss("zoom", 7), DismissAction::None);
         assert!(prompt.active.is_some());
+    }
+
+    #[test]
+    fn rejoin_cooldown_is_ninety_seconds() {
+        assert_eq!(REJOIN_COOLDOWN, Duration::from_secs(90));
     }
 }

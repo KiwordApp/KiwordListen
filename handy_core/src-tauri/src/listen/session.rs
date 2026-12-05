@@ -34,11 +34,15 @@ use crate::managers::audio::create_vad_detector;
 use crate::managers::transcription::{
     join_segment_texts, StreamCommittedLine, StreamRouter, TranscriptionManager,
 };
-use crate::settings::get_settings;
+use crate::settings::{get_settings, SpeakerAttributionMode};
 
-use super::mixer::TrackMixer;
-use super::speaker::{self, SpeakerTimeline};
+use super::mixer::{MixerTapFrame, TAP_CHANNEL_FRAMES, TrackMixer};
+use super::side_tap::{Side, SideTap};
+use super::speaker::{self, SIDE_MARGIN_MS, FarEndActivity, SpeakerTimeline};
 use super::storage::{SegmentInput, StorageManager};
+use super::voice::identity::{
+    CampplusEmbedder, IdentityConfig, LineRequest, SpeakerIdentity, LINE_TIMEOUT,
+};
 
 /// Blocking model-availability gate run by `start_with` before any capture
 /// starts (design D3). `Err` aborts the session start cleanly. Production
@@ -61,6 +65,10 @@ const SEGMENT_CHANNEL_CAPACITY: usize = 64;
 /// UIA speaker event channel capacity; speaking state changes are rare
 /// (a handful per minute), so this is already generous.
 const SPEAKER_EVENT_CHANNEL_CAPACITY: usize = 64;
+
+/// How often the live talker label is re-evaluated between UIA events: the
+/// far-end side of the voice changes without any event.
+const LIVE_LABEL_TICK: Duration = Duration::from_millis(250);
 
 /// Sustained non-speech that closes an open segment (natural turn-taking
 /// pause). Tuned down from 800 ms so caption latency stays below a few
@@ -87,6 +95,23 @@ const LECTURE_CHAPTER_SILENCE_MS: u64 = 2000;
 ///   mid-speech safety cut that prevents a single segment from growing past
 ///   a human-readable caption length and caps the per-segment ASR queue time.
 const MAX_SEGMENT_MS: u64 = 12_000;
+
+/// Audio window around a committed line used for its speaker embedding
+/// (design D4): ASR text timestamps lag the speech, so the range is extended
+/// before slicing the tap ring.
+const LINE_PRE_MARGIN_MS: u64 = 800;
+const LINE_POST_MARGIN_MS: u64 = 200;
+
+/// Far-end cluster soft-cap floor (design parameter table: it is
+/// `max(2, UIA far-end roster count) + 2`). The roster only streams in live
+/// as UIA events, so it is not known when the engine is built; the floor is
+/// used until a roster-aware refinement lands.
+const FAR_SOFT_CAP_FLOOR: usize = 4;
+
+/// Reason tokens carried by `ListenSpeakerAttributionEvent` (spec 运行模式与
+/// 自动退回); the UI maps them to localized notice text.
+const ATTRIBUTION_MODEL_REASON: &str = "model_unavailable";
+const ATTRIBUTION_BACKLOG_REASON: &str = "embedding_backlog";
 
 /// Upper bound on how long app exit waits for a live session to finalize.
 /// A normal finalize settles within about a second (the stream worker runs
@@ -164,8 +189,9 @@ pub struct ListenTranscriptFailed {
     Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type, tauri_specta::Event,
 )]
 pub struct ListenSpeakerActiveEvent {
-    /// Currently unmuted participant (newest unmute wins); `None` when
-    /// nobody is speaking — the UI hides the label.
+    /// Live talker under the same rules as the persisted attribution (see
+    /// `speaker::live_speaker`); `None` when nobody is backed — the UI hides
+    /// the label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
 }
@@ -182,6 +208,24 @@ pub struct ListenMicGateEvent {
     /// True when `gated` was triggered by meeting self-mute detection;
     /// false for manual user toggles.
     pub auto_suspended: bool,
+}
+
+/// Speaker-attribution availability broadcast (spec 运行模式与自动退回). Sent
+/// on a change only, so the UI can show one notice while audio-based
+/// attribution is off and hide it once it recovers. Attribution falls back
+/// to the `off` behaviour while the bundled model is missing or fails its
+/// self-check (`active: false`, reason `"model_unavailable"`) or while the
+/// embedding queue backs up past 5 s (reason `"embedding_backlog"`); clearing
+/// the backlog restores it (`active: true`).
+#[derive(
+    Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type, tauri_specta::Event,
+)]
+pub struct ListenSpeakerAttributionEvent {
+    /// True while audio-based attribution runs; false while it is off.
+    pub active: bool,
+    /// Stable token for why attribution is off; `None` when `active` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Shared mic-gate state of one session: `closed` drops mic chunks at the
@@ -302,6 +346,9 @@ struct ActiveSession {
     /// Target process of the loopback track (Meeting/Lecture); kept so
     /// `resume` can restart the same capture source (FR-3/task 2.1).
     process_id: Option<u32>,
+    capture_source: Option<super::processes::CaptureProcess>,
+    overlay_visible: bool,
+    mic_unavailable: bool,
     segments: Arc<AsyncMutex<Vec<SessionSegment>>>,
     /// Owns the audio/transcription source; `stop` takes it out and drains it
     /// (flush the open segment, then the FIFO queue) before persisting. Kept
@@ -338,6 +385,13 @@ struct ActiveSession {
     /// Observer event collector + runner tasks (Meeting mode only);
     /// aborted by `stop`/`cancel` to end the UIA worker.
     observer_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// VAD factory the pipeline started with, kept so each capture epoch's
+    /// side-tap worker is built from the same detector source (D3).
+    vad_factory: VadFactory,
+    /// Latest epoch's per-side voice activity (task 2.4), shared between
+    /// the capture-side mixer (writer, via the tap channel) and the
+    /// attribution readers (live label, segment share queries).
+    side_tap: Arc<Mutex<Option<SideTap>>>,
 }
 
 pub struct SessionManager {
@@ -382,6 +436,18 @@ impl SessionManager {
     /// matching this against the process whose meeting just ended.
     pub fn process_id(&self) -> Option<u32> {
         self.lock().as_ref().and_then(|s| s.process_id)
+    }
+
+    pub fn overlay_details(&self) -> (bool, Option<super::processes::CaptureProcess>, bool) {
+        self.lock().as_ref().map(|s| (s.overlay_visible, s.capture_source.clone(), s.mic_unavailable)).unwrap_or_default()
+    }
+
+    pub fn set_overlay_visible(&self, visible: bool) -> anyhow::Result<()> {
+        let mut guard = self.lock();
+        let active = guard.as_mut().filter(|s| !matches!(s.state, SessionState::Idle | SessionState::Done))
+            .ok_or_else(|| anyhow::anyhow!("no active listen session"))?;
+        active.overlay_visible = visible;
+        Ok(())
     }
 
     /// Current mic gate of the live session as `(gated, auto_suspended)`;
@@ -600,6 +666,7 @@ impl SessionManager {
             // No loopback track: closing the channel ends that pump cleanly.
             drop(loopback_tx);
         }
+        let mut mic_unavailable = false;
         if use_mic {
             // Best-effort mic capture. A session without a loopback track
             // (pid-less dictation) is mic-only, so a missing default input
@@ -617,6 +684,7 @@ impl SessionManager {
                 if !use_loopback {
                     return Err(e.context("failed to start microphone capture track"));
                 }
+                mic_unavailable = true;
                 log::warn!(
                     "microphone capture unavailable for {mode:?}; degrading to loopback-only: {e:#}"
                 );
@@ -658,6 +726,9 @@ impl SessionManager {
         // Retained so a streaming `resume` can rebuild the bridge with the same
         // post-processing policy (the segmented pipeline owns its own copy).
         let post_processor_keep = post_processor.clone();
+        // Retained so `resume` can spawn each new capture epoch's side-tap
+        // worker from the same detector source the pipeline started with.
+        let vad_factory_keep = Arc::clone(&vad_factory);
         // Two transcription sources share one persistence path. The segmented
         // source owns a per-session pipeline; the streaming source feeds the
         // shared live worker and bridges its committed lines into the same
@@ -714,14 +785,30 @@ impl SessionManager {
 
         let segments = Arc::new(AsyncMutex::new(Vec::new()));
         let speaker_events = Arc::new(AsyncMutex::new(Vec::new()));
+        let far_end = self.engine.far_end_activity();
+        // Per-side voice activity for attribution (task 2.4): the epoch's
+        // mixer mirrors every mixed span into the side-tap worker; the
+        // shared slot lets the live label and the stop-time attribution
+        // query spans after the mixer task is gone.
+        let side_tap = Arc::new(Mutex::new(None));
+        let tap_tx = spawn_side_tap(&side_tap, &vad_factory_keep, mix);
         let observer_tasks = spawn_observer_tasks(
             self.observer.as_ref(),
             mode,
             process_id,
             Arc::clone(&speaker_events),
             mic_gate.clone(),
+            far_end.clone(),
+            Arc::clone(&side_tap),
             app.cloned(),
         );
+        // Speaker identity (task 4.5): built once per session (Meeting only,
+        // when the mode is not `off`) and owned by the collector, so its
+        // inference thread lives exactly as long as the session.
+        let identity = build_identity(app, mode);
+        let attribution_mode = app
+            .map(|app| get_settings(app).speaker_attribution_mode)
+            .unwrap_or_default();
         let collector = spawn_collector(
             app.cloned(),
             mode,
@@ -730,6 +817,10 @@ impl SessionManager {
             started_at,
             Arc::clone(&segments),
             Arc::clone(&speaker_events),
+            far_end,
+            Arc::clone(&side_tap),
+            identity,
+            attribution_mode,
             pipeline_rx,
         );
         let pumps = match &pipeline {
@@ -738,13 +829,14 @@ impl SessionManager {
                 session.input_sender(),
                 mix,
                 mic_gate.clone(),
+                tap_tx.clone(),
                 loopback_rx,
                 mic_rx,
             ),
             // The streaming source takes the same mixed 16 kHz mono stream the
             // segmented mixed path produces, so one pump layout serves both.
             SessionPipeline::Streaming(tm) => {
-                spawn_stream_pumps(tm.stream_router(), mic_gate.clone(), loopback_rx, mic_rx)
+                spawn_stream_pumps(tm.stream_router(), mic_gate.clone(), tap_tx, loopback_rx, mic_rx)
             }
         };
 
@@ -755,6 +847,13 @@ impl SessionManager {
         // still tear them down after the winning branch moved them in.
         let mut pending_pipeline = Some(pipeline);
         let mut pending_bridge = bridge;
+        let capture_source = process_id.and_then(|pid| {
+            let mut source = super::processes::list_capture_processes()
+                .ok()?.into_iter().find(|p| p.process_id == pid)?;
+            #[cfg(windows)]
+            { source.icon_url = super::processes::process_icon(pid); }
+            Some(source)
+        });
         let race_lost = {
             let mut guard = self.lock();
             if guard.is_some() {
@@ -766,6 +865,9 @@ impl SessionManager {
                     state: SessionState::Recording,
                     started_at,
                     process_id,
+                    capture_source,
+                    overlay_visible: true,
+                    mic_unavailable,
                     segments,
                     pipeline: pending_pipeline.take(),
                     pipeline_tx: Some(keep_tx),
@@ -776,6 +878,8 @@ impl SessionManager {
                     speaker_events,
                     mic_gate,
                     observer_tasks,
+                    vad_factory: vad_factory_keep,
+                    side_tap,
                 });
                 false
             }
@@ -857,7 +961,18 @@ impl SessionManager {
     /// `Recording` is only claimed once both tracks are live; a failed
     /// resume keeps the session `Paused` and reports the error.
     async fn resume_with(&self) -> anyhow::Result<()> {
-        let (mode, process_id, started_at, segment_frames, streaming, pipeline_tx, post_processor, mic_gate) = {
+        let (
+            mode,
+            process_id,
+            started_at,
+            segment_frames,
+            streaming,
+            pipeline_tx,
+            post_processor,
+            mic_gate,
+            vad_factory,
+            side_tap,
+        ) = {
             let guard = self.lock();
             let active = guard
                 .as_ref()
@@ -891,6 +1006,8 @@ impl SessionManager {
                 active.pipeline_tx.clone(),
                 active.post_processor.clone(),
                 active.mic_gate.clone(),
+                active.vad_factory.clone(),
+                Arc::clone(&active.side_tap),
             )
         };
 
@@ -915,6 +1032,7 @@ impl SessionManager {
         } else {
             drop(loopback_tx);
         }
+        let mut mic_unavailable = false;
         if use_mic {
             // Mirror `start_with`'s best-effort mic policy: a session
             // without a loopback track (pid-less dictation) hard-fails on a
@@ -932,6 +1050,7 @@ impl SessionManager {
                     let _ = self.engine.stop().await;
                     return Err(e.context("failed to resume microphone capture track"));
                 }
+                mic_unavailable = true;
                 log::warn!(
                     "microphone capture unavailable on resume for {mode:?}; degrading to loopback-only: {e:#}"
                 );
@@ -942,8 +1061,10 @@ impl SessionManager {
 
         // Mirror `start_with`: dual-track sessions resume with the mixer, so
         // the pipeline's `Mixed` track layout stays consistent across the
-        // pause (FR8).
+        // pause (FR8). The pause dropped the epoch's mixer, which closed the
+        // old tap channel and ended its worker: spawn a fresh side-tap epoch.
         let mix = use_loopback && use_mic;
+        let tap_tx = spawn_side_tap(&side_tap, &vad_factory, mix);
         let (pumps, bridge) = match &streaming {
             None => {
                 let (session_id, input) = segment_frames
@@ -954,6 +1075,7 @@ impl SessionManager {
                         input,
                         mix,
                         mic_gate,
+                        tap_tx,
                         loopback_rx,
                         mic_rx,
                     ),
@@ -971,7 +1093,7 @@ impl SessionManager {
                     anyhow::bail!("paused session lost its pipeline channel");
                 };
                 (
-                    spawn_stream_pumps(tm.stream_router(), mic_gate, loopback_rx, mic_rx),
+                    spawn_stream_pumps(tm.stream_router(), mic_gate, tap_tx, loopback_rx, mic_rx),
                     Some(spawn_stream_bridge(lines_rx, pipeline_tx, post_processor)),
                 )
             }
@@ -992,6 +1114,7 @@ impl SessionManager {
                     active.state
                 )),
                 Some(active) => {
+                    active.mic_unavailable = mic_unavailable;
                     active.state = next_state(active.state, SessionEvent::Resume)
                         .expect("Paused -> Recording is a legal transition");
                     active.pumps = pumps;
@@ -1022,7 +1145,16 @@ impl SessionManager {
         if let Some(mode) = self.mode() {
             super::status_overlay::set_session_state(app, SessionState::Finalizing, Some(mode));
         }
-        self.stop_with().await?;
+        if let Err(e) = self.stop_with().await {
+            // The pipeline, pumps and collector are already torn down when
+            // this fails, so nothing records anymore: broadcast Done so the
+            // status overlay hides instead of spinning "Finalizing..."
+            // forever. The slot keeps its Finalizing husk, so a retried
+            // stop can still persist the buffered segments.
+            log::error!("listen session stop failed: {e:#}");
+            super::status_overlay::set_session_state(app, SessionState::Done, self.mode());
+            return Err(e);
+        }
         super::status_overlay::set_session_state(app, SessionState::Done, self.mode());
         crate::shortcut::resume_all_shortcuts(app);
         Ok(())
@@ -1044,6 +1176,7 @@ impl SessionManager {
             speaker_events,
             bridge,
             pipeline_tx,
+            side_tap,
         ) = {
             let mut guard = self.lock();
             let active = guard
@@ -1058,6 +1191,10 @@ impl SessionManager {
                         anyhow::anyhow!("cannot stop a session in state {:?}", active.state)
                     })?;
             }
+            // Taken out of the shared slot: `share` has no freshness gate,
+            // so the stopped worker's spans still answer the stop-time
+            // retry attribution below.
+            let side_tap = active.side_tap.lock().expect("side tap slot poisoned").take();
             (
                 active.meeting_id,
                 active.started_at,
@@ -1069,6 +1206,7 @@ impl SessionManager {
                 Arc::clone(&active.speaker_events),
                 active.bridge.take(),
                 active.pipeline_tx.take(),
+                side_tap,
             )
         };
 
@@ -1116,6 +1254,7 @@ impl SessionManager {
         // rebased onto the wall clock by the shared helper.
         let ended_at = Utc::now().timestamp_millis();
         let events = speaker_events.lock().await.clone();
+        let far_end = self.engine.far_end_activity();
         let unknown_id = self.storage.unknown_speaker_id();
         let mut buffer = segments.lock().await;
         let timeline_end_ms = buffer.iter().map(|s| s.end_ms).max().unwrap_or(0);
@@ -1123,8 +1262,15 @@ impl SessionManager {
         let pending = std::mem::take(&mut *buffer);
         let mut still_failed = Vec::new();
         for segment in &pending {
-            let (input, _) =
-                build_segment_input(&self.storage, segment, &timeline, started_at, unknown_id);
+            let (input, _) = build_segment_input(
+                &self.storage,
+                segment,
+                &timeline,
+                far_end.as_deref(),
+                side_tap.as_ref(),
+                started_at,
+                unknown_id,
+            );
             if let Err(e) = self.storage.append_meeting_segment(meeting_id, &input) {
                 log::error!("listen segment retry failed; meeting stays in progress: {e:#}");
                 still_failed.push(segment.clone());
@@ -1250,9 +1396,9 @@ impl SessionManager {
 
     /// Broadcast the live session's current state to the overlays.
     fn emit_current_state(&self, app: &AppHandle) {
-        let guard = self.lock();
-        if let Some(active) = guard.as_ref() {
-            super::status_overlay::set_session_state(app, active.state, Some(active.mode));
+        let current = self.lock().as_ref().map(|s| (s.state, s.mode));
+        if let Some((state, mode)) = current {
+            super::status_overlay::set_session_state(app, state, Some(mode));
         }
     }
 
@@ -1393,6 +1539,8 @@ fn spawn_observer_tasks(
     process_id: Option<u32>,
     events: Arc<AsyncMutex<Vec<SpeakerEvent>>>,
     mic_gate: Option<Arc<MicGate>>,
+    far_end: Option<Arc<FarEndActivity>>,
+    side_tap: Arc<Mutex<Option<SideTap>>>,
     app: Option<AppHandle>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let Some(observer) = observer.filter(|_| matches!(mode, SessionMode::Meeting)) else {
@@ -1410,56 +1558,96 @@ fn spawn_observer_tasks(
     let collector = tokio::spawn({
         let events = Arc::clone(&events);
         async move {
-            // Ordered set of currently unmuted participants: the newest
-            // unmute is the live talker, and a mute only clears the label
-            // when nobody else is still unmuted (overlap-aware display).
+            // Currently unmuted participants; `live_speaker` picks the live
+            // talker from them under the persisted attribution's rules.
             let mut unmuted: Vec<String> = Vec::new();
             let mut emitted: Option<String> = None;
+            // The local user's own tile name, once seen: with far-end
+            // activity the label names them while the meeting app is quiet.
+            let mut self_name: Option<String> = None;
             // Last known mic state of the self tile (None until first seen);
             // drives the auto mic gate below on transitions only.
             let mut self_mic_open: Option<bool> = None;
-            while let Some(event) = event_rx.recv().await {
-                events.lock().await.push(event.clone());
-                unmuted.retain(|n| n != &event.speaker_name);
-                if event.is_speaking {
-                    unmuted.push(event.speaker_name.clone());
-                }
-                let active = unmuted.last().cloned();
-                if active != emitted {
-                    emitted = active.clone();
-                    if let Some(app) = &app {
-                        let _ = ListenSpeakerActiveEvent { speaker: active }.emit(app);
-                    }
-                }
-                // Auto mic gate (mixed sessions): the self tile's mic token
-                // is the only local signal of the meeting app's in-app mute.
-                // A mute auto-suspends the mic track; an unmute resumes it —
-                // but a manual toggle always wins over the auto path.
-                if event.is_self {
-                    if let Some(gate) = &mic_gate {
-                        let open = event.is_speaking;
-                        if self_mic_open != Some(open) {
-                            self_mic_open = Some(open);
-                            if !open && !gate.is_closed() {
-                                gate.set(true, true);
-                                if let Some(app) = &app {
-                                    let _ = ListenMicGateEvent {
-                                        gated: true,
-                                        auto_suspended: true,
+            let mut tick = tokio::time::interval(LIVE_LABEL_TICK);
+            loop {
+                tokio::select! {
+                    received = event_rx.recv() => {
+                        let Some(event) = received else { break };
+                        events.lock().await.push(event.clone());
+                        unmuted.retain(|n| n != &event.speaker_name);
+                        if event.is_speaking {
+                            unmuted.push(event.speaker_name.clone());
+                        }
+                        if event.is_self {
+                            self_name = Some(event.speaker_name.clone());
+                        }
+                        // Auto mic gate (mixed sessions): the self tile's
+                        // mic token is the only local signal of the meeting
+                        // app's in-app mute. A mute auto-suspends the mic
+                        // track; an unmute resumes it — but a manual toggle
+                        // always wins over the auto path.
+                        if event.is_self {
+                            if let Some(gate) = &mic_gate {
+                                let open = event.is_speaking;
+                                if self_mic_open != Some(open) {
+                                    self_mic_open = Some(open);
+                                    if !open && !gate.is_closed() {
+                                        gate.set(true, true);
+                                        if let Some(app) = &app {
+                                            let _ = ListenMicGateEvent {
+                                                gated: true,
+                                                auto_suspended: true,
+                                            }
+                                            .emit(app);
+                                        }
+                                    } else if open && gate.is_closed() && gate.is_auto() {
+                                        gate.set(false, false);
+                                        if let Some(app) = &app {
+                                            let _ = ListenMicGateEvent {
+                                                gated: false,
+                                                auto_suspended: false,
+                                            }
+                                            .emit(app);
+                                        }
                                     }
-                                    .emit(app);
-                                }
-                            } else if open && gate.is_closed() && gate.is_auto() {
-                                gate.set(false, false);
-                                if let Some(app) = &app {
-                                    let _ = ListenMicGateEvent {
-                                        gated: false,
-                                        auto_suspended: false,
-                                    }
-                                    .emit(app);
                                 }
                             }
                         }
+                    }
+                    // The far-end side of the voice changes without any UIA
+                    // event, so the label is re-evaluated on a tick too.
+                    _ = tick.tick() => {}
+                }
+                // Live side activity (task 2.4): the tap answers per side;
+                // the far side merges with the render session meters (D2:
+                // either reporting voice means far-end voice, a source
+                // without evidence never overrules the other).
+                let tap_now = |side: Side| {
+                    side_tap
+                        .lock()
+                        .expect("side tap slot poisoned")
+                        .as_ref()
+                        .and_then(|tap| tap.active_at(side, Instant::now()))
+                };
+                let tap_far = tap_now(Side::Far);
+                let meter_far = far_end.as_ref().and_then(|f| f.active_at(Instant::now()));
+                let far_end_now = if tap_far == Some(true) || meter_far == Some(true) {
+                    Some(true)
+                } else {
+                    tap_far.or(meter_far)
+                };
+                let near_now = tap_now(Side::Near);
+                let active = speaker::live_speaker(
+                    &unmuted,
+                    self_name.as_deref(),
+                    far_end_now,
+                    near_now,
+                );
+                if active != emitted {
+                    log::debug!("live speaker label: {active:?}");
+                    emitted = active.clone();
+                    if let Some(app) = &app {
+                        let _ = ListenSpeakerActiveEvent { speaker: active }.emit(app);
                     }
                 }
             }
@@ -1474,21 +1662,112 @@ fn spawn_observer_tasks(
     vec![collector, runner]
 }
 
+/// Builds the speaker-identity engine for a Meeting session when attribution
+/// is enabled (design D10, task 4.5). Returns `None` for other modes, the
+/// `off` setting, app-less (test) sessions, or when the bundled model fails
+/// to load or self-check — the session then behaves exactly like `off`
+/// (design D9; the automatic fallback and user notice is task 4.6).
+fn build_identity(app: Option<&AppHandle>, mode: SessionMode) -> Option<SpeakerIdentity> {
+    let app = app.filter(|_| mode == SessionMode::Meeting)?;
+    if get_settings(app).speaker_attribution_mode == SpeakerAttributionMode::Off {
+        return None;
+    }
+    let loaded = app
+        .path()
+        .resolve(
+            "resources/models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+            tauri::path::BaseDirectory::Resource,
+        )
+        .map_err(|e| format!("resolve speaker model path: {e}"))
+        .and_then(|path| CampplusEmbedder::load(&path));
+    match loaded {
+        Ok(embedder) => Some(SpeakerIdentity::spawn(
+            IdentityConfig::new(FAR_SOFT_CAP_FLOOR),
+            Box::new(embedder),
+        )),
+        Err(e) => {
+            log::warn!("speaker identity disabled ({e}); attribution falls back to UIA");
+            // Tell the user (spec 运行模式与自动退回): the model is missing or
+            // failed its self-check, so attribution stays off all session.
+            let _ = ListenSpeakerAttributionEvent {
+                active: false,
+                reason: Some(ATTRIBUTION_MODEL_REASON.to_string()),
+            }
+            .emit(app);
+            None
+        }
+    }
+}
+
+/// Builds one committed line's speaker-identity request (design D4). The
+/// shares pick the side, the raw ring supplies both sides' samples over the
+/// margin-widened range. Shares mirror `build_segment_input`: the far side
+/// prefers the render session meters and falls back to the tap, the near side
+/// exists only in the tap. Shared with the offline replay harness (task 5.1)
+/// so replayed lines use the exact live rules.
+pub(crate) fn line_request(
+    tap: &SideTap,
+    far_end: Option<&FarEndActivity>,
+    segment: &SessionSegment,
+) -> LineRequest {
+    let share_start = segment.start_ms.saturating_sub(SIDE_MARGIN_MS);
+    let share_end = segment.end_ms.saturating_add(SIDE_MARGIN_MS);
+    // Text timestamps lag the speech (design D4): widen before slicing.
+    let audio_start = segment.start_ms.saturating_sub(LINE_PRE_MARGIN_MS);
+    let audio_end = segment.end_ms.saturating_add(LINE_POST_MARGIN_MS);
+    LineRequest {
+        start_ms: segment.start_ms,
+        end_ms: segment.end_ms,
+        far_share: far_end
+            .and_then(|f| f.share(share_start, share_end))
+            .or_else(|| tap.share(Side::Far, share_start, share_end)),
+        near_share: tap.share(Side::Near, share_start, share_end),
+        near_samples: tap.slice(Side::Near, audio_start, audio_end).unwrap_or_default(),
+        far_samples: tap.slice(Side::Far, audio_start, audio_end).unwrap_or_default(),
+    }
+}
+
 /// Shared segment-to-storage mapping (design §Storage Operations): rebase
 /// relative capture timestamps onto the wall clock, attribute the speaker
-/// from the UIA timeline (Duration Winner, FR-5) with Unknown Speaker
-/// fallback (P4), and carry overlap state and chapter title. Returns the
-/// persist input plus the winner's display name for the live transcript
-/// event. Used by both the live collector and the stop-time retries so
-/// incremental and final writes cannot diverge.
+/// from the UIA timeline (far-end side first, then Duration Winner, FR-5)
+/// with Unknown Speaker fallback (P4), and carry overlap state and chapter
+/// title. Returns the persist input plus the winner's display name for the
+/// live transcript event. Used by both the live collector and the stop-time
+/// retries so incremental and final writes cannot diverge.
 fn build_segment_input(
     storage: &StorageManager,
     segment: &SessionSegment,
     timeline: &SpeakerTimeline,
+    far_end: Option<&FarEndActivity>,
+    side_tap: Option<&SideTap>,
     started_at: i64,
     unknown_speaker_id: i64,
 ) -> (SegmentInput, Option<String>) {
-    let attr = speaker::attribute_segment(segment.start_ms, segment.end_ms, timeline);
+    // Line-level side attribution (spec 2.4): both shares are counted over
+    // the margin-stretched span so a speaker crossing the segment boundary
+    // still weighs in. The far side prefers the render session meters and
+    // falls back to the tap; the near side only exists in the tap.
+    let tap_start = segment.start_ms.saturating_sub(SIDE_MARGIN_MS);
+    let tap_end = segment.end_ms.saturating_add(SIDE_MARGIN_MS);
+    let far_end_share = far_end
+        .and_then(|f| f.share(tap_start, tap_end))
+        .or_else(|| side_tap.and_then(|t| t.share(Side::Far, tap_start, tap_end)));
+    let near_share = side_tap.and_then(|t| t.share(Side::Near, tap_start, tap_end));
+    let attr = speaker::attribute_segment(
+        segment.start_ms,
+        segment.end_ms,
+        timeline,
+        far_end_share,
+        near_share,
+    );
+    if far_end_share.is_some() || near_share.is_some() {
+        log::debug!(
+            "speaker attribution: {}-{} ms far_share={far_end_share:?} near_share={near_share:?} -> {:?}",
+            segment.start_ms,
+            segment.end_ms,
+            attr.speaker_name
+        );
+    }
     // UIA names are trusted verbatim (FR-4); a lookup failure degrades this
     // segment to Unknown Speaker instead of losing it (NFR-4).
     let speaker_id = match attr.speaker_name.as_deref() {
@@ -1573,6 +1852,10 @@ fn spawn_collector(
     started_at: i64,
     segments: Arc<AsyncMutex<Vec<SessionSegment>>>,
     speaker_events: Arc<AsyncMutex<Vec<SpeakerEvent>>>,
+    far_end: Option<Arc<FarEndActivity>>,
+    side_tap: Arc<Mutex<Option<SideTap>>>,
+    identity: Option<SpeakerIdentity>,
+    attribution_mode: SpeakerAttributionMode,
     mut pipeline_rx: mpsc::Receiver<PipelineEvent>,
 ) -> tokio::task::JoinHandle<()> {
     let unknown_id = storage.unknown_speaker_id();
@@ -1580,6 +1863,9 @@ fn spawn_collector(
         let mut sink = SegmentSink::new(mode);
         // Newest persisted row; same-speaker continuations extend it.
         let mut last: Option<MergeState> = None;
+        // Last attribution availability already reported (spec 运行模式与自动
+        // 退回): only transitions broadcast, so the user sees one notice.
+        let mut attribution_available = true;
         while let Some(event) = pipeline_rx.recv().await {
             match event {
                 PipelineEvent::Transcript(segment) => {
@@ -1590,13 +1876,94 @@ fn spawn_collector(
                         let events = speaker_events.lock().await.clone();
                         let timeline =
                             SpeakerTimeline::from_events(&events, segment.end_ms);
-                        let (input, speaker_name) = build_segment_input(
-                            &storage,
-                            &segment,
-                            &timeline,
-                            started_at,
-                            unknown_id,
-                        );
+                        // Speaker identity (task 4.5): submit the line's audio
+                        // first so the inference thread works while the row is
+                        // built and persisted. The std tap guard is released
+                        // before the wait below (the live-label observer reads
+                        // the same tap, and the wait can block up to
+                        // `LINE_TIMEOUT`).
+                        let ticket = identity.as_ref().and_then(|identity| {
+                            let slot = side_tap.lock().expect("side tap slot poisoned");
+                            slot.as_ref()
+                                .map(|tap| line_request(tap, far_end.as_deref(), &segment))
+                                .and_then(|req| identity.label_line(req))
+                        });
+                        // The std guard must not cross the awaits below:
+                        // lock and build inside one block.
+                        let (input, speaker_name) = {
+                            let slot = side_tap.lock().expect("side tap slot poisoned");
+                            build_segment_input(
+                                &storage,
+                                &segment,
+                                &timeline,
+                                far_end.as_deref(),
+                                slot.as_ref(),
+                                started_at,
+                                unknown_id,
+                            )
+                        };
+                        if let (Some(identity), Some(ticket)) = (identity.as_ref(), ticket) {
+                            let label = identity.wait_label(ticket, LINE_TIMEOUT);
+                            match &label {
+                                Some(label) => {
+                                    log::debug!(
+                                        "speaker identity: {}-{} ms side={:?} cluster={} conf={:.3} uia={:?}",
+                                        segment.start_ms,
+                                        segment.end_ms,
+                                        label.side,
+                                        label.cluster_key,
+                                        label.confidence,
+                                        speaker_name
+                                    );
+                                    if attribution_mode == SpeakerAttributionMode::On {
+                                        // Reserved (task 6.3): `on` applies
+                                        // `label` to the persisted row's
+                                        // cluster key and speaker label. This
+                                        // first version logs for every mode
+                                        // and never rewrites labels.
+                                    }
+                                }
+                                None => log::debug!(
+                                    "speaker identity: {}-{} ms no audio label; uia={:?}",
+                                    segment.start_ms,
+                                    segment.end_ms,
+                                    speaker_name
+                                ),
+                            }
+                            // Labels that missed their wait are picked up here
+                            // so the engine's pending queue stays bounded over
+                            // a long session.
+                            for (_, late) in identity.drain_backfills() {
+                                log::debug!(
+                                    "speaker identity (late): side={:?} cluster={} conf={:.3}",
+                                    late.side,
+                                    late.cluster_key,
+                                    late.confidence
+                                );
+                            }
+                        }
+                        // Report a backlog fallback and its recovery (spec
+                        // 运行模式与自动退回): lines shed to UIA while the
+                        // embedding queue is backed up past the limit, and
+                        // attribution resumes once the backlog clears.
+                        if let Some(identity) = identity.as_ref() {
+                            let available = !identity.is_shedding();
+                            if available != attribution_available {
+                                attribution_available = available;
+                                if let Some(app) = &app {
+                                    let _ = ListenSpeakerAttributionEvent {
+                                        active: available,
+                                        reason: (!available)
+                                            .then(|| ATTRIBUTION_BACKLOG_REASON.to_string()),
+                                    }
+                                    .emit(app);
+                                }
+                                log::warn!(
+                                    "speaker attribution paused/resumed: embedding backlog {}",
+                                    if available { "cleared" } else { "over 5 s" }
+                                );
+                            }
+                        }
                         match last.as_mut() {
                             Some(state) if state.accepts(&segment, &input, unknown_id) => {
                                 // Same speaker continues the row: extend it
@@ -1719,6 +2086,7 @@ fn spawn_frame_pumps(
     input: mpsc::Sender<ExternalAudioFrame>,
     mix: bool,
     mic_gate: Option<Arc<MicGate>>,
+    tap_tx: std::sync::mpsc::SyncSender<MixerTapFrame>,
     loopback_rx: mpsc::Receiver<AudioChunk>,
     mic_rx: mpsc::Receiver<AudioChunk>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
@@ -1727,7 +2095,7 @@ fn spawn_frame_pumps(
         // (FR1), so the serial ASR engine only queues one stream's segments.
         let (mixed_tx, mixed_rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
         return vec![
-            tokio::spawn(mix_tracks(loopback_rx, mic_rx, mixed_tx, mic_gate)),
+            tokio::spawn(mix_tracks(loopback_rx, mic_rx, mixed_tx, mic_gate, tap_tx)),
             tokio::spawn(pump_track(TrackId::Mixed, session_id, mixed_rx, input)),
         ];
     }
@@ -1752,8 +2120,13 @@ async fn mix_tracks(
     mut mic_rx: mpsc::Receiver<AudioChunk>,
     out: mpsc::Sender<AudioChunk>,
     mic_gate: Option<Arc<MicGate>>,
+    tap_tx: std::sync::mpsc::SyncSender<MixerTapFrame>,
 ) {
     let mut mixer = TrackMixer::new();
+    // Mirror every mixed span to this epoch's side-tap worker (D3). The
+    // mixer absorbs a dead receiver (no side tap for this session kind) via
+    // its `tap_dropped` counter.
+    mixer.set_tap(tap_tx);
     let mut loopback_open = true;
     let mut mic_open = true;
     let mut last_stats_log = Instant::now();
@@ -1829,14 +2202,39 @@ async fn pump_track(
 fn spawn_stream_pumps(
     router: Arc<StreamRouter>,
     mic_gate: Option<Arc<MicGate>>,
+    tap_tx: std::sync::mpsc::SyncSender<MixerTapFrame>,
     loopback_rx: mpsc::Receiver<AudioChunk>,
     mic_rx: mpsc::Receiver<AudioChunk>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let (mixed_tx, mixed_rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
     vec![
-        tokio::spawn(mix_tracks(loopback_rx, mic_rx, mixed_tx, mic_gate)),
+        tokio::spawn(mix_tracks(loopback_rx, mic_rx, mixed_tx, mic_gate, tap_tx)),
         tokio::spawn(feed_stream(mixed_rx, router)),
     ]
+}
+
+/// Spawns this capture epoch's side-tap worker into the shared slot and
+/// returns the sender end of its tap channel for the mixer (D3). Without
+/// mixing there is no per-side signal, so no worker is spawned: the mixer
+/// taps a channel whose receiver is already dropped and its `tap_dropped`
+/// counter absorbs the failed sends.
+fn spawn_side_tap(
+    slot: &Arc<Mutex<Option<SideTap>>>,
+    vad_factory: &VadFactory,
+    mix: bool,
+) -> std::sync::mpsc::SyncSender<MixerTapFrame> {
+    let (tap_tx, tap_rx) = std::sync::mpsc::sync_channel(TAP_CHANNEL_FRAMES);
+    if mix {
+        // Bridge the pipeline VAD factory (fallible, Arc) into the side
+        // tap's per-detector factory: a detector load failure just disables
+        // span detection for that side (D1).
+        let factory: super::side_tap::VadFactory = {
+            let vad_factory = Arc::clone(vad_factory);
+            Box::new(move || vad_factory().ok())
+        };
+        *slot.lock().expect("side tap slot poisoned") = Some(SideTap::spawn(tap_rx, factory));
+    }
+    tap_tx
 }
 
 /// Forwards mixed 16 kHz mono chunks to the live stream worker. Exits when the
@@ -1865,6 +2263,11 @@ fn spawn_stream_bridge(
             let end_ms = line.audio_ms.max(line.start_ms);
             emit_stream_segment(&pipeline_tx, &post_processor, session_id, line, end_ms).await;
         }
+        // The channel closes both on a normal stop (worker finalized, stop
+        // awaits this task) and on an unexpected worker death; the worker's own
+        // exit-reason/panic log tells which. Kept as a timeline marker so a
+        // dead stream is visible downstream of the transcription manager.
+        log::debug!("stream line bridge: committed-line channel closed");
     })
 }
 
@@ -2143,6 +2546,25 @@ mod tests {
 
             manager.stop_with().await.unwrap();
             assert_eq!(manager.state(), SessionState::Done);
+        }
+
+        #[tokio::test]
+        async fn hiding_overlay_preserves_session_and_resets_on_next_recording() {
+            let engine = FakeEngine::new();
+            let (manager, _dir) = manager_with(&engine);
+            start_meeting(&manager).await;
+            manager.set_overlay_visible(false).unwrap();
+            assert_eq!(manager.state(), SessionState::Recording);
+            manager.pause_with().await.unwrap();
+            manager.resume_with().await.unwrap();
+            assert!(!manager.overlay_details().0);
+            manager.set_overlay_visible(true).unwrap();
+            assert!(manager.overlay_details().0);
+            manager.set_overlay_visible(false).unwrap();
+            manager.stop_with().await.unwrap();
+            start_meeting(&manager).await;
+            assert!(manager.overlay_details().0);
+            manager.stop_with().await.unwrap();
         }
 
         #[tokio::test]

@@ -16,8 +16,8 @@ use windows::core::Interface;
 use windows::Win32::{
     Foundation::CloseHandle,
     Media::Audio::{
-        eCapture, eMultimedia, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-        MMDeviceEnumerator,
+        eCapture, eMultimedia, AudioSessionStateActive, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
     },
     System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
     System::Diagnostics::ToolHelp::{
@@ -61,6 +61,13 @@ fn active_capture_pids() -> windows::core::Result<HashSet<u32>> {
             let Ok(control) = sessions.GetSession(i) else {
                 continue;
             };
+            // Only sessions actively streaming count. Meeting apps keep
+            // their audio sessions registered on the device (state
+            // Inactive) long after a call ends, and a stale session must
+            // never corroborate an ambiguous title.
+            if control.GetState() != Ok(AudioSessionStateActive) {
+                continue;
+            }
             let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
                 continue;
             };

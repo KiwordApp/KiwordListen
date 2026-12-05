@@ -4,7 +4,7 @@ import { cn } from "../../utils/cn";
 // Bundled brand icon asset (copied from handy_core/src-tauri/icons/icon.png).
 import brandLogoUrl from "../../assets/icon.png";
 // Brand wordmark; intentionally not translated.
-const brandName = "Kiword";
+const brandName = "Listen";
 
 export const KiwordLogo = ({
   className,

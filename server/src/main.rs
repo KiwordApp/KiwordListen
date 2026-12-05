@@ -1,4 +1,4 @@
-// kiword-mcp-server: Local MCP Server for kiword Listen (FR-13~15).
+// kiword-listen-mcp-server: Local MCP Server for kiword Listen (FR-13~15).
 //
 // A standalone "MCP stdio <-> SQLite" bridge launched by MCP clients. It
 // shares no code with handy_core and opens `listen.db` with a busy timeout so
@@ -609,7 +609,7 @@ impl ListenServer {
         match serde_json::from_str(&raw) {
             Ok(parsed) => Ok(Some(parsed)),
             Err(err) => {
-                eprintln!("kiword-mcp-server: corrupted {column} of meeting {meeting_id}: {err}");
+                eprintln!("kiword-listen-mcp-server: corrupted {column} of meeting {meeting_id}: {err}");
                 Ok(None)
             }
         }
@@ -982,7 +982,7 @@ async fn main() -> anyhow::Result<()> {
     // per-server log, so a vanished process (killed externally) is
     // distinguishable from a clean exit on EOF.
     eprintln!(
-        "[kiword-mcp-server] v{} pid={} starting, db={}",
+        "[kiword-listen-mcp-server] v{} pid={} starting, db={}",
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
         db_path.display()
@@ -990,7 +990,7 @@ async fn main() -> anyhow::Result<()> {
     let server = ListenServer::new(db_path);
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
-    eprintln!("[kiword-mcp-server] exited cleanly (stdin closed by client)");
+    eprintln!("[kiword-listen-mcp-server] exited cleanly (stdin closed by client)");
     Ok(())
 }
 

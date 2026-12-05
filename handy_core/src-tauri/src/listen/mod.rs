@@ -11,10 +11,17 @@ pub mod contacts;
 pub mod loopback_silence;
 pub mod mixer;
 pub mod processes;
+// Offline replay harness for speaker attribution (task 5.1); test-only so it
+// stays out of release builds.
+#[cfg(test)]
+mod replay;
 pub mod session;
+pub mod side_tap;
+pub mod skills;
 pub mod speaker;
 pub mod status_overlay;
 pub mod storage;
+pub mod voice;
 
 use std::sync::Arc;
 

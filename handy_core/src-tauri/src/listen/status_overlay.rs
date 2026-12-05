@@ -17,7 +17,7 @@ use tauri::{AppHandle, Manager, WebviewWindowBuilder, WebviewWindow};
 use tauri_specta::Event;
 
 use super::session::{SessionManager, SessionMode, SessionState};
-use crate::adapters::meeting_detection::{DetectedMeeting, SessionAnchor};
+use crate::adapters::meeting_detection::DetectedMeeting;
 
 /// Window label for the Listen status overlay.
 const STATUS_OVERLAY_LABEL: &str = "listen_status_overlay";
@@ -30,7 +30,7 @@ const STATUS_OVERLAY_LABEL: &str = "listen_status_overlay";
 // 2026-09: bumped EXPANDED width/height so the expanded "all-list" panel
 // feels like a proper read surface (not a tiny peek) while the compact
 // pill stays a single-row status chrome.
-const STATUS_WIDTH: f64 = 240.0;
+const STATUS_WIDTH: f64 = 352.0;
 const STATUS_HEIGHT: f64 = 48.0;
 const EXPANDED_WIDTH: f64 = 500.0;
 const EXPANDED_HEIGHT: f64 = 304.0;
@@ -38,7 +38,7 @@ const PROMPT_WIDTH: f64 = 360.0;
 const PROMPT_HEIGHT: f64 = 176.0;
 
 /// Which visual form the overlay window is currently laid out for. Prompt
-/// is the meeting-detection card (start prompt or end hint); it is not a
+/// is the meeting-detection card (start prompt); it is not a
 /// session state and always yields to one (`set_session_state` clears it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum OverlayForm {
@@ -96,14 +96,16 @@ fn reset_to_pill() -> (f64, f64) {
     dimensions(OverlayForm::Pill)
 }
 
-/// Distance from the bottom edge of the monitor, clearing the Windows
-/// taskbar (same spirit as overlay.rs's OVERLAY_BOTTOM_OFFSET).
-const BOTTOM_OFFSET: f64 = 40.0;
+/// Inset above the usable desktop edge, in logical pixels.
+const WORK_AREA_GAP: f64 = 12.0;
 
 /// Session state broadcast to the status overlay webview and the main
 /// window; mirrors the shape of upstream `StreamPhaseEvent`.
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct ListenSessionStateEvent {
+    pub overlay_visible: bool,
+    pub mic_unavailable: bool,
+    pub capture_source: Option<super::processes::CaptureProcess>,
     pub state: SessionState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<SessionMode>,
@@ -153,6 +155,7 @@ pub fn create_status_overlay(app_handle: &AppHandle) {
 /// Push the session state: shows/hides the overlay window per the coarse
 /// state and broadcasts the event to every webview.
 pub fn set_session_state(app_handle: &AppHandle, state: SessionState, mode: Option<SessionMode>) {
+    let (overlay_visible, capture_source, mic_unavailable) = app_handle.state::<SessionManager>().overlay_details();
     let visible = !matches!(state, SessionState::Idle | SessionState::Done);
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
         if visible {
@@ -161,25 +164,63 @@ pub fn set_session_state(app_handle: &AppHandle, state: SessionState, mode: Opti
             if current_form() == OverlayForm::Prompt {
                 set_form(OverlayForm::Pill);
             }
-            reposition_bottom_center(&window);
-            let _ = window.show();
+            let _ = reposition_bottom_center(&window);
+            if overlay_visible {
+                let _ = window.show();
+            } else {
+                let _ = window.hide();
+            }
         } else {
             // Terminal states collapse the window back to the Pill form
             // BEFORE hiding, so the next session opens collapsed (design D1).
             let (width, height) = reset_to_pill();
             let _ = window.set_size(tauri::LogicalSize::new(width, height));
-            reposition_bottom_center(&window);
+            let _ = reposition_bottom_center(&window);
             let _ = window.hide();
         }
     }
     let mic_gate = app_handle.state::<SessionManager>().mic_gate_state();
     let _ = ListenSessionStateEvent {
+        overlay_visible,
+        mic_unavailable,
+        capture_source,
         state,
         mode,
         mic_gated: mic_gate.map(|(gated, _)| gated),
         mic_auto_suspended: mic_gate.filter(|(gated, _)| *gated).map(|(_, auto)| auto),
     }
     .emit(app_handle);
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_listen_status_overlay_visible(app_handle: AppHandle, visible: bool) -> Result<(), String> {
+    let manager = app_handle.state::<SessionManager>();
+    let window = app_handle.get_webview_window(STATUS_OVERLAY_LABEL)
+        .ok_or("floating window unavailable")?;
+    let previous = manager.overlay_details().0;
+    manager.set_overlay_visible(visible).map_err(|e| e.to_string())?;
+    let result = if visible {
+        (|| -> tauri::Result<()> {
+            if window.is_minimized()? {
+                window.unminimize()?;
+            }
+            reposition_bottom_center(&window)?;
+            window.show()
+        })()
+    } else {
+        window.hide()
+    };
+    if let Err(error) = result {
+        let _ = manager.set_overlay_visible(previous);
+        return Err(error.to_string());
+    }
+    // The caller receives its acknowledgement directly. The broadcast keeps
+    // other webviews in sync when the overlay itself initiates the change.
+    if let Err(error) = tauri::Emitter::emit(&app_handle, "listen-overlay-visibility", visible) {
+        log::warn!("Could not broadcast overlay visibility: {error}");
+    }
+    Ok(())
 }
 
 /// Toggle the overlay between the compact Pill and the expanded transcript
@@ -197,37 +238,49 @@ pub fn set_listen_status_overlay_expanded(app_handle: AppHandle, expanded: bool)
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
         let (width, height) = dimensions(current_form());
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        reposition_bottom_center(&window);
+        let _ = reposition_bottom_center(&window);
     }
 }
 
-/// Bottom-center the overlay on the primary monitor (logical coordinates).
-/// Reads the current-form dimensions so an expanded window is laid out with
-/// its own size (design D1).
-fn reposition_bottom_center(window: &WebviewWindow) {
-    let Some(monitor) = window.primary_monitor().ok().flatten() else {
-        return;
-    };
-    let (width, height) = dimensions(current_form());
-    let scale = monitor.scale_factor();
-    let x = monitor.position().x as f64 / scale
-        + (monitor.size().width as f64 / scale - width) / 2.0;
-    let y = monitor.position().y as f64 / scale + monitor.size().height as f64 / scale
-        - height
-        - BOTTOM_OFFSET;
-    let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
+/// Compute the native rectangle entirely in the target monitor's physical
+/// coordinates. The work area already excludes taskbars and docked panels.
+fn overlay_rect(origin: (i32, i32), area: (u32, u32), scale: f64, form: OverlayForm)
+    -> (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)
+{
+    let (w, h) = dimensions(form);
+    let width = ((w * scale).round() as u32).min(area.0);
+    let height = ((h * scale).round() as u32).min(area.1);
+    let gap = (WORK_AREA_GAP * scale).round() as u32;
+    let x = origin.0 + ((area.0 - width) / 2) as i32;
+    let y = origin.1 + (area.1 - height).saturating_sub(gap) as i32;
+    (tauri::PhysicalPosition::new(x, y), tauri::PhysicalSize::new(width, height))
+}
+
+fn reposition_bottom_center(window: &WebviewWindow) -> tauri::Result<()> {
+    let monitor = window.app_handle().get_webview_window("main")
+        .and_then(|main| main.current_monitor().ok().flatten())
+        .or_else(|| window.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let area = monitor.work_area();
+        let (position, size) = overlay_rect(
+            (area.position.x, area.position.y), (area.size.width, area.size.height),
+            monitor.scale_factor(), current_form(),
+        );
+        window.set_position(position)?;
+        window.set_size(size)?;
+    }
+    Ok(())
 }
 
 /// Lay the overlay out for the Prompt form and make it visible. The card
-/// content itself (start prompt vs end hint) travels via the
-/// `MeetingDetectedEvent` / `MeetingEndedEvent` payloads the monitor
-/// already emits.
+/// content itself travels via the `MeetingDetectedEvent` payload the
+/// monitor already emits.
 fn show_prompt_form(app_handle: &AppHandle) {
     set_form(OverlayForm::Prompt);
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
         let (width, height) = dimensions(OverlayForm::Prompt);
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        reposition_bottom_center(&window);
+        let _ = reposition_bottom_center(&window);
         let _ = window.show();
     }
 }
@@ -244,34 +297,26 @@ pub fn show_meeting_prompt(app_handle: &AppHandle, meeting: &DetectedMeeting) {
         meeting.provider_id,
         meeting.process_id
     );
-    show_prompt_form(app_handle);
-}
-
-/// Show the meeting-ended hint (a session is recording this process;
-/// offers stop-and-finalize).
-pub fn show_meeting_end_hint(app_handle: &AppHandle, anchor: &SessionAnchor) {
-    log::debug!(
-        "meeting ended hint: {} pid {}",
-        anchor.meeting_title,
-        anchor.process_id
-    );
-    show_prompt_form(app_handle);
+    if matches!(app_handle.state::<SessionManager>().state(), SessionState::Idle | SessionState::Done) {
+        show_prompt_form(app_handle);
+    }
 }
 
 /// Hide whichever meeting card is showing. A live session keeps the overlay
 /// visible: the card just collapses back to the Pill so the session UI
-/// survives (the monitor's stale-prompt cleanup and the end-hint Continue
-/// must never hide a recording overlay — session wins, 6.2d).
+/// survives (the monitor's stale-prompt cleanup must never hide a recording
+/// overlay — session wins, 6.2d).
 pub fn hide_meeting_prompt(app_handle: &AppHandle) {
     log::debug!("hide meeting prompt");
     let session_live = {
         let manager = app_handle.state::<SessionManager>();
         !matches!(manager.state(), SessionState::Idle | SessionState::Done)
     };
+    if current_form() != OverlayForm::Prompt { return; }
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
         let (width, height) = reset_to_pill();
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        reposition_bottom_center(&window);
+        let _ = reposition_bottom_center(&window);
         if !session_live {
             let _ = window.hide();
         }
@@ -287,6 +332,17 @@ mod tests {
     // parallel threads by default; without this lock the two form tests
     // race each other's set_form calls and fail non-deterministically.
     static FORM_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn overlay_stays_above_taskbar_on_scaled_secondary_monitor() {
+        for form in [OverlayForm::Pill, OverlayForm::Expanded, OverlayForm::Prompt] {
+            let (p, size) = overlay_rect((-1920, -120), (1920, 984), 1.5, form);
+            assert_eq!(p.y + size.height as i32, -120 + 984 - 18);
+            assert_eq!(2 * (p.x + 1920) + size.width as i32, 1920);
+        }
+        let (p, size) = overlay_rect((48, 10), (400, 240), 2.0, OverlayForm::Expanded);
+        assert_eq!((p.x, p.y, size.width, size.height), (48, 10, 400, 240));
+    }
 
     // FR-6: expand -> terminal state -> new Recording must always start as
     // the collapsed 240x48 Pill, both in the Rust form flag and the

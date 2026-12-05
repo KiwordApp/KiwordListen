@@ -1,25 +1,44 @@
-// MCP settings module (FR-16): the one-click connect button's ONLY job is to
-// merge the kiword-listen entry into Claude Desktop's config file; kiword
-// never launches the MCP server itself (design §6.3). The backend write is
-// idempotent, so clicking repeatedly is always safe.
+// MCP settings module (FR-16): each supported MCP client gets one row driven
+// by the per-client status snapshot. A row's connect button only merges the
+// kiword-listen entry into that client's own config; kiword never launches
+// the MCP server itself (design §6.3). Backend writes are idempotent, so
+// clicking repeatedly is always safe.
 //
-// The restart button is an optional fallback: Claude Desktop only reads its
-// config at launch, so after connecting we offer to force-close and relaunch
-// it. Force-killing interrupts running conversations, so it always goes
-// through an explicit confirmation dialog and can be cancelled.
+// The Claude Desktop restart button is an optional fallback: Claude Desktop
+// only reads its config at launch, so after connecting we offer to
+// force-close and relaunch it. Force-killing interrupts running
+// conversations, so it always goes through an explicit confirmation dialog
+// and can be cancelled.
+//
+// The Claude Code row registers through the `claude` CLI. Replacing a
+// diverged entry and disconnecting both modify existing CLI config, so both
+// require an explicit confirmation. When the CLI is missing, the row shows
+// the backend-rendered manual `claude mcp add` command (design D2) so the
+// copyable string always matches what the backend itself would run.
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, PlugZap, RefreshCw } from "lucide-react";
+import { Check, Copy, PlugZap, RefreshCw, Unplug } from "lucide-react";
 import { commands } from "@/bindings";
 import type {
+  ClaudeCodeError,
   ClaudeConnectError,
   ClaudeConnectResult,
   ClaudeRestartError,
+  McpClientStatus,
+  McpStatusSnapshot,
 } from "@/bindings";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 import { Modal } from "@listen/ui/components/Modal";
+
+// Shared per-client status → i18n key mapping for both client rows.
+const STATUS_KEYS: Record<McpClientStatus, string> = {
+  "not-installed": "listen.mcp.statusNotInstalled",
+  installed: "listen.mcp.statusInstalled",
+  diverged: "listen.mcp.statusDiverged",
+  unavailable: "listen.mcp.statusUnavailable",
+};
 
 // Map each failure kind to its localized recovery guidance so the user gets
 // an actionable message instead of a raw backend dump.
@@ -80,6 +99,24 @@ export function McpSettingsModule() {
     tone: RestartTone;
     message: string;
   } | null>(null);
+  // Shared per-client status snapshot both rows render from.
+  const [status, setStatus] = useState<McpStatusSnapshot | null>(null);
+  // Claude Code row state.
+  const [ccBusy, setCcBusy] = useState(false);
+  const [ccError, setCcError] = useState<string | null>(null);
+  const [ccManual, setCcManual] = useState<string | null>(null);
+  const [ccConfirm, setCcConfirm] = useState<"connect" | "disconnect" | null>(
+    null,
+  );
+  const [copied, setCopied] = useState(false);
+
+  const refreshStatus = useCallback(async () => {
+    const res = await commands.getMcpStatus();
+    if (res.status === "ok") setStatus(res.data);
+  }, []);
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
 
   const connect = async () => {
     setPending(true);
@@ -92,6 +129,7 @@ export function McpSettingsModule() {
       return;
     }
     setResult(res.data);
+    void refreshStatus();
   };
 
   // Called after the user explicitly confirms the force-close in the dialog.
@@ -114,6 +152,83 @@ export function McpSettingsModule() {
     );
   };
 
+  // Map a ClaudeCodeError to localized guidance. The CLI-unavailable case is
+  // not an error line: it switches the row to the manual-guidance view
+  // showing the backend-rendered command verbatim (design D2).
+  const ccFail = (err: ClaudeCodeError) => {
+    setCcManual(null);
+    switch (err.kind) {
+      case "missingServerExecutable":
+        setCcError(
+          t("listen.mcp.errorMissingServerExecutable", {
+            exePath: err.detail.exe_path,
+          }),
+        );
+        break;
+      case "cliUnavailable":
+        setCcError(null);
+        setCcManual(err.detail.manual_command);
+        break;
+      case "cliFailed":
+        setCcError(
+          t("listen.mcp.errorCliFailed", {
+            operation: err.detail.operation,
+            message: err.detail.message,
+          }),
+        );
+        break;
+      case "unexpected":
+        setCcError(t("listen.mcp.errorUnexpected", { message: err.detail.message }));
+        break;
+    }
+  };
+
+  const ccConnect = async () => {
+    setCcBusy(true);
+    setCcError(null);
+    setCcManual(null);
+    const res = await commands.connectListenClaudeCode();
+    setCcBusy(false);
+    if (res.status === "error") {
+      ccFail(res.error);
+      return;
+    }
+    void refreshStatus();
+  };
+
+  const ccDisconnect = async () => {
+    setCcConfirm(null);
+    setCcBusy(true);
+    setCcError(null);
+    setCcManual(null);
+    const res = await commands.disconnectListenClaudeCode();
+    setCcBusy(false);
+    if (res.status === "error") {
+      ccFail(res.error);
+      return;
+    }
+    void refreshStatus();
+  };
+
+  // A diverged entry is only ever replaced after an explicit confirmation.
+  const ccConnectClicked = () => {
+    if (status?.claudeCode === "diverged") {
+      setCcConfirm("connect");
+      return;
+    }
+    void ccConnect();
+  };
+
+  const copyManual = async () => {
+    if (!ccManual) return;
+    await navigator.clipboard.writeText(ccManual);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 2000);
+  };
+
+  const ccStatus = status?.claudeCode ?? null;
+  const ccRegistered = ccStatus === "installed" || ccStatus === "diverged";
+
   const toneClass =
     restartMessage?.tone === "error"
       ? "text-kw-error"
@@ -135,6 +250,11 @@ export function McpSettingsModule() {
           <p className="mt-1 text-xs text-kw-text-secondary">
             {t("listen.mcp.description")}
           </p>
+          {status && (
+            <p className="mt-2 text-xs text-kw-text-secondary">
+              {t(STATUS_KEYS[status.claudeDesktop])}
+            </p>
+          )}
           {error && (
             <p role="alert" className="mt-2 text-xs text-kw-error">
               {formatError(error)}
@@ -190,10 +310,76 @@ export function McpSettingsModule() {
         </KiwordButton>
       </div>
 
+      <div className="my-4 border-t border-kw-border" />
+
+      {/* Claude Code row: registers through the claude CLI and shows the
+          backend-rendered manual command when the CLI is unavailable. */}
+      <div className="flex items-center gap-4" aria-busy={ccBusy}>
+        <div className="min-w-0 flex-1">
+          <h3 className="font-kw-display text-sm font-semibold text-kw-text-primary">
+            {t("listen.mcp.claudeCodeTitle")}
+          </h3>
+          <p className="mt-1 text-xs text-kw-text-secondary">
+            {t("listen.mcp.claudeCodeDescription")}
+          </p>
+          {ccStatus && (
+            <p className="mt-2 text-xs text-kw-text-secondary">
+              {t(STATUS_KEYS[ccStatus])}
+            </p>
+          )}
+          {ccError && (
+            <p role="alert" className="mt-2 text-xs text-kw-error">
+              {ccError}
+            </p>
+          )}
+          {ccManual && (
+            <div className="mt-2 text-xs text-kw-text-secondary">
+              <p>{t("listen.mcp.manualIntro")}</p>
+              <div className="mt-1 flex items-start gap-2">
+                <code className="min-w-0 flex-1 break-all rounded-kw-md bg-kw-bg-page px-2 py-1 text-kw-text-primary">
+                  {ccManual}
+                </code>
+                <KiwordButton
+                  className="shrink-0"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void copyManual()}
+                >
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  {copied ? t("listen.mcp.copied") : t("listen.mcp.copy")}
+                </KiwordButton>
+              </div>
+            </div>
+          )}
+        </div>
+        <div className="flex shrink-0 gap-2">
+          {ccRegistered && (
+            <KiwordButton
+              variant="outline"
+              onClick={() => setCcConfirm("disconnect")}
+              disabled={ccBusy}
+            >
+              <Unplug className="h-4 w-4" aria-hidden="true" />
+              {t("listen.mcp.claudeCodeDisconnect")}
+            </KiwordButton>
+          )}
+          {ccStatus !== "installed" && (
+            <KiwordButton
+              onClick={ccConnectClicked}
+              disabled={ccBusy || ccStatus === null}
+            >
+              <PlugZap className="h-4 w-4" aria-hidden="true" />
+              {t("listen.mcp.claudeCodeConnect")}
+            </KiwordButton>
+          )}
+        </div>
+      </div>
+
       {/* Force-close confirmation: interrupting conversations must be an
           explicit user decision, never a side effect of clicking restart. */}
       <Modal
         isOpen={confirming}
+        label={t("listen.mcp.restart")}
         onClose={() => setConfirming(false)}
         className="w-96 max-w-[90vw] p-5"
       >
@@ -214,6 +400,57 @@ export function McpSettingsModule() {
           <KiwordButton size="sm" onClick={() => void restart()}>
             {t("listen.mcp.restartConfirm")}
           </KiwordButton>
+        </div>
+      </Modal>
+
+      {/* Claude Code confirmations: replacing a diverged entry and removing
+          our registration both destroy existing CLI config, so both are
+          explicit user decisions. */}
+      <Modal
+        isOpen={ccConfirm !== null}
+        label={t(
+          ccConfirm === "disconnect"
+            ? "listen.mcp.claudeCodeDisconnect"
+            : "listen.mcp.claudeCodeReconnect",
+        )}
+        onClose={() => setCcConfirm(null)}
+        className="w-96 max-w-[90vw] p-5"
+      >
+        <h4 className="font-kw-display pr-6 text-sm font-semibold text-kw-text-primary">
+          {t(
+            ccConfirm === "disconnect"
+              ? "listen.mcp.claudeCodeDisconnect"
+              : "listen.mcp.claudeCodeReconnect",
+          )}
+        </h4>
+        <p className="mt-2 text-xs text-kw-text-secondary">
+          {ccConfirm === "disconnect"
+            ? t("listen.mcp.claudeCodeDisconnectWarning")
+            : t("listen.mcp.claudeCodeDivergedWarning")}
+        </p>
+        <div className="mt-4 flex justify-end gap-2">
+          <KiwordButton
+            size="sm"
+            variant="outline"
+            onClick={() => setCcConfirm(null)}
+          >
+            {t("listen.mcp.cancel")}
+          </KiwordButton>
+          {ccConfirm === "disconnect" ? (
+            <KiwordButton size="sm" onClick={() => void ccDisconnect()}>
+              {t("listen.mcp.claudeCodeDisconnect")}
+            </KiwordButton>
+          ) : (
+            <KiwordButton
+              size="sm"
+              onClick={() => {
+                setCcConfirm(null);
+                void ccConnect();
+              }}
+            >
+              {t("listen.mcp.claudeCodeReconnect")}
+            </KiwordButton>
+          )}
         </div>
       </Modal>
     </KiwordCard>
