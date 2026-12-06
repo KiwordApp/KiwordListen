@@ -95,19 +95,23 @@ fn embed_app_manifest() {
     println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", path.display());
 }
 
-/// Guard (FR-6): a staged DLL must not be truncated or empty. A 0-byte or
-/// partial copy ships silently and fails at load time with a misleading
-/// loader error. Real runtime DLLs here range from ~120 KB (vcruntime140.dll)
-/// to ~14 MB (onnxruntime.dll); a failed copy lands at 0 bytes or a few KB, so
-/// a 50 KB floor catches corruption without false positives.
+/// Guard (FR-6): a staged DLL must be a complete copy of its source. A 0-byte
+/// or partial copy ships silently and fails at load time with a misleading
+/// loader error. Real runtime DLLs span ~10 KB (msvcp140_codecvt_ids.dll) to
+/// ~14 MB (onnxruntime.dll), so no single size floor works; compare against the
+/// source length instead.
 fn assert_staged_dll_size(source: &std::path::Path, staged: &std::path::Path) {
-    let len = std::fs::metadata(staged)
+    let staged_len = std::fs::metadata(staged)
         .unwrap_or_else(|e| panic!("stat staged DLL {}: {e}", staged.display()))
         .len();
+    let source_len = std::fs::metadata(source)
+        .unwrap_or_else(|e| panic!("stat source DLL {}: {e}", source.display()))
+        .len();
     assert!(
-        len >= 50_000,
-        "staged DLL {} is only {len} bytes; the copy from {} likely failed and \
-         the app would crash at load time with a misleading loader error",
+        staged_len == source_len && staged_len > 0,
+        "staged DLL {} is {staged_len} bytes but its source {} is {source_len} bytes; \
+         the copy likely failed and the app would crash at load time with a \
+         misleading loader error",
         staged.display(),
         source.display()
     );
