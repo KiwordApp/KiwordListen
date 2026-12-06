@@ -1,0 +1,117 @@
+name: Verify updater signer
+
+# One-shot manual check for the updater signing secrets.
+#
+# A release build cannot distinguish these two failure modes, and both of them
+# still let the build succeed while silently breaking auto-update for every
+# installed app:
+#   1. TAURI_SIGNING_PRIVATE_KEY does not decrypt with
+#      TAURI_SIGNING_PRIVATE_KEY_PASSWORD.
+#   2. That private key does not pair with plugins.updater.pubkey in
+#      handy_core/src-tauri/tauri.conf.json.
+#
+# Nothing is built or published, and no key material is printed. The only values
+# logged are the public key ids, which are already visible in tauri.conf.json.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Sign a probe file with the repository secrets
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          printf 'kiword-listen-updater-signer-probe' > probe.txt
+          # Same CLI version the release build resolves from bun.lock.
+          npx --yes @tauri-apps/cli@2.11.4 signer sign probe.txt
+          test -s probe.txt.sig
+
+      - name: Compare probe signature with the configured updater pubkey
+        run: |
+          node <<'EOF'
+          const crypto = require("crypto");
+          const fs = require("fs");
+
+          // minisign/rsign text files interleave comment lines with base64 lines.
+          // The public key blob is always algorithm[2] + key id[8] + key[32].
+          const findBlob = (text, expectedLength) => {
+            for (const line of text.split(/\r?\n/)) {
+              const value = line.trim();
+              if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) continue;
+              const blob = Buffer.from(value, "base64");
+              if (blob.length === expectedLength) return blob;
+            }
+            throw new Error(`no ${expectedLength}-byte base64 blob found`);
+          };
+
+          const conf = JSON.parse(fs.readFileSync("handy_core/src-tauri/tauri.conf.json", "utf8"));
+          const pubText = Buffer.from(conf.plugins.updater.pubkey, "base64").toString("utf8");
+          const pubBlob = findBlob(pubText, 42);
+          const pubKeyId = pubBlob.subarray(2, 10);
+          console.log(`configured updater key id: ${pubKeyId.toString("hex")}`);
+
+          // rsign wraps its minisign text files in base64 (the same way it stores
+          // .key and .key.pub), so unwrap the signature before parsing it.
+          const rawSignature = fs.readFileSync("probe.txt.sig", "utf8").trim();
+          const signatureText = rawSignature.includes("untrusted comment:")
+            ? rawSignature
+            : Buffer.from(rawSignature, "base64").toString("utf8");
+
+          // Dump the probe signature structure so a format change is diagnosable
+          // from the job log. Signatures are public data, no secret is printed.
+          const blobs = [];
+          for (const [index, line] of signatureText.split(/\r?\n/).entries()) {
+            const value = line.trim();
+            if (!value) continue;
+            if (/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+              const blob = Buffer.from(value, "base64");
+              blobs.push(blob);
+              console.log(`signature line ${index}: base64, ${blob.length} bytes, head ${blob.subarray(0, 4).toString("hex")}`);
+            } else {
+              console.log(`signature line ${index}: comment "${value.slice(0, 80)}"`);
+            }
+          }
+
+          // The signature embeds the signing key id, and minisign derives that id
+          // from the public key, so finding it proves both keys are the same pair.
+          const keyIdMatch = blobs.some((blob) => blob.includes(pubKeyId));
+          console.log(`signing key id embedded in signature: ${keyIdMatch}`);
+
+          let verified = false;
+          try {
+            const publicKey = crypto.createPublicKey({
+              key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), pubBlob.subarray(10, 42)]),
+              format: "der",
+              type: "spki",
+            });
+            const message = fs.readFileSync("probe.txt");
+            const messages = {
+              raw: message,
+              blake2b512: crypto.createHash("blake2b512").update(message).digest(),
+            };
+            for (const blob of blobs) {
+              if (blob.length < 64) continue;
+              const signature = blob.subarray(blob.length - 64);
+              for (const [name, payload] of Object.entries(messages)) {
+                if (crypto.verify(null, payload, publicKey, signature)) {
+                  verified = true;
+                  console.log(`ed25519 verification passed against the configured pubkey (${name} message)`);
+                }
+              }
+            }
+          } catch (error) {
+            console.log(`ed25519 verification not attempted: ${error.message}`);
+          }
+
+          if (!keyIdMatch && !verified) {
+            console.error("FAIL: repository signing key does not pair with plugins.updater.pubkey");
+            process.exit(1);
+          }
+          console.log("OK: repository signing key decrypts and pairs with the configured updater pubkey");
+          EOF

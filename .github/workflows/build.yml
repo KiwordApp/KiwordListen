@@ -1,0 +1,352 @@
+name: Build (reusable)
+
+# Reusable signed-build workflow for the Windows installers, called by
+# release.yml. It produces both signatures the desktop client needs:
+#
+#   1. Tauri updater minisign signature — created during bundling when
+#      TAURI_SIGNING_PRIVATE_KEY is present (bundle.createUpdaterArtifacts=true).
+#   2. Windows Authenticode code signature — applied afterwards with Certum
+#      SimplySign via the ssign CLI.
+#
+# Ordering matters: Authenticode rewrites the installer bytes, which
+# invalidates the bundle-time minisign .sig. So the flow is always
+# Authenticode -> verify -> regenerate .sig -> merge latest.json -> upload.
+# The tauri build never uploads; this workflow owns all release uploads so the
+# published assets are always the signed ones.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to build from (e.g. a release tag). Empty builds the calling ref."
+        required: false
+        type: string
+        default: ""
+      target:
+        description: "Rust target triple; also derives the latest.json platform key."
+        required: true
+        type: string
+      build-args:
+        description: "Extra tauri build args (e.g. --target <triple>). Leave empty for a native build."
+        required: false
+        type: string
+        default: ""
+      bundles:
+        description: "Tauri bundle targets (e.g. nsis or nsis,msi)."
+        required: false
+        type: string
+        default: "nsis"
+      sign-binaries:
+        description: "Produce/regenerate the Tauri updater minisign signature."
+        required: false
+        type: boolean
+        default: false
+      sign-platform-binaries:
+        description: "Authenticode-sign the installers with Certum SimplySign (ssign)."
+        required: false
+        type: boolean
+        default: false
+      release-tag:
+        description: "Release tag to upload to (e.g. v0.1.1). Empty skips all uploads."
+        required: false
+        type: string
+        default: ""
+      no-cache:
+        description: "Skip the Rust cache so a stale native lib can never be linked in."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Enable long paths
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
+            -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+          git config --system core.longpaths true
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Get version from tauri.conf.json
+        id: app-meta
+        shell: bash
+        run: |
+          VERSION=$(grep -o '"version": "[^"]*"' handy_core/src-tauri/tauri.conf.json | cut -d'"' -f4)
+          echo "Application version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # Release builds pass no-cache: true so the Rust cache is never restored
+      # (a stale cached native lib must not be linked into a shipped artifact).
+      - name: Rust cache
+        if: ${{ !inputs.no-cache }}
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "handy_core/src-tauri -> target"
+          key: windows-x64-app-release-v1
+          cache-bin: false
+
+      - name: Install Vulkan SDK
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+
+      # ggml-vulkan's CMake does find_package(SPIRV-Headers CONFIG REQUIRED), which
+      # the CI Vulkan SDK does not expose findably. Provide the header-only package
+      # via vcpkg and put its prefix on CMAKE_PREFIX_PATH (forwarded to the
+      # transcribe-cpp-sys CMake configure by the cmake crate).
+      - name: Install SPIRV-Headers for transcribe-cpp Vulkan build
+        shell: pwsh
+        run: |
+          vcpkg install spirv-headers:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install spirv-headers failed" }
+          $prefix = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows" -replace '\\','/'
+          $combined = if ($env:CMAKE_PREFIX_PATH) { "$prefix;$env:CMAKE_PREFIX_PATH" } else { $prefix }
+          Add-Content $env:GITHUB_ENV "CMAKE_PREFIX_PATH=$combined"
+          Write-Host "CMAKE_PREFIX_PATH=$combined"
+
+      # ort-sys only links ONNX Runtime dynamically when BOTH ORT_LIB_LOCATION and
+      # ORT_PREFER_DYNAMIC_LINK are set; otherwise it fetches pyke's prebuilt, whose
+      # CI download is unreliable (panics in copy_dylibs) and whose /arch:AVX2 build
+      # crashes at process start on pre-Haswell CPUs. We supply Microsoft's baseline
+      # (SSE2 + MLAS runtime dispatch) ONNX Runtime 1.24.2 — the runtime version ort
+      # 2.0.0-rc.12 targets — from the official NuGet CPU package, which carries the
+      # win-x64 onnxruntime.dll plus its import library. build.rs then stages
+      # onnxruntime.dll into transcribe-libs/ for tauri.windows.conf.json to bundle
+      # beside Listen.exe.
+      - name: Install ONNX Runtime (Windows x64, baseline)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $ORT_VERSION = '1.24.2'
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$ORT_VERSION/microsoft.ml.onnxruntime.$ORT_VERSION.nupkg"
+          $nupkg = Join-Path $env:RUNNER_TEMP "microsoft.ml.onnxruntime.$ORT_VERSION.nupkg"
+          Invoke-WebRequest -Uri $url -OutFile $nupkg
+          # A .nupkg is a zip; extract just the win-x64 native bits (the full
+          # package also carries large Android/iOS payloads we don't need).
+          $ortLib = Join-Path $env:RUNNER_TEMP "ort-win-x64"
+          New-Item -ItemType Directory -Force -Path $ortLib | Out-Null
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($nupkg)
+          try {
+            foreach ($name in 'onnxruntime.dll', 'onnxruntime.lib') {
+              $entry = $zip.Entries | Where-Object { $_.FullName -eq "runtimes/win-x64/native/$name" }
+              if (-not $entry) { throw "runtimes/win-x64/native/$name missing from NuGet package" }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $ortLib $name), $true)
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Write-Host "ORT_LIB_LOCATION=$ortLib"
+          Add-Content -Path $env:GITHUB_ENV -Value "ORT_LIB_LOCATION=$ortLib"
+          Add-Content -Path $env:GITHUB_ENV -Value "ORT_PREFER_DYNAMIC_LINK=1"
+
+      # Bundle the VC++ runtime app-local so the app starts on machines without a
+      # current Microsoft redistributable. build.rs reads HANDY_VC_REDIST_DIRS.
+      - name: Locate VC++ runtime redist for app-local bundling
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRoot = & $vswhere -latest -products * -property installationPath
+          if (-not $vsRoot) { throw "vswhere found no Visual Studio installation" }
+          $versionFile = Join-Path $vsRoot "VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt"
+          $redistVersion = (Get-Content $versionFile).Trim()
+          $archDir = Join-Path $vsRoot "VC\Redist\MSVC\$redistVersion\x64"
+          if (-not (Test-Path $archDir)) { throw "VC++ redist arch dir not found: $archDir" }
+          # Glob the VC generation folder; the runtime DLL names stay ABI-stable.
+          $crt = Get-ChildItem $archDir -Directory -Filter "Microsoft.VC*.CRT" |
+            Sort-Object Name | Select-Object -Last 1
+          if (-not $crt -or -not (Test-Path (Join-Path $crt.FullName "msvcp140.dll"))) {
+            throw "VC++ CRT redist dir not found or incomplete under: $archDir"
+          }
+          $omp = Get-ChildItem $archDir -Directory -Filter "Microsoft.VC*.OpenMP" |
+            Select-Object -Last 1
+          if (-not $omp -or -not (Test-Path (Join-Path $omp.FullName "vcomp140.dll"))) {
+            throw "VC++ OpenMP redist dir not found or incomplete under: $archDir"
+          }
+          $dirs = "$($crt.FullName);$($omp.FullName)"
+          Write-Host "HANDY_VC_REDIST_DIRS=$dirs"
+          Add-Content -Path $env:GITHUB_ENV -Value "HANDY_VC_REDIST_DIRS=$dirs"
+
+      # Root workspace install covers both handy_core and the shared tooling.
+      - name: Install frontend dependencies
+        run: bun install
+
+      # Unsigned/test builds must not ask for an updater signature:
+      # bundle.createUpdaterArtifacts=true would force a signature and fail the
+      # whole package when no key is present. This only edits the CI checkout.
+      - name: Disable updater artifacts (unsigned build)
+        if: ${{ !inputs.sign-binaries }}
+        shell: bash
+        run: |
+          node <<'EOF'
+          const fs = require("fs");
+          const path = "handy_core/src-tauri/tauri.conf.json";
+          const config = JSON.parse(fs.readFileSync(path, "utf8"));
+          config.bundle.createUpdaterArtifacts = false;
+          fs.writeFileSync(path, JSON.stringify(config, null, 2) + "\n");
+          console.log("createUpdaterArtifacts=false (unsigned build)");
+          EOF
+
+      # tauri build (run inside handy_core) triggers beforeBuildCommand, which
+      # stages the MCP server binary and builds the frontend. With the signing
+      # key present it also writes the updater minisign .sig next to each
+      # installer.
+      - name: Build installers
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location handy_core
+          try {
+            bunx tauri build ${{ inputs.build-args }} --bundles ${{ inputs.bundles }}
+            if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+          Get-ChildItem handy_core/src-tauri/target -Recurse -Include *.exe,*.msi,*.sig |
+            Select-Object FullName, Length
+
+      # Post-build Authenticode signing via ssign — a plain-HTTPS client for
+      # Certum's SimplySign cloud API (no tray app, virtual smart card or
+      # signtool). The repo secret SIMPLY_SIGN_SECRET (a full otpauth:// URI) is
+      # passed as CERTUM_OTP; ssign derives the 6-digit TOTP itself.
+      - name: Sign installers with ssign (Windows)
+        if: ${{ inputs.sign-platform-binaries }}
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: kevin.cheng198@gmail.com
+          CERTUM_OTP: ${{ secrets.SIMPLY_SIGN_SECRET }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:CERTUM_OTP)) {
+            throw "Secret SIMPLY_SIGN_SECRET is not set"
+          }
+          $zip = Join-Path $env:RUNNER_TEMP "ssign.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "ssign"
+          Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.8/ssign-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir
+          $ssign = Get-ChildItem $dir -Recurse -Filter "ssign.exe" |
+            Select-Object -First 1
+          if (-not $ssign) {
+            Get-ChildItem $dir -Recurse | ForEach-Object { Write-Host $_.FullName }
+            throw "ssign.exe not found in the release archive"
+          }
+          $targetTriple = if ("${{ inputs.build-args }}" -match '--target[= ]+(\S+)') { $Matches[1] } else { "" }
+          $bundleRoot = if ($targetTriple) { Join-Path "handy_core/src-tauri/target" $targetTriple } else { "handy_core/src-tauri/target" }
+          $bundleBase = Join-Path $bundleRoot "release/bundle"
+          $installers = Get-ChildItem (Join-Path $bundleBase 'nsis') -Filter '*.exe' -ErrorAction SilentlyContinue
+          if (-not $installers) { throw "No NSIS installer found under $bundleBase to sign" }
+          foreach ($pkg in $installers) {
+            Write-Host "Signing $($pkg.FullName) with ssign"
+            & $ssign.FullName $pkg.FullName
+            if ($LASTEXITCODE -ne 0) { throw "ssign failed for $($pkg.Name) (exit code $LASTEXITCODE)" }
+          }
+
+      # Post-build proof that Certum signing actually landed on the artifacts:
+      # every NSIS installer must carry a valid Authenticode signature.
+      - name: Verify Authenticode signatures (Windows)
+        if: ${{ inputs.sign-platform-binaries }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetTriple = if ("${{ inputs.build-args }}" -match '--target[= ]+(\S+)') { $Matches[1] } else { "" }
+          $bundleRoot = if ($targetTriple) { Join-Path "handy_core/src-tauri/target" $targetTriple } else { "handy_core/src-tauri/target" }
+          $bundleBase = Join-Path $bundleRoot "release/bundle"
+          $installers = Get-ChildItem (Join-Path $bundleBase 'nsis') -Filter '*.exe' -ErrorAction SilentlyContinue
+          if (-not $installers) { throw "No NSIS installer found under $bundleBase to verify" }
+          foreach ($pkg in $installers) {
+            $sig = Get-AuthenticodeSignature -FilePath $pkg.FullName
+            Write-Host "$($pkg.Name): Status=$($sig.Status)"
+            Write-Host "  Signer: $($sig.SignerCertificate.Subject)"
+            if (-not $sig.SignerCertificate) {
+              throw "$($pkg.Name) is NOT signed (status: $($sig.Status))"
+            }
+            if ($sig.Status -eq 'HashMismatch') {
+              throw "$($pkg.Name) signature hash mismatch — file changed after signing"
+            }
+          }
+
+      # All Windows release uploads live here. Since ssign rewrites every
+      # installer, the bundle-time minisign .sig is invalid by now: regenerate
+      # it for the signed bytes, merge this platform's entry into the release's
+      # latest.json (never drop other platform entries), then upload.
+      - name: Upload signed release assets (Windows)
+        if: ${{ inputs.release-tag != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          APP_VERSION: ${{ steps.app-meta.outputs.version }}
+          TARGET: ${{ inputs.target }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          TARGET_TRIPLE=$(printf '%s' "${{ inputs.build-args }}" | sed -nE 's/.*--target[= ]+([^ ]+).*/\1/p')
+          NSIS_DIR="handy_core/src-tauri/target/${TARGET_TRIPLE:+$TARGET_TRIPLE/}release/bundle/nsis"
+          TAG="$RELEASE_TAG"
+          EXE=$(ls "$NSIS_DIR"/*.exe | head -n 1)
+          EXE_ABS="$(cd "$(dirname "$EXE")" && pwd)/$(basename "$EXE")"
+
+          if [ ! -f "$EXE_ABS.sig" ]; then
+            echo "::warning::No updater signature next to $EXE (sign-binaries=false); uploading the installer without latest.json"
+            gh release upload "$TAG" "$EXE_ABS" --clobber --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
+
+          # Regenerate the minisign updater signature for the signed installer;
+          # the CLI writes "<file>.sig" next to the input. Run from handy_core so
+          # "bun x tauri" resolves the workspace CLI.
+          rm -f "$EXE_ABS.sig"
+          ( cd handy_core && bun x tauri signer sign "$EXE_ABS" )
+
+          # Merge this platform's entry into the release's latest.json.
+          TMP_DIR=$(mktemp -d)
+          gh release download "$TAG" --pattern "latest.json" --dir "$TMP_DIR" --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          ASSET_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$(basename "$EXE_ABS")" \
+          SIG_PATH="$EXE_ABS.sig" \
+          LATEST_PATH="$TMP_DIR/latest.json" \
+          PLATFORM_KEY="windows-${TARGET%%-pc-*}-nsis" \
+          APP_VERSION="$APP_VERSION" \
+          node <<'EOF'
+          const fs = require("fs");
+          const latestPath = process.env.LATEST_PATH;
+          let json = {};
+          if (fs.existsSync(latestPath)) {
+            json = JSON.parse(fs.readFileSync(latestPath, "utf8"));
+          }
+          json.version = process.env.APP_VERSION;
+          if (!json.pub_date) json.pub_date = new Date().toISOString();
+          if (json.notes === undefined) json.notes = "";
+          json.platforms = json.platforms ?? {};
+          json.platforms[process.env.PLATFORM_KEY] = {
+            signature: fs.readFileSync(process.env.SIG_PATH, "utf8").trim(),
+            url: process.env.ASSET_URL,
+          };
+          fs.writeFileSync(latestPath, JSON.stringify(json, null, 2));
+          console.log(`Updated latest.json platform "${process.env.PLATFORM_KEY}"`);
+          EOF
+
+          gh release upload "$TAG" "$EXE_ABS" "$EXE_ABS.sig" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" "$TMP_DIR/latest.json" --clobber --repo "$GITHUB_REPOSITORY"
+          echo "Uploaded signed installer, signature and latest.json to release $TAG"

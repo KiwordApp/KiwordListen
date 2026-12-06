@@ -1,0 +1,125 @@
+name: Release
+
+# One-click signed release: bump the version on main, push the tag v<version>,
+# create a DRAFT GitHub release, then build and upload the signed Windows
+# installers (Certum Authenticode + Tauri updater minisign).
+#
+# The draft is intentional: nothing is visible to the in-app updater until the
+# operator manually publishes it from the Releases page.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New version (semver). Leave empty to auto-increment the patch from tauri.conf.json (e.g. 0.1.0 -> 0.1.1)."
+        required: false
+        type: string
+      bundles:
+        description: "Tauri bundle targets. Default builds NSIS only; select nsis,msi to also build MSI."
+        required: false
+        type: choice
+        default: "nsis"
+        options:
+          - "nsis"
+          - "nsis,msi"
+
+permissions:
+  contents: write
+
+jobs:
+  bump-and-tag:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          # fetch-depth 0 so the tag can be pushed against the real history.
+          fetch-depth: 0
+
+      - name: Compute next version
+        id: bump
+        env:
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          CURRENT=$(grep -o '"version": "[^"]*"' handy_core/src-tauri/tauri.conf.json | cut -d'"' -f4)
+          if [ -z "$VERSION" ]; then
+            MAJOR=${CURRENT%%.*}
+            REST=${CURRENT#*.}
+            MINOR=${REST%%.*}
+            PATCH=${REST##*.}
+            VERSION="$MAJOR.$MINOR.$((PATCH + 1))"
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '$VERSION' — expected semver like 1.2.3"
+            exit 1
+          fi
+          echo "Bumping $CURRENT -> $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Update version files on main
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          node .github/scripts/bump-version.cjs "$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add handy_core/package.json handy_core/src-tauri/tauri.conf.json \
+            handy_core/src-tauri/Cargo.toml handy_core/src-tauri/Cargo.lock
+          git commit -m "chore(release): bump version to v$VERSION"
+          # This push uses GITHUB_TOKEN, so GitHub will not re-trigger other
+          # workflows on it (anti-recursion behavior).
+          git push origin main
+
+      - name: Push release tag
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+
+  create-release:
+    needs: bump-and-tag
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      # The tag v<version> already exists (pushed by bump-and-tag), so the draft
+      # release attaches to it. Builds upload into this draft by tag name.
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.bump-and-tag.outputs.version }}
+        run: |
+          gh release create "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "v$VERSION" \
+            --draft \
+            --generate-notes
+
+  # Windows x64 only for now. To also ship ARM64, add a matrix with
+  # windows-11-arm + aarch64-pc-windows-msvc (and pass --target in build-args).
+  build:
+    needs: [bump-and-tag, create-release]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      # Build from the release tag, not the triggering branch, so the artifacts
+      # always match the release.
+      ref: v${{ needs.bump-and-tag.outputs.version }}
+      target: x86_64-pc-windows-msvc
+      build-args: ""
+      bundles: ${{ inputs.bundles }}
+      # Certum SimplySign Authenticode (ssign) + Tauri updater minisign.
+      sign-binaries: true
+      sign-platform-binaries: true
+      release-tag: v${{ needs.bump-and-tag.outputs.version }}
+      # Releases always build from scratch — never restore the Rust cache.
+      no-cache: true
+    secrets: inherit
