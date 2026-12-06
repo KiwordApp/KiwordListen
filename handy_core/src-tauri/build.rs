@@ -97,14 +97,15 @@ fn embed_app_manifest() {
 
 /// Guard (FR-6): a staged DLL must not be truncated or empty. A 0-byte or
 /// partial copy ships silently and fails at load time with a misleading
-/// loader error. 1 MB is far below every real runtime DLL but far above a
-/// failed copy, so it catches corruption without false positives.
+/// loader error. Real runtime DLLs here range from ~120 KB (vcruntime140.dll)
+/// to ~14 MB (onnxruntime.dll); a failed copy lands at 0 bytes or a few KB, so
+/// a 50 KB floor catches corruption without false positives.
 fn assert_staged_dll_size(source: &std::path::Path, staged: &std::path::Path) {
     let len = std::fs::metadata(staged)
         .unwrap_or_else(|e| panic!("stat staged DLL {}: {e}", staged.display()))
         .len();
     assert!(
-        len >= 1_000_000,
+        len >= 50_000,
         "staged DLL {} is only {len} bytes; the copy from {} likely failed and \
          the app would crash at load time with a misleading loader error",
         staged.display(),
