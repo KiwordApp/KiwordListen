@@ -1,17 +1,19 @@
 name: Release
 
-# One-click signed release: bump the version on main, push the tag v<version>,
-# create a DRAFT GitHub release, then build and upload the signed Windows
-# installers (Certum Authenticode + Tauri updater minisign).
+# One-click signed release that never pushes to the protected main branch:
+#   1. resolve the version (explicit input, else patch-bump the latest v* tag)
+#   2. create a DRAFT release + tag v<version> at main's current commit
+#   3. build and upload the signed Windows installers from that tag, overriding
+#      the installer version via --config (main's tauri.conf.json is never bumped)
 #
-# The draft is intentional: nothing is visible to the in-app updater until the
+# The draft is intentional: nothing reaches the in-app updater until the
 # operator manually publishes it from the Releases page.
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "New version (semver). Leave empty to auto-increment the patch from tauri.conf.json (e.g. 0.1.0 -> 0.1.1)."
+        description: "Release version (semver). Leave empty to patch-bump the latest v* tag (or tauri.conf.json when no tag exists)."
         required: false
         type: string
       bundles:
@@ -27,77 +29,76 @@ permissions:
   contents: write
 
 jobs:
-  bump-and-tag:
+  prepare:
     permissions:
       contents: write
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.bump.outputs.version }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
       - name: Checkout main
         uses: actions/checkout@v5
         with:
           ref: main
-          # fetch-depth 0 so the tag can be pushed against the real history.
+          # fetch-depth 0 so the existing tags are available for the auto-bump.
           fetch-depth: 0
 
-      - name: Compute next version
-        id: bump
+      - name: Resolve version
+        id: resolve
         env:
-          VERSION: ${{ inputs.version }}
+          INPUT_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
-          CURRENT=$(grep -o '"version": "[^"]*"' handy_core/src-tauri/tauri.conf.json | cut -d'"' -f4)
-          if [ -z "$VERSION" ]; then
-            MAJOR=${CURRENT%%.*}
-            REST=${CURRENT#*.}
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+            echo "Using requested version $VERSION"
+          else
+            # Prefer the highest released semver tag; fall back to tauri.conf.json.
+            LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+            if [ -n "$LATEST_TAG" ]; then
+              BASE="${LATEST_TAG#v}"
+            else
+              BASE=$(grep -o '"version": "[^"]*"' handy_core/src-tauri/tauri.conf.json | cut -d'"' -f4)
+            fi
+            MAJOR=${BASE%%.*}
+            REST=${BASE#*.}
             MINOR=${REST%%.*}
             PATCH=${REST##*.}
             VERSION="$MAJOR.$MINOR.$((PATCH + 1))"
+            echo "Auto-bumped $BASE -> $VERSION (source: ${LATEST_TAG:-tauri.conf.json})"
           fi
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Invalid version '$VERSION' — expected semver like 1.2.3"
             exit 1
           fi
-          echo "Bumping $CURRENT -> $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Update version files on main
-        env:
-          VERSION: ${{ steps.bump.outputs.version }}
-        run: |
-          node .github/scripts/bump-version.cjs "$VERSION"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add handy_core/package.json handy_core/src-tauri/tauri.conf.json \
-            handy_core/src-tauri/Cargo.toml handy_core/src-tauri/Cargo.lock
-          git commit -m "chore(release): bump version to v$VERSION"
-          # This push uses GITHUB_TOKEN, so GitHub will not re-trigger other
-          # workflows on it (anti-recursion behavior).
-          git push origin main
-
-      - name: Push release tag
-        env:
-          VERSION: ${{ steps.bump.outputs.version }}
-        run: |
-          git tag "v$VERSION"
-          git push origin "v$VERSION"
-
   create-release:
-    needs: bump-and-tag
+    needs: prepare
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      # The tag v<version> already exists (pushed by bump-and-tag), so the draft
-      # release attaches to it. Builds upload into this draft by tag name.
+      # gh creates the tag v<version> at main's current commit when it is missing,
+      # so there is never a direct push to the protected branch. An existing
+      # draft (e.g. from a failed prior build) is reused so retries just work.
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.bump-and-tag.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            IS_DRAFT=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "::error::Published release v$VERSION already exists; choose a different version."
+              exit 1
+            fi
+            echo "Draft release v$VERSION already exists; reusing it."
+            exit 0
+          fi
           gh release create "v$VERSION" \
             --repo "$GITHUB_REPOSITORY" \
+            --target main \
             --title "v$VERSION" \
             --draft \
             --generate-notes
@@ -105,21 +106,23 @@ jobs:
   # Windows x64 only for now. To also ship ARM64, add a matrix with
   # windows-11-arm + aarch64-pc-windows-msvc (and pass --target in build-args).
   build:
-    needs: [bump-and-tag, create-release]
+    needs: [prepare, create-release]
     permissions:
       contents: write
     uses: ./.github/workflows/build.yml
     with:
       # Build from the release tag, not the triggering branch, so the artifacts
       # always match the release.
-      ref: v${{ needs.bump-and-tag.outputs.version }}
+      ref: v${{ needs.prepare.outputs.version }}
       target: x86_64-pc-windows-msvc
       build-args: ""
       bundles: ${{ inputs.bundles }}
+      # Inject the release version at build time; main is never bumped by CI.
+      version: ${{ needs.prepare.outputs.version }}
       # Certum SimplySign Authenticode (ssign) + Tauri updater minisign.
       sign-binaries: true
       sign-platform-binaries: true
-      release-tag: v${{ needs.bump-and-tag.outputs.version }}
+      release-tag: v${{ needs.prepare.outputs.version }}
       # Releases always build from scratch — never restore the Rust cache.
       no-cache: true
     secrets: inherit
