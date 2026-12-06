@@ -4,7 +4,7 @@ Each directory under `skills/` contains `metadata.json`, `SKILL.md`, and any
 supporting files. The folder and metadata `id` must match the Skill name in
 `SKILL.md`. Change the individual version whenever its contents change.
 
-Run `python skill-catalog/build.py --repository KiwordApp/KiwordListen --tag skills-v1.0.0 --output <directory>` to validate and package the catalog. Publishing a `skills-v*` tag runs the same build and uploads the catalog and ZIPs to a GitHub Release. Do not reuse tags or overwrite published assets.
+Run `python skill-catalog/build.py --repository KiwordApp/KiwordListen --tag skills-test --output <directory>` to validate and package the catalog. Every push to `main` that changes the catalog or this workflow is validated and then published as a GitHub Release tagged with the immutable commit SHA. The release is not marked as the latest release.
 
 The `catalog.json` schema has `schemaVersion`, `categories`, and `skills`.
 Each Skill contains its metadata, a release download `url`, and a SHA-256
