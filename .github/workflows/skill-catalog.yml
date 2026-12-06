@@ -37,4 +37,4 @@ jobs:
       - run: python skill-catalog/build.py --repository "$GITHUB_REPOSITORY" --tag "skills-${GITHUB_SHA}" --output "$RUNNER_TEMP/skill-catalog"
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "skills-${GITHUB_SHA}" "$RUNNER_TEMP"/skill-catalog/* --target "$GITHUB_SHA" --title "Skill catalog ${GITHUB_SHA:0:7}" --notes "Kiword Skill catalog release." --latest=false
+        run: gh release create "skills-${GITHUB_SHA}" "$RUNNER_TEMP"/skill-catalog/* --target "$GITHUB_SHA" --title "Skill catalog ${GITHUB_SHA:0:7}" --notes "Kiword Skill catalog release." --prerelease
