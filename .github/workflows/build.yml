@@ -210,11 +210,11 @@ jobs:
           console.log("createUpdaterArtifacts=false (unsigned build)");
           EOF
 
-      # tauri build (run inside handy_core) triggers beforeBuildCommand, which
-      # stages the MCP server binary and builds the frontend. With the signing
-      # key present it also writes the updater minisign .sig next to each
-      # installer.
-      - name: Build installers
+      # Phase 1: compile the app binary only (--no-bundle). The resulting
+      # handy.exe is Authenticode-signed in the next step, and *then* the
+      # bundling phase reuses it (cargo sees no source changes, so it does not
+      # recompile and overwrite the signed bytes).
+      - name: Build binary (no bundle)
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
@@ -226,14 +226,74 @@ jobs:
           try {
             $configArg = @()
             if (-not [string]::IsNullOrWhiteSpace($override)) {
-              # CI never bumps tauri.conf.json (main is protected), so the release
-              # version is injected here instead.
+              $overridePath = Join-Path $env:RUNNER_TEMP "tauri-version-override.json"
+              [System.IO.File]::WriteAllText($overridePath, "{ `"version`": `"$override`" }")
+              $configArg = @("--config", $overridePath)
+            }
+            bunx tauri build ${{ inputs.build-args }} --no-bundle @configArg
+            if ($LASTEXITCODE -ne 0) { throw "tauri build (no-bundle) failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+      # Authenticode-sign the inner app binary (handy.exe) BEFORE bundling, so
+      # the installed program also carries a valid signature. ssign is a
+      # plain-HTTPS client for Certum's SimplySign cloud API (no tray app,
+      # virtual smart card or signtool). SIMPLY_SIGN_SECRET is a full
+      # otpauth:// URI; ssign derives the 6-digit TOTP itself.
+      - name: Sign inner binary with ssign (Windows)
+        if: ${{ inputs.sign-platform-binaries }}
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: kevin.cheng198@gmail.com
+          CERTUM_OTP: ${{ secrets.SIMPLY_SIGN_SECRET }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:CERTUM_OTP)) {
+            throw "Secret SIMPLY_SIGN_SECRET is not set"
+          }
+          # Download ssign once into RUNNER_TEMP; the installer-signing step
+          # below reuses the same binary.
+          $ssignDir = Join-Path $env:RUNNER_TEMP "ssign"
+          $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ssign) {
+            $zip = Join-Path $env:RUNNER_TEMP "ssign.zip"
+            Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.8/ssign-windows-x86_64.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $ssignDir -Force
+            $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" | Select-Object -First 1
+          }
+          if (-not $ssign) { throw "ssign.exe not found after download" }
+          $targetTriple = if ("${{ inputs.build-args }}" -match '--target[= ]+(\S+)') { $Matches[1] } else { "" }
+          $releaseDir = if ($targetTriple) { Join-Path "handy_core/src-tauri/target" $targetTriple } else { "handy_core/src-tauri/target" }
+          $releaseDir = Join-Path $releaseDir "release"
+          $innerExe = Get-ChildItem $releaseDir -Filter "handy.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $innerExe) { throw "handy.exe not found under $releaseDir" }
+          Write-Host "Signing inner binary $($innerExe.FullName) with ssign"
+          & $ssign.FullName $innerExe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "ssign failed for $($innerExe.Name) (exit code $LASTEXITCODE)" }
+
+      # Phase 2: bundle the (now signed) binary into installers. cargo does not
+      # recompile, so the Authenticode signature on handy.exe survives into the
+      # NSIS package. With the signing key present this also writes the updater
+      # minisign .sig next to each installer.
+      - name: Bundle installers
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $override = "${{ inputs.version }}"
+          Push-Location handy_core
+          try {
+            $configArg = @()
+            if (-not [string]::IsNullOrWhiteSpace($override)) {
               $overridePath = Join-Path $env:RUNNER_TEMP "tauri-version-override.json"
               [System.IO.File]::WriteAllText($overridePath, "{ `"version`": `"$override`" }")
               $configArg = @("--config", $overridePath)
             }
             bunx tauri build ${{ inputs.build-args }} --bundles ${{ inputs.bundles }} @configArg
-            if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { throw "tauri build (bundle) failed with exit code $LASTEXITCODE" }
           } finally {
             Pop-Location
           }
@@ -255,16 +315,17 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:CERTUM_OTP)) {
             throw "Secret SIMPLY_SIGN_SECRET is not set"
           }
-          $zip = Join-Path $env:RUNNER_TEMP "ssign.zip"
-          $dir = Join-Path $env:RUNNER_TEMP "ssign"
-          Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.8/ssign-windows-x86_64.zip" -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $dir
-          $ssign = Get-ChildItem $dir -Recurse -Filter "ssign.exe" |
-            Select-Object -First 1
+          # ssign was downloaded into RUNNER_TEMP by the inner-binary signing
+          # step; reuse it. Fall back to a fresh download if it is missing.
+          $ssignDir = Join-Path $env:RUNNER_TEMP "ssign"
+          $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $ssign) {
-            Get-ChildItem $dir -Recurse | ForEach-Object { Write-Host $_.FullName }
-            throw "ssign.exe not found in the release archive"
+            $zip = Join-Path $env:RUNNER_TEMP "ssign.zip"
+            Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.8/ssign-windows-x86_64.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $ssignDir -Force
+            $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" | Select-Object -First 1
           }
+          if (-not $ssign) { throw "ssign.exe not found after download" }
           $targetTriple = if ("${{ inputs.build-args }}" -match '--target[= ]+(\S+)') { $Matches[1] } else { "" }
           $bundleRoot = if ($targetTriple) { Join-Path "handy_core/src-tauri/target" $targetTriple } else { "handy_core/src-tauri/target" }
           $bundleBase = Join-Path $bundleRoot "release/bundle"
@@ -277,7 +338,8 @@ jobs:
           }
 
       # Post-build proof that Certum signing actually landed on the artifacts:
-      # every NSIS installer must carry a valid Authenticode signature.
+      # both the installed app binary (handy.exe) and every NSIS installer must
+      # carry a valid Authenticode signature.
       - name: Verify Authenticode signatures (Windows)
         if: ${{ inputs.sign-platform-binaries }}
         shell: pwsh
@@ -286,19 +348,27 @@ jobs:
           $targetTriple = if ("${{ inputs.build-args }}" -match '--target[= ]+(\S+)') { $Matches[1] } else { "" }
           $bundleRoot = if ($targetTriple) { Join-Path "handy_core/src-tauri/target" $targetTriple } else { "handy_core/src-tauri/target" }
           $bundleBase = Join-Path $bundleRoot "release/bundle"
-          $installers = Get-ChildItem (Join-Path $bundleBase 'nsis') -Filter '*.exe' -ErrorAction SilentlyContinue
-          if (-not $installers) { throw "No NSIS installer found under $bundleBase to verify" }
-          foreach ($pkg in $installers) {
-            $sig = Get-AuthenticodeSignature -FilePath $pkg.FullName
-            Write-Host "$($pkg.Name): Status=$($sig.Status)"
+
+          function Assert-Signed($path) {
+            $sig = Get-AuthenticodeSignature -FilePath $path
+            Write-Host "$([System.IO.Path]::GetFileName($path)): Status=$($sig.Status)"
             Write-Host "  Signer: $($sig.SignerCertificate.Subject)"
             if (-not $sig.SignerCertificate) {
-              throw "$($pkg.Name) is NOT signed (status: $($sig.Status))"
+              throw "$([System.IO.Path]::GetFileName($path)) is NOT signed (status: $($sig.Status))"
             }
             if ($sig.Status -eq 'HashMismatch') {
-              throw "$($pkg.Name) signature hash mismatch — file changed after signing"
+              throw "$([System.IO.Path]::GetFileName($path)) signature hash mismatch — file changed after signing"
             }
           }
+
+          # Inner app binary (what the user installs and runs).
+          $innerExe = Join-Path $bundleRoot "release/handy.exe"
+          if (Test-Path $innerExe) { Assert-Signed $innerExe }
+
+          # NSIS installers.
+          $installers = Get-ChildItem (Join-Path $bundleBase 'nsis') -Filter '*.exe' -ErrorAction SilentlyContinue
+          if (-not $installers) { throw "No NSIS installer found under $bundleBase to verify" }
+          foreach ($pkg in $installers) { Assert-Signed $pkg.FullName }
 
       # All Windows release uploads live here. Since ssign rewrites every
       # installer, the bundle-time minisign .sig is invalid by now: regenerate
