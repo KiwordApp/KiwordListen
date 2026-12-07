@@ -20,6 +20,14 @@ ManifestDPIAwareness PerMonitorV2
   SetCompressor /SOLID "{{compression}}"
 !endif
 
+; Installer icon — must be defined BEFORE !include MUI2.nsh.
+; MUI2 emits `Icon "${MUI_ICON}"` when it is included (MUI_INTERFACE), so defining
+; MUI_ICON afterwards has no effect and the installer keeps the NSIS default icon.
+!define INSTALLERICON "{{installer_icon}}"
+!if "${INSTALLERICON}" != ""
+  !define MUI_ICON "${INSTALLERICON}"
+!endif
+
 !include MUI2.nsh
 !include FileFunc.nsh
 !include x64.nsh
@@ -45,7 +53,6 @@ ${StrLoc}
 !define HOMEPAGE "{{homepage}}"
 !define INSTALLMODE "{{install_mode}}"
 !define LICENSE "{{license}}"
-!define INSTALLERICON "{{installer_icon}}"
 !define SIDEBARIMAGE "{{sidebar_image}}"
 !define HEADERIMAGE "{{header_image}}"
 !define MAINBINARYNAME "{{main_binary_name}}"
@@ -127,11 +134,6 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !define MULTIUSER_INSTALLMODE_FUNCTION RestorePreviousInstallLocation
   !define MULTIUSER_EXECUTIONLEVEL Highest
   !include MultiUser.nsh
-!endif
-
-; Installer icon
-!if "${INSTALLERICON}" != ""
-  !define MUI_ICON "${INSTALLERICON}"
 !endif
 
 ; Installer sidebar image
