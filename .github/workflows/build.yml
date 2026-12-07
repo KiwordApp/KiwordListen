@@ -36,6 +36,11 @@ on:
         required: false
         type: string
         default: "nsis"
+      version:
+        description: "Override the installer version (e.g. the release tag without the leading v). Empty uses the version in tauri.conf.json."
+        required: false
+        type: string
+        default: ""
       sign-binaries:
         description: "Produce/regenerate the Tauri updater minisign signature."
         required: false
@@ -216,9 +221,18 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $override = "${{ inputs.version }}"
           Push-Location handy_core
           try {
-            bunx tauri build ${{ inputs.build-args }} --bundles ${{ inputs.bundles }}
+            $configArg = @()
+            if (-not [string]::IsNullOrWhiteSpace($override)) {
+              # CI never bumps tauri.conf.json (main is protected), so the release
+              # version is injected here instead.
+              $overridePath = Join-Path $env:RUNNER_TEMP "tauri-version-override.json"
+              [System.IO.File]::WriteAllText($overridePath, "{ `"version`": `"$override`" }")
+              $configArg = @("--config", $overridePath)
+            }
+            bunx tauri build ${{ inputs.build-args }} --bundles ${{ inputs.bundles }} @configArg
             if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
           } finally {
             Pop-Location
@@ -297,7 +311,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-          APP_VERSION: ${{ steps.app-meta.outputs.version }}
+          APP_VERSION: ${{ inputs.version || steps.app-meta.outputs.version }}
           TARGET: ${{ inputs.target }}
           RELEASE_TAG: ${{ inputs.release-tag }}
         run: |
