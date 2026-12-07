@@ -1,6 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Listen",
+  "mainBinaryName": "Listen",
   "version": "0.1.0",
   "identifier": "app.kiword.listen",
   "build": {
@@ -72,7 +73,8 @@
     },
     "windows": {
       "nsis": {
-        "template": "nsis/installer.nsi"
+        "template": "nsis/installer.nsi",
+        "installerIcon": "icons/icon.ico"
       }
     }
   },
