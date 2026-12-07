@@ -1024,6 +1024,14 @@ async listenSkillSnapshot() : Promise<Result<SkillSnapshot, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async saveListenCustomSkill(skill: CustomSkill) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("save_listen_custom_skill", { skill }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async refreshListenSkills() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("refresh_listen_skills") };
@@ -1509,6 +1517,7 @@ export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
  * One directory entry as seen by the UI.
  */
 export type ContactEntry = { id: number; name: string }
+export type CustomSkill = { id: string; description: string; body: string }
 export type CustomSounds = { start: boolean; stop: boolean }
 export type EngineType = 
 /**
@@ -1763,8 +1772,8 @@ export type SkillRecord = { skill: Skill; location: string; files: Partial<{ [ke
 /**
  * Registration state of one skill across the three agent targets.
  */
-export type SkillRegistration = { codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean }
-export type SkillSnapshot = { cache: Cache | null; records: Records; intact: string[]; updates: string[]; newZips: string[]; registrations: Partial<{ [key in string]: SkillRegistration }>; clients: Clients; mcp: Partial<{ [key in string]: string }> }
+export type SkillRegistration = { codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; codexLinked: boolean; claudeCodeLinked: boolean }
+export type SkillSnapshot = { cache: Cache | null; records: Records; intact: string[]; updates: string[]; newZips: string[]; registrations: Partial<{ [key in string]: SkillRegistration }>; clients: Clients; mcp: Partial<{ [key in string]: string }>; customSkills: CustomSkill[] }
 export type SoundTheme = "marimba" | "pop" | "custom"
 /**
  * Speaker-attribution grey release (design D10). `off` keeps UIA attribution
