@@ -12,11 +12,11 @@
 // Process loopback cannot hear Communications-category render streams (new
 // Teams call audio), so a monitor thread compares the loopback output with
 // the target tree's session meters; when the meters show speech the capture
-// cannot hear, the worker drops the process loopback and falls back to the
-// default render device's loopback, which does carry those streams. The same
+// cannot hear, the worker switches to the render endpoint carrying the call
+// and follows it if the call moves to another endpoint. The same
 // meters record when the far end talks, for speaker attribution.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -33,8 +33,9 @@ use windows::Win32::Media::Audio::{
     eConsole, eRender, ActivateAudioInterfaceAsync, AudioSessionStateActive,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -44,8 +45,8 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IAgileObject, IAgileObject_Impl, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
+    IAgileObject_Impl, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
     CreateEventExW, SetEvent, WaitForSingleObject, CREATE_EVENT, EVENT_MODIFY_STATE,
@@ -56,7 +57,8 @@ use windows::Win32::System::Variant::VT_BLOB;
 use super::win_audio_probe::descendant_pids;
 use super::{AudioCaptureEngine, AudioChunk};
 use crate::listen::loopback_silence::{
-    ListenLoopbackSilentEvent, LoopbackSilenceDetector, LoopbackWindow, TARGET_ACTIVE_PEAK,
+    choose_endpoint, decide_retarget, EndpointPeak, ListenLoopbackSilentEvent,
+    LoopbackSilenceDetector, LoopbackWindow, RetargetState, TARGET_ACTIVE_PEAK,
 };
 use crate::listen::speaker::FarEndActivity;
 
@@ -81,6 +83,8 @@ const MIC_DRAIN_MS: u32 = 50;
 /// invalidated): a live WASAPI capture callback fires every ~10 ms even for
 /// pure silence, so real capture never leaves the ring dry for this long.
 const MIC_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+const MIC_REOPEN_BUDGET: Duration = Duration::from_secs(300);
+const MIC_REOPEN_POLL: Duration = Duration::from_millis(200);
 /// Access mask for the event handles: `SetEvent` requires
 /// `EVENT_MODIFY_STATE`, `WaitForSingleObject` requires `SYNCHRONIZE`.
 /// Passing 0 (no access) makes every wait fail with WAIT_FAILED.
@@ -88,6 +92,7 @@ const EVENT_ACCESS: u32 = EVENT_MODIFY_STATE.0 | SYNCHRONIZATION_SYNCHRONIZE.0;
 /// Silence monitor meter sampling period and observation window.
 const MONITOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const MONITOR_WINDOW: Duration = Duration::from_secs(1);
+const ENDPOINT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Receives the "every capture path failed" notice (the app broadcasts it
 /// to the UI). Fired only when the device-loopback fallback fails too.
@@ -165,7 +170,7 @@ struct ActiveSession {
     /// Current packet-event handle, shared with the worker: the
     /// device-loopback fallback swaps it for a fresh event, and stop() must
     /// always wake whichever wait loop is live.
-    packet_event: Arc<AtomicIsize>,
+    packet_event: Arc<PacketEventSlot>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// Silence monitor; `None` if its thread could not be spawned.
     monitor: Option<std::thread::JoinHandle<()>>,
@@ -177,6 +182,26 @@ struct LoopbackActivity {
     frames: AtomicU64,
     /// Whether any of those frames carried a non-zero sample.
     heard: AtomicBool,
+}
+
+type PacketEventSlot = StdMutex<Option<isize>>;
+
+fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Unpublish before closing. stop() holds the same lock through SetEvent.
+unsafe fn retire_packet_event(slot: &PacketEventSlot, event: HANDLE) {
+    *lock_unpoisoned(slot) = None;
+    let _ = CloseHandle(event);
+}
+
+#[derive(Default)]
+struct DeviceRouting {
+    current: Option<String>,
+    requested: Option<String>,
+    retarget: RetargetState,
+    last_diagnostic: Option<Instant>,
 }
 
 /// One live microphone capture.
@@ -194,6 +219,8 @@ pub struct WinCaptureEngine {
     silence_sink: Option<SilenceSink>,
     /// When the target app audibly played, recorded by the monitor.
     far_end: Arc<FarEndActivity>,
+    /// Retarget count and cooldown cover the session, including pause/resume.
+    routing: Arc<StdMutex<DeviceRouting>>,
 }
 
 impl WinCaptureEngine {
@@ -204,6 +231,7 @@ impl WinCaptureEngine {
             mic: Mutex::new(None),
             silence_sink: None,
             far_end: Arc::new(FarEndActivity::default()),
+            routing: Arc::default(),
         }
     }
 
@@ -219,6 +247,7 @@ impl AudioCaptureEngine for WinCaptureEngine {
     fn begin_session(&self) {
         self.clock.begin_session();
         self.far_end.clear();
+        *lock_unpoisoned(&self.routing) = DeviceRouting::default();
     }
 
     fn far_end_activity(&self) -> Option<Arc<FarEndActivity>> {
@@ -242,8 +271,8 @@ impl AudioCaptureEngine for WinCaptureEngine {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
         // Live packet-event handle: the worker publishes each event it hands
         // to WASAPI so stop() can wake the active wait loop.
-        let packet_event_slot = Arc::new(AtomicIsize::new(0));
-        // Set by the silence monitor when the fallback must be requested.
+        let packet_event_slot = Arc::new(PacketEventSlot::default());
+        // Set after the monitor publishes the next endpoint selection.
         let switch_requested = Arc::new(AtomicBool::new(false));
 
         let activity = Arc::new(LoopbackActivity::default());
@@ -252,6 +281,7 @@ impl AudioCaptureEngine for WinCaptureEngine {
         let activity_for_worker = Arc::clone(&activity);
         let slot_for_worker = Arc::clone(&packet_event_slot);
         let switch_for_worker = Arc::clone(&switch_requested);
+        let routing_for_worker = Arc::clone(&self.routing);
         let sink_for_worker = self.silence_sink.clone();
         let worker = std::thread::Builder::new()
             .name("listen-loopback-capture".into())
@@ -264,6 +294,7 @@ impl AudioCaptureEngine for WinCaptureEngine {
                     clock_for_worker,
                     activity_for_worker,
                     switch_for_worker,
+                    routing_for_worker,
                     slot_for_worker,
                     sink_for_worker,
                 );
@@ -279,6 +310,7 @@ impl AudioCaptureEngine for WinCaptureEngine {
         // and attribution falls back to mic state alone.
         let stop_for_monitor = stop.clone();
         let switch_for_monitor = Arc::clone(&switch_requested);
+        let routing_for_monitor = Arc::clone(&self.routing);
         let clock_for_monitor = Arc::clone(&self.clock);
         let far_end = Arc::clone(&self.far_end);
         let monitor = std::thread::Builder::new()
@@ -289,6 +321,7 @@ impl AudioCaptureEngine for WinCaptureEngine {
                     activity,
                     stop_for_monitor,
                     switch_for_monitor,
+                    routing_for_monitor,
                     clock_for_monitor,
                     far_end,
                 )
@@ -318,7 +351,14 @@ impl AudioCaptureEngine for WinCaptureEngine {
         let clock_for_worker = Arc::clone(&self.clock);
         let worker = std::thread::Builder::new()
             .name("listen-mic-capture".into())
-            .spawn(move || mic_worker(stop_for_worker, tx, ready_tx, clock_for_worker))
+            .spawn(move || {
+                // Initialize the capture thread once across all cpal stream reopens.
+                let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+                mic_worker(stop_for_worker, tx, ready_tx, clock_for_worker);
+                if initialized {
+                    unsafe { CoUninitialize() };
+                }
+            })
             .map_err(|e| anyhow!("failed to spawn mic worker: {e}"))?;
 
         // The worker replies as soon as the input stream is playing.
@@ -340,9 +380,11 @@ impl AudioCaptureEngine for WinCaptureEngine {
             // Wake whichever wait loop is live (the fallback switch may have
             // swapped the event); a miss is benign because the loop also
             // polls the stop flag every poll interval.
-            unsafe {
-                let handle = session.packet_event.load(Ordering::Relaxed);
-                let _ = SetEvent(HANDLE(handle as *mut _));
+            {
+                let slot = lock_unpoisoned(&session.packet_event);
+                if let Some(handle) = *slot {
+                    let _ = unsafe { SetEvent(HANDLE(handle as *mut _)) };
+                }
             }
             if let Some(worker) = session.worker {
                 // Joining can take up to one poll interval; stay off the
@@ -352,8 +394,11 @@ impl AudioCaptureEngine for WinCaptureEngine {
             if let Some(monitor) = session.monitor {
                 let _ = tokio::task::spawn_blocking(move || monitor.join()).await;
             }
+            let mut route = lock_unpoisoned(&self.routing);
+            route.current = None;
+            route.requested = None;
         }
-        // Mic session: signal; the worker polls the flag every MIC_POLL_INTERVAL.
+        // Mic session: both live capture and retry waits poll the stop flag.
         if let Some(session) = self.mic.lock().await.take() {
             session.stop.store(true, Ordering::Relaxed);
             if let Some(worker) = session.worker {
@@ -367,7 +412,7 @@ impl AudioCaptureEngine for WinCaptureEngine {
 /// Runs on a dedicated OS thread, in two phases. Phase one drains the
 /// process loopback until `stop`, the consumer goes away, or the silence
 /// monitor proves the capture deaf (Teams Communications audio). In the
-/// deaf case phase two re-opens the capture on the default render device's
+/// deaf case phase two re-opens the capture on the meeting render endpoint's
 /// loopback, which does carry those streams. Sends exactly one message on
 /// `ready_tx`: `Ok(())` once phase one is running, or `Err` on setup failure.
 unsafe fn capture_worker(
@@ -378,7 +423,8 @@ unsafe fn capture_worker(
     clock: Arc<SessionClock>,
     activity: Arc<LoopbackActivity>,
     switch_requested: Arc<AtomicBool>,
-    packet_event_slot: Arc<AtomicIsize>,
+    routing: Arc<StdMutex<DeviceRouting>>,
+    packet_event_slot: Arc<PacketEventSlot>,
     sink: Option<SilenceSink>,
 ) {
     match capture_activate(process_id) {
@@ -386,9 +432,10 @@ unsafe fn capture_worker(
             // Publish the wake handle before signaling readiness: stop() may
             // run any time after the ready reply and must SetEvent a live
             // event, never a stale one.
-            packet_event_slot.store(packet_event.0 as isize, Ordering::Relaxed);
+            *lock_unpoisoned(&packet_event_slot) = Some(packet_event.0 as isize);
             let _ = ready_tx.send(Ok(()));
-            let switched = run_capture_loop(
+            let mut end_ms = 0;
+            let exit = run_capture_loop(
                 &capture,
                 &packet_event,
                 &stop,
@@ -396,18 +443,23 @@ unsafe fn capture_worker(
                 &tx,
                 &activity,
                 Some(&switch_requested),
+                &mut end_ms,
             );
             let _ = client.Stop();
-            let _ = CloseHandle(packet_event);
+            retire_packet_event(&packet_event_slot, packet_event);
+            drop(capture);
             drop(client);
-            if switched && !stop.load(Ordering::Relaxed) {
+            if exit == LoopbackExit::Switch && !stop.load(Ordering::Relaxed) {
                 fall_back_to_device_loopback(
                     process_id,
                     stop,
                     &clock,
                     &tx,
                     &activity,
+                    &routing,
+                    &switch_requested,
                     &packet_event_slot,
+                    &mut end_ms,
                     sink,
                 );
             }
@@ -418,8 +470,7 @@ unsafe fn capture_worker(
     }
 }
 
-/// Phase two of the capture worker: re-opens the capture on the default
-/// render device's loopback and keeps draining on the same session timeline.
+/// Phase two follows the hosting render endpoint on the same session timeline.
 /// On failure the track ends and the user is told via `sink`.
 unsafe fn fall_back_to_device_loopback(
     process_id: u32,
@@ -427,28 +478,65 @@ unsafe fn fall_back_to_device_loopback(
     clock: &SessionClock,
     tx: &mpsc::Sender<AudioChunk>,
     activity: &LoopbackActivity,
-    packet_event_slot: &Arc<AtomicIsize>,
+    routing: &StdMutex<DeviceRouting>,
+    switch_requested: &AtomicBool,
+    packet_event_slot: &PacketEventSlot,
+    end_ms: &mut u64,
     sink: Option<SilenceSink>,
 ) {
-    match device_capture_activate() {
-        Ok((client, capture, packet_event)) => {
-            log::info!(
-                "listen loopback: pid {process_id} deaf to process loopback, \
-                 falling back to the default render device loopback"
-            );
-            packet_event_slot.store(packet_event.0 as isize, Ordering::Relaxed);
-            run_capture_loop(&capture, &packet_event, &stop, clock, tx, activity, None);
-            let _ = client.Stop();
-            let _ = CloseHandle(packet_event);
-        }
-        Err(e) => {
-            log::error!(
-                "listen loopback: device loopback fallback failed for pid \
-                 {process_id}: {e}; the far end stays untranscribed"
-            );
-            if let Some(sink) = sink {
-                sink(ListenLoopbackSilentEvent { process_id });
+    while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
+        let requested = lock_unpoisoned(routing).requested.take();
+        switch_requested.store(false, Ordering::Relaxed);
+        let opened = device_capture_activate(requested.as_deref());
+        let (client, capture, packet_event, actual_id) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                if !stop.load(Ordering::Relaxed) {
+                    log::error!("listen loopback: device loopback fallback failed for pid {process_id}: {e}");
+                    if let Some(sink) = &sink {
+                        sink(ListenLoopbackSilentEvent { process_id });
+                    }
+                }
+                return;
             }
+        };
+        log::info!("listen loopback: pid {process_id} capturing render endpoint {actual_id}");
+        *lock_unpoisoned(packet_event_slot) = Some(packet_event.0 as isize);
+        lock_unpoisoned(routing).current = Some(actual_id);
+        let exit = run_capture_loop(
+            &capture,
+            &packet_event,
+            &stop,
+            clock,
+            tx,
+            activity,
+            Some(switch_requested),
+            end_ms,
+        );
+        let _ = client.Stop();
+        retire_packet_event(packet_event_slot, packet_event);
+        drop(capture);
+        drop(client);
+        let switched = match exit {
+            LoopbackExit::Switch => true,
+            LoopbackExit::Finished => false,
+            LoopbackExit::Invalidated => {
+                // A removed device may report an error before three silent
+                // windows elapse. Keep its ID for the monitor after closing
+                // its handles so the monitor can still request a new endpoint.
+                while !stop.load(Ordering::Relaxed)
+                    && !tx.is_closed()
+                    && !switch_requested.load(Ordering::Relaxed)
+                    && lock_unpoisoned(routing).retarget.has_budget()
+                {
+                    std::thread::sleep(Duration::from_millis(u64::from(STOP_POLL_MS)));
+                }
+                switch_requested.load(Ordering::Relaxed)
+            }
+        };
+        lock_unpoisoned(routing).current = None;
+        if !switched {
+            return;
         }
     }
 }
@@ -537,20 +625,48 @@ unsafe fn capture_activate(
     Ok((client, capture, packet_event))
 }
 
-/// Opens the default render endpoint in device-loopback mode and starts the
+/// Read the opaque endpoint ID and release the COM allocation even on a
+/// UTF-16 conversion error.
+unsafe fn device_id(device: &IMMDevice) -> anyhow::Result<String> {
+    let id = device.GetId()?;
+    if id.0.is_null() {
+        bail!("IMMDevice::GetId returned a null ID");
+    }
+    let result = id.to_string();
+    CoTaskMemFree(Some(id.0.cast()));
+    Ok(result?)
+}
+
+/// Opens the selected render endpoint in device-loopback mode and starts the
 /// stream. The fallback capture for Communications-category call audio
 /// (Teams), which process loopback cannot deliver. The requested format
 /// matches the process-loopback track; the engine converts when the endpoint
 /// mix format differs (`AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`).
-unsafe fn device_capture_activate() -> anyhow::Result<(IAudioClient, IAudioCaptureClient, HANDLE)> {
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
+unsafe fn device_capture_activate(
+    endpoint_id: Option<&str>,
+) -> anyhow::Result<(IAudioClient, IAudioCaptureClient, HANDLE, String)> {
+    // Phase one already initialized COM on this worker.
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .map_err(|e| anyhow!("CoCreateInstance(MMDeviceEnumerator) failed: {e}"))?;
-    let device = enumerator
-        .GetDefaultAudioEndpoint(eRender, eConsole)
-        .map_err(|e| anyhow!("GetDefaultAudioEndpoint(render) failed: {e}"))?;
+    let selected = endpoint_id.and_then(|id| {
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        match enumerator.GetDevice(PCWSTR::from_raw(wide.as_ptr())) {
+            Ok(device) => Some(device),
+            Err(error) => {
+                // The endpoint can disappear between the meter sample and GetDevice.
+                log::warn!("listen loopback: could not resolve endpoint {id}: {error}");
+                None
+            }
+        }
+    });
+    let device = match selected {
+        Some(device) => device,
+        None => enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| anyhow!("GetDefaultAudioEndpoint(render) failed: {e}"))?,
+    };
+    let actual_id = device_id(&device)?;
     let client: IAudioClient = device
         .Activate(CLSCTX_ALL, None)
         .map_err(|e| anyhow!("IMMDevice::Activate(IAudioClient) failed: {e}"))?;
@@ -571,7 +687,7 @@ unsafe fn device_capture_activate() -> anyhow::Result<(IAudioClient, IAudioCaptu
 
     let (capture, packet_event) = start_capture_client(&client)?;
 
-    Ok((client, capture, packet_event))
+    Ok((client, capture, packet_event, actual_id))
 }
 
 /// The fixed capture format of both loopback tracks: 48 kHz stereo f32, the
@@ -592,19 +708,25 @@ fn capture_format() -> WAVEFORMATEX {
 unsafe fn start_capture_client(client: &IAudioClient) -> anyhow::Result<(IAudioCaptureClient, HANDLE)> {
     let packet_event = CreateEventExW(None, PCWSTR::null(), CREATE_EVENT(0), EVENT_ACCESS)
         .map_err(|e| anyhow!("CreateEventExW (packets) failed: {e}"))?;
-    client
-        .SetEventHandle(packet_event)
-        .map_err(|e| anyhow!("SetEventHandle failed: {e}"))?;
-
-    let capture: IAudioCaptureClient = client
-        .GetService()
-        .map_err(|e| anyhow!("GetService(IAudioCaptureClient) failed: {e}"))?;
-
-    client
-        .Start()
-        .map_err(|e| anyhow!("IAudioClient::Start failed: {e}"))?;
-
-    Ok((capture, packet_event))
+    let start = || -> anyhow::Result<IAudioCaptureClient> {
+        client
+            .SetEventHandle(packet_event)
+            .map_err(|e| anyhow!("SetEventHandle failed: {e}"))?;
+        let capture = client
+            .GetService()
+            .map_err(|e| anyhow!("GetService(IAudioCaptureClient) failed: {e}"))?;
+        client
+            .Start()
+            .map_err(|e| anyhow!("IAudioClient::Start failed: {e}"))?;
+        Ok(capture)
+    };
+    match start() {
+        Ok(capture) => Ok((capture, packet_event)),
+        Err(error) => {
+            let _ = CloseHandle(packet_event);
+            Err(error)
+        }
+    }
 }
 
 /// Session-relative start time of the frame at `captured_frames` within its
@@ -620,6 +742,7 @@ fn frame_start_ms(epoch_offset_ms: u64, captured_frames: u64, sample_rate: u32) 
 fn emit_frame(
     epoch_offset_ms: u64,
     captured_frames: &mut u64,
+    end_ms: &mut u64,
     pcm: &[f32],
     sample_rate: u32,
     channels: u16,
@@ -633,14 +756,36 @@ fn emit_frame(
         sample_rate,
         channels,
     };
-    tx.blocking_send(chunk).is_ok()
+    if tx.blocking_send(chunk).is_err() {
+        return false;
+    }
+    *end_ms = frame_start_ms(epoch_offset_ms, *captured_frames, sample_rate);
+    true
 }
 
-/// Drains WASAPI packets until `stop` is set, the consumer channel closes,
-/// or the capture breaks. When `switch` is given, its flag also ends the
-/// loop (the device-loopback fallback being requested). Emits raw packets
-/// untouched (native rate and channel layout). Returns true only when the
-/// loop ended because the switch flag was observed.
+#[derive(Debug, PartialEq, Eq)]
+enum LoopbackExit {
+    Finished,
+    Switch,
+    Invalidated,
+}
+
+impl LoopbackExit {
+    fn read_error(method: &str, error: windows::core::Error) -> Self {
+        log::error!("listen loopback capture client broke ({method}): {error}");
+        if matches!(
+            error.code(),
+            AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED
+        ) {
+            Self::Invalidated
+        } else {
+            Self::Finished
+        }
+    }
+}
+
+/// Drains raw WASAPI packets and distinguishes a requested switch from a
+/// device invalidation or a terminal exit. Phase one only follows a switch.
 unsafe fn run_capture_loop(
     capture: &IAudioCaptureClient,
     packet_event: &HANDLE,
@@ -649,7 +794,8 @@ unsafe fn run_capture_loop(
     tx: &mpsc::Sender<AudioChunk>,
     activity: &LoopbackActivity,
     switch: Option<&AtomicBool>,
-) -> bool {
+    end_ms: &mut u64,
+) -> LoopbackExit {
     // Capture epoch: the device-local frame counter stays private to this
     // worker and is calibrated against the session clock when the first live
     // frame arrives (design: per-track startup calibration).
@@ -658,10 +804,10 @@ unsafe fn run_capture_loop(
 
     loop {
         if stop.load(Ordering::Relaxed) {
-            return false;
+            return LoopbackExit::Finished;
         }
         if switch.map_or(false, |flag| flag.load(Ordering::Relaxed)) {
-            return true;
+            return LoopbackExit::Switch;
         }
         let wait = WaitForSingleObject(*packet_event, STOP_POLL_MS);
         if wait != WAIT_OBJECT_0 {
@@ -669,14 +815,9 @@ unsafe fn run_capture_loop(
         }
 
         loop {
-            let Ok(packet_frames) = capture.GetNextPacketSize() else {
-                // The capture client is broken (e.g. the endpoint was
-                // invalidated); stop the track loudly instead of silently.
-                log::error!(
-                    "listen loopback capture client broke (GetNextPacketSize); \
-                     stopping the loopback track"
-                );
-                return false;
+            let packet_frames = match capture.GetNextPacketSize() {
+                Ok(frames) => frames,
+                Err(error) => return LoopbackExit::read_error("GetNextPacketSize", error),
             };
             if packet_frames == 0 {
                 break;
@@ -685,12 +826,8 @@ unsafe fn run_capture_loop(
             let mut data: *mut u8 = std::ptr::null_mut();
             let mut frames: u32 = 0;
             let mut flags: u32 = 0;
-            if capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
-                log::error!(
-                    "listen loopback capture client broke (GetBuffer); \
-                     stopping the loopback track"
-                );
-                return false;
+            if let Err(error) = capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) {
+                return LoopbackExit::read_error("GetBuffer", error);
             }
 
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
@@ -713,24 +850,31 @@ unsafe fn run_capture_loop(
 
             // Raw contract: forward the packet untouched; the session owns
             // resampling and endpointing.
-            let offset = *epoch_offset_ms.get_or_insert_with(|| clock.begin_epoch());
+            let offset = *epoch_offset_ms.get_or_insert_with(|| clock.begin_epoch().max(*end_ms));
             if !emit_frame(
                 offset,
                 &mut captured_frames,
+                end_ms,
                 &samples,
                 CAPTURE_SAMPLE_RATE,
                 CAPTURE_CHANNELS,
                 tx,
             ) {
-                return false; // Consumer gone; session is shutting down.
+                return LoopbackExit::Finished;
             }
         }
     }
 }
 
-/// Peak meters of the target tree's active render sessions on every active
-/// render endpoint. Any failure just yields fewer meters.
-unsafe fn target_session_meters(root_pid: u32) -> Vec<IAudioMeterInformation> {
+struct EndpointMeters {
+    id: Option<String>,
+    sessions: Vec<IAudioMeterInformation>,
+    window_peak: f32,
+}
+
+/// Keep unidentified meters in the aggregate used by process loopback and
+/// speaker attribution even if an endpoint ID could not be read.
+unsafe fn target_session_meters(root_pid: u32) -> Vec<EndpointMeters> {
     let tree = descendant_pids(root_pid);
     let mut meters = Vec::new();
     let Ok(enumerator) =
@@ -751,6 +895,11 @@ unsafe fn target_session_meters(root_pid: u32) -> Vec<IAudioMeterInformation> {
         let Ok(sessions) = manager.GetSessionEnumerator() else {
             continue;
         };
+        let mut endpoint = EndpointMeters {
+            id: device_id(&device).ok(),
+            sessions: Vec::new(),
+            window_peak: 0.0,
+        };
         for k in 0..sessions.GetCount().unwrap_or(0) {
             let Ok(control) = sessions.GetSession(k) else {
                 continue;
@@ -769,18 +918,19 @@ unsafe fn target_session_meters(root_pid: u32) -> Vec<IAudioMeterInformation> {
             };
             if tree.contains(&pid) {
                 if let Ok(meter) = control.cast::<IAudioMeterInformation>() {
-                    meters.push(meter);
+                    endpoint.sessions.push(meter);
                 }
             }
         }
+        meters.push(endpoint);
     }
     meters
 }
 
 /// Silence monitor thread: once per window, compares what the loopback
 /// track delivered with how loud the target tree's render sessions were,
-/// and asks the capture worker (once) to fall back to the device loopback
-/// when the capture cannot hear an audible meeting app. Every meter sample
+/// and requests device fallback or retargeting when the capture cannot
+/// hear an audible meeting app. Every meter sample
 /// also lands in `far_end` on the session clock, for the whole capture.
 /// Meter failures only mean "nothing audible", which never triggers.
 fn silence_monitor(
@@ -788,6 +938,7 @@ fn silence_monitor(
     activity: Arc<LoopbackActivity>,
     stop: Arc<AtomicBool>,
     switch_requested: Arc<AtomicBool>,
+    routing: Arc<StdMutex<DeviceRouting>>,
     clock: Arc<SessionClock>,
     far_end: Arc<FarEndActivity>,
 ) {
@@ -798,7 +949,8 @@ fn silence_monitor(
     while !stop.load(Ordering::Relaxed) {
         // Re-enumerated every window: the call's media process and its
         // sessions may only appear after capture started.
-        let meters = unsafe { target_session_meters(process_id) };
+        let current = lock_unpoisoned(&routing).current.clone();
+        let mut meters = unsafe { target_session_meters(process_id) };
         let mut target_peak = 0.0f32;
         let window_end = Instant::now() + MONITOR_WINDOW;
         while Instant::now() < window_end {
@@ -806,9 +958,12 @@ fn silence_monitor(
                 return;
             }
             let mut sample_peak = 0.0f32;
-            for meter in &meters {
-                if let Ok(value) = unsafe { meter.GetPeakValue() } {
-                    sample_peak = sample_peak.max(value);
+            for endpoint in &mut meters {
+                for meter in &endpoint.sessions {
+                    if let Ok(value) = unsafe { meter.GetPeakValue() } {
+                        endpoint.window_peak = endpoint.window_peak.max(value);
+                        sample_peak = sample_peak.max(value);
+                    }
                 }
             }
             target_peak = target_peak.max(sample_peak);
@@ -823,6 +978,9 @@ fn silence_monitor(
             }
             std::thread::sleep(MONITOR_SAMPLE_INTERVAL);
         }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let window = LoopbackWindow {
             captured_frames: activity.frames.swap(0, Ordering::Relaxed),
             heard_audio: activity.heard.swap(false, Ordering::Relaxed),
@@ -832,9 +990,17 @@ fn silence_monitor(
         if windows_seen % 5 == 0 {
             log::debug!("listen loopback monitor: pid={process_id} {window:?}");
         }
-        // One fallback per capture (the detector never fires twice); sampling
-        // goes on for the far-end activity. If the worker already exited
-        // (e.g. the capture broke), the flag simply stays unconsumed.
+        let candidates: Vec<_> = meters
+            .into_iter()
+            .filter_map(|endpoint| {
+                Some(EndpointPeak {
+                    id: endpoint.id?,
+                    peak: endpoint.window_peak,
+                })
+            })
+            .collect();
+        let hosting = choose_endpoint(&candidates, current.as_deref());
+        let mut route = lock_unpoisoned(&routing);
         if detector.observe(&window) {
             log::warn!(
                 "listen loopback: pid {process_id} is playing audio (session peak {:.2}) but \
@@ -843,8 +1009,93 @@ fn silence_monitor(
                  device loopback fallback",
                 window.target_peak
             );
+            route.requested = hosting;
+            switch_requested.store(true, Ordering::Relaxed);
+            continue;
+        }
+        // Count only windows spent on one live endpoint. Opening a stream or
+        // resuming capture breaks the streak, but preserves the session budget.
+        let current = current
+            .as_deref()
+            .filter(|id| Some(*id) == route.current.as_deref());
+        let now = Instant::now();
+        if let Some(id) = current {
+            if window.silent_while_target_active()
+                && route
+                    .last_diagnostic
+                    .is_none_or(|last| now.duration_since(last) >= ENDPOINT_LOG_INTERVAL)
+            {
+                log::warn!(
+                    "listen loopback: silent device capture current={id} hosting={}",
+                    hosting.as_deref().unwrap_or("<unknown>")
+                );
+                route.last_diagnostic = Some(now);
+            }
+        }
+        let next = decide_retarget(
+            &mut route.retarget,
+            &window,
+            hosting.as_deref(),
+            current,
+            now,
+        );
+        if let (Some(old), Some(next)) = (current, next) {
+            log::info!("listen loopback: retargeting from {old} to {next}");
+            route.current = None;
+            route.requested = Some(next);
             switch_requested.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// Zero-based retry delays. The first four waits total 15 seconds, leaving
+/// nineteen 15-second waits in the five-minute budget.
+fn mic_reopen_delay(attempt: u32) -> Option<Duration> {
+    let seconds = match attempt {
+        0..=3 => 1 << attempt,
+        4..=22 => 15,
+        _ => return None,
+    };
+    Some(Duration::from_secs(seconds))
+}
+
+type MicInput = (cpal::Stream, Consumer<f32>, u32, u16);
+
+struct MicRecovery {
+    deadline: Instant,
+    attempt: u32,
+}
+
+impl MicRecovery {
+    fn reopen(&mut self, stop: &AtomicBool, tx: &mpsc::Sender<AudioChunk>) -> Option<MicInput> {
+        while let Some(delay) = mic_reopen_delay(self.attempt) {
+            let retry_at = (Instant::now() + delay).min(self.deadline);
+            loop {
+                if stop.load(Ordering::Relaxed) || tx.is_closed() {
+                    return None;
+                }
+                let remaining = retry_at.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(MIC_REOPEN_POLL));
+            }
+            if Instant::now() >= self.deadline {
+                break;
+            }
+            self.attempt += 1;
+            match mic_activate() {
+                Ok(input) => return Some(input),
+                Err(error) => {
+                    log::warn!(
+                        "listen mic: reopen attempt {} failed: {error}",
+                        self.attempt
+                    );
+                }
+            }
+        }
+        log::error!("listen mic: five-minute recovery budget exhausted; stopping the mic track");
+        None
     }
 }
 
@@ -857,33 +1108,54 @@ fn mic_worker(
     ready_tx: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     clock: Arc<SessionClock>,
 ) {
-    match mic_activate() {
-        Ok((stream, mut consumer, in_rate, channels)) => {
-            let _ = ready_tx.send(Ok(()));
-            run_mic_loop(&mut consumer, in_rate, channels, &stop, &clock, &tx, MIC_STALL_TIMEOUT);
-            // `stream` is still alive here; dropping it releases the input device.
-            drop(stream);
-        }
+    let mut input = match mic_activate() {
+        Ok(input) => input,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
+            return;
         }
+    };
+    let _ = ready_tx.send(Ok(()));
+    let mut end_ms = 0;
+    let mut recovery = None;
+    loop {
+        let (stream, mut consumer, in_rate, channels) = input;
+        let exit = run_mic_loop(
+            &mut consumer,
+            in_rate,
+            channels,
+            &stop,
+            &clock,
+            &tx,
+            MIC_STALL_TIMEOUT,
+            &mut end_ms,
+            &mut recovery,
+        );
+        drop(stream);
+        drop(consumer);
+        if exit != MicExit::Stalled {
+            return;
+        }
+        let budget = recovery.get_or_insert_with(|| {
+            log::warn!(
+                "listen mic capture stalled for {MIC_STALL_TIMEOUT:?}; reopening default input"
+            );
+            MicRecovery {
+                deadline: Instant::now() + MIC_REOPEN_BUDGET,
+                attempt: 0,
+            }
+        });
+        let Some(reopened) = budget.reopen(&stop, &tx) else {
+            return;
+        };
+        input = reopened;
     }
 }
 
 /// Opens the default input device at its native rate and starts the stream.
 /// Returns the live stream (kept alive by the caller), the sample consumer,
 /// and the device's actual sample rate and channel count.
-fn mic_activate() -> anyhow::Result<(cpal::Stream, Consumer<f32>, u32, u16)> {
-    // The MMDevice/Endpoint APIs used by cpal's WASAPI backend live in COM;
-    // unlike the loopback worker (which explicitly initializes MTA before
-    // `ActivateAudioInterfaceAsync`), the mic worker thread is brand-new and
-    // COM is uninitialized. A missing `CoInitializeEx` makes cpal's internal
-    // `IMMDeviceEnumerator` activation fail with CO_E_NOTINITIALIZED, which
-    // surfaces to the user as the baffling "no default input device found"
-    // even when a perfectly good mic is plugged in. MTA here matches what
-    // cpal uses internally and is idempotent (double-init returns S_FALSE).
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-
+fn mic_activate() -> anyhow::Result<MicInput> {
     let host = crate::audio_toolkit::get_cpal_host();
     let device = host
         .default_input_device()
@@ -947,6 +1219,13 @@ where
     Ok((stream, consumer))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MicExit {
+    Stopped,
+    Stalled,
+    ConsumerGone,
+}
+
 /// Drains the mic ring until `stop` is set, the consumer channel closes, or
 /// the ring stays empty for `stall_timeout` (stream dead), emitting raw
 /// capture frames (native rate and channel layout).
@@ -958,7 +1237,9 @@ fn run_mic_loop(
     clock: &SessionClock,
     tx: &mpsc::Sender<AudioChunk>,
     stall_timeout: Duration,
-) {
+    end_ms: &mut u64,
+    recovery: &mut Option<MicRecovery>,
+) -> MicExit {
     // Capture epoch: the device-local frame counter stays private to this
     // worker and is calibrated against the session clock when the first live
     // frame arrives (design: per-track startup calibration).
@@ -971,21 +1252,21 @@ fn run_mic_loop(
 
     loop {
         if stop.load(Ordering::Relaxed) {
-            break;
+            return MicExit::Stopped;
+        }
+        if tx.is_closed() {
+            return MicExit::ConsumerGone;
         }
         let available = consumer.slots().min(max_drain);
         if available == 0 {
-            // The cpal error callback only logs — a broken stream (device
-            // invalidated, default device switched) simply stops feeding the
-            // ring. Exit instead of spinning forever: dropping `tx` marks the
-            // track ended downstream, so the mixer's survivor track keeps
-            // transcribing rather than the whole session going silent.
-            if last_sample_at.elapsed() >= stall_timeout {
-                log::error!(
-                    "listen mic capture stalled for {stall_timeout:?} (stream dead?); \
-                     stopping the mic track"
-                );
-                break;
+            // A reopened stream can report successful activation and still
+            // never deliver a frame. It shares the original outage deadline.
+            if last_sample_at.elapsed() >= stall_timeout
+                || recovery
+                    .as_ref()
+                    .is_some_and(|budget| Instant::now() >= budget.deadline)
+            {
+                return MicExit::Stalled;
             }
             std::thread::sleep(MIC_POLL_INTERVAL);
             continue;
@@ -997,12 +1278,24 @@ fn run_mic_loop(
         let (first, second) = chunk.as_slices();
         // Calibrate lazily at the first live sample, even if the first read
         // splits into two slices.
-        let offset = *epoch_offset_ms.get_or_insert_with(|| clock.begin_epoch());
-        if !first.is_empty() && !emit_frame(offset, &mut captured_frames, first, in_rate, channels, tx) {
-            return; // Consumer gone; session is shutting down.
+        let offset = *epoch_offset_ms.get_or_insert_with(|| clock.begin_epoch().max(*end_ms));
+        for samples in [first, second] {
+            if !samples.is_empty()
+                && !emit_frame(
+                    offset,
+                    &mut captured_frames,
+                    end_ms,
+                    samples,
+                    in_rate,
+                    channels,
+                    tx,
+                )
+            {
+                return MicExit::ConsumerGone;
+            }
         }
-        if !second.is_empty() && !emit_frame(offset, &mut captured_frames, second, in_rate, channels, tx) {
-            return;
+        if recovery.take().is_some() {
+            log::info!("listen mic: default input is delivering audio again");
         }
         chunk.commit_all();
     }
@@ -1012,13 +1305,89 @@ fn run_mic_loop(
 mod tests {
     use super::*;
 
+    #[test]
+    fn mic_reopen_backoff_ends_at_five_minutes() {
+        let mut total = Duration::ZERO;
+        for attempt in 0..23 {
+            let seconds = [1, 2, 4, 8].get(attempt as usize).copied().unwrap_or(15);
+            let delay = Duration::from_secs(seconds);
+            assert_eq!(mic_reopen_delay(attempt), Some(delay));
+            total += delay;
+        }
+        assert_eq!(total, MIC_REOPEN_BUDGET);
+        assert_eq!(mic_reopen_delay(23), None);
+        assert_eq!(mic_reopen_delay(u32::MAX), None);
+    }
+
+    #[test]
+    fn mic_backoff_exits_before_activation_on_stop_or_receiver_close() {
+        let (tx, rx) = mpsc::channel(1);
+        let stop = AtomicBool::new(true);
+        let mut recovery = MicRecovery {
+            deadline: Instant::now() + MIC_REOPEN_BUDGET,
+            attempt: 0,
+        };
+        assert!(recovery.reopen(&stop, &tx).is_none());
+        drop(rx);
+        stop.store(false, Ordering::Relaxed);
+        assert!(recovery.reopen(&stop, &tx).is_none());
+        assert_eq!(recovery.attempt, 0);
+    }
+
+    #[test]
+    fn reopened_mic_keeps_the_budget_until_data_and_respects_the_previous_end() {
+        let (mut producer, mut consumer) = RingBuffer::<f32>::new(64);
+        let stop = Arc::new(AtomicBool::new(false));
+        let clock = SessionClock::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut end_ms = 500;
+        let mut recovery = Some(MicRecovery {
+            deadline: Instant::now() + MIC_REOPEN_BUDGET,
+            attempt: 2,
+        });
+        // A successful activation without samples must preserve both values.
+        let drain =
+            |consumer: &mut Consumer<f32>, end_ms: &mut u64, recovery: &mut Option<MicRecovery>| {
+                run_mic_loop(
+                    consumer,
+                    16_000,
+                    1,
+                    &stop,
+                    &clock,
+                    &tx,
+                    Duration::ZERO,
+                    end_ms,
+                    recovery,
+                )
+            };
+        assert_eq!(
+            drain(&mut consumer, &mut end_ms, &mut recovery),
+            MicExit::Stalled
+        );
+        assert_eq!(recovery.as_ref().map(|budget| budget.attempt), Some(2));
+        assert_eq!(end_ms, 500);
+
+        // Sixteen mono samples last 1 ms. The device clock starts afresh.
+        assert!(producer.push_entire_slice(&[0.5; 16]).is_ok());
+        assert_eq!(
+            drain(&mut consumer, &mut end_ms, &mut recovery),
+            MicExit::Stalled
+        );
+        assert_eq!(
+            rx.try_recv().map(|chunk| chunk.capture_start_ms).ok(),
+            Some(500)
+        );
+        assert_eq!(end_ms, 501);
+        assert!(recovery.is_none());
+    }
+
     /// Manual spike (task 2.2, design §6.4): start any process playing audio
     /// (e.g. a browser tab), then run
     ///   LISTEN_SPIKE_PID=<pid> cargo test process_loopback_spike -- --ignored --nocapture
     /// Expected: a steady stream of raw 48 kHz stereo frames whose RMS rises
     /// while the target process plays sound and falls to ~0 when it stops.
     /// A target whose audio process loopback cannot hear (a Teams call)
-    /// switches to the default render device loopback after a few seconds
+    /// switches to the meeting's render endpoint after a few seconds
     /// and keeps delivering audio; give it time with LISTEN_SPIKE_SECS
     /// (default 5).
     #[tokio::test]
@@ -1134,7 +1503,7 @@ mod tests {
             let done = done.clone();
             let stop = stop.clone();
             std::thread::spawn(move || {
-                run_mic_loop(
+                let exit = run_mic_loop(
                     &mut consumer,
                     48_000,
                     2,
@@ -1142,7 +1511,10 @@ mod tests {
                     &clock,
                     &tx,
                     Duration::from_millis(60),
+                    &mut 0,
+                    &mut None,
                 );
+                assert_eq!(exit, MicExit::Stalled);
                 done.store(true, Ordering::Relaxed);
             })
         };
@@ -1183,7 +1555,9 @@ mod tests {
                 &clock,
                 &tx,
                 Duration::from_millis(60),
-            );
+                &mut 0,
+                &mut None,
+            )
         });
 
         let chunk = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -1197,10 +1571,11 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let join = tokio::task::spawn_blocking(move || worker.join());
-        tokio::time::timeout(Duration::from_secs(2), join)
+        let exit = tokio::time::timeout(Duration::from_secs(2), join)
             .await
             .expect("mic loop should stop promptly via the stop flag")
             .expect("join handle aborted")
             .expect("mic worker panicked");
+        assert_eq!(exit, MicExit::Stopped);
     }
 }
