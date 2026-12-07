@@ -30,11 +30,17 @@ use crate::listen::side_tap::Side;
 use crate::listen::speaker::FAR_END_SHARE;
 
 const SAMPLE_RATE: u64 = 16_000;
+/// Minimum voiced share on the dominant side to attribute a line.
+const SIDE_EVIDENCE_MIN: f64 = 0.2;
 /// A line needs at least this much audio before its own embedding is trusted
 /// (design parameter table: sub-1 s turns are unreliable).
 const MIN_VOICED_MS: u64 = 1500;
 /// Window within which a too-short line inherits the neighbour's cluster.
 const SHORT_INHERIT_WINDOW_MS: u64 = 2000;
+/// Unlabeled short lines ending more than this before a new line's start are dropped.
+const UNLABELED_RETENTION_MS: u64 = 10_000;
+/// Most unlabeled short lines kept per side; the earliest-ending one is evicted first.
+const MAX_UNLABELED_PER_SIDE: usize = 8;
 /// Lines longer than this are voted on with sub-windows (design parameter
 /// table): a single embedding over a long turn can be dominated by whoever
 /// talked more and hide a second speaker.
@@ -96,8 +102,7 @@ pub(crate) struct IdentityConfig {
     pub far_soft_cap: usize,
     /// Clustering thresholds (design parameter table; re-fitted in task 5.5).
     pub cluster: ClusterThresholds,
-    /// Minimum voiced share for a side to count as voiced when picking a
-    /// line's side and applying the echo guard. Defaults to `FAR_END_SHARE`.
+    /// Strong voiced share used for overlap detection and the echo guard.
     pub side_share_min: f64,
     /// Line backlog age past which new lines are shed (spec: 5 s).
     pub backlog_limit: Duration,
@@ -169,6 +174,20 @@ struct Inherit {
     confidence: f32,
 }
 
+/// A short line that got a side but no label; a later same-side line with its own
+/// embedding can adopt it (`IdentityCore::adopt_short_lines`).
+struct Unlabeled {
+    start_ms: u64,
+    end_ms: u64,
+}
+
+/// A short line attributed by a later same-side line with its own embedding.
+pub(crate) struct Adoption {
+    pub(crate) start_ms: u64,
+    pub(crate) end_ms: u64,
+    pub(crate) label: LineLabel,
+}
+
 /// Live-probe debounce state for one side.
 #[derive(Default)]
 struct Debounce {
@@ -184,6 +203,9 @@ struct IdentityCore {
     clusters: [OnlineClusterer; 2],
     side_share_min: f64,
     last_label: [Option<Inherit>; 2],
+    /// Sorted by end time so the closest preceding lines are visited first.
+    unlabeled: [Vec<Unlabeled>; 2],
+    adoptions: Vec<Adoption>,
     debounce: [Debounce; 2],
 }
 
@@ -197,28 +219,29 @@ impl IdentityCore {
             embedder,
             side_share_min: config.side_share_min,
             last_label: [None, None],
+            unlabeled: [Vec::new(), Vec::new()],
+            adoptions: Vec::new(),
             debounce: [Debounce::default(), Debounce::default()],
         }
     }
 
-    /// Pick the side to attribute and whether both sides were voiced: the
-    /// larger voiced share wins, ties go to the far side (spec 行级侧判定).
+    /// Pick the dominant side (far on ties) and flag two strong sides.
     fn pick_side(&self, req: &LineRequest) -> Option<(Side, bool)> {
-        let min = self.side_share_min;
-        let near = req.near_share.is_some_and(|s| s >= min);
-        let far = req.far_share.is_some_and(|s| s >= min);
-        match (near, far) {
-            (false, false) => None,
-            (true, false) => Some((Side::Near, false)),
-            (false, true) => Some((Side::Far, false)),
-            (true, true) => {
-                let (ns, fs) = (req.near_share.unwrap_or(0.0), req.far_share.unwrap_or(0.0));
-                Some((if ns > fs { Side::Near } else { Side::Far }, true))
-            }
+        let near = req.near_share.unwrap_or(0.0);
+        let far = req.far_share.unwrap_or(0.0);
+        if near.max(far) < SIDE_EVIDENCE_MIN {
+            return None;
         }
+        let side = if near > far { Side::Near } else { Side::Far };
+        let overlap = near >= self.side_share_min && far >= self.side_share_min;
+        Some((side, overlap))
     }
 
     fn label_line(&mut self, req: &LineRequest) -> Option<LineLabel> {
+        let cutoff = req.start_ms.saturating_sub(UNLABELED_RETENTION_MS);
+        for lines in &mut self.unlabeled {
+            lines.retain(|line| line.end_ms >= cutoff);
+        }
         let (side, side_overlap) = self.pick_side(req)?;
         let i = side_index(side);
 
@@ -238,10 +261,24 @@ impl IdentityCore {
         // Too short for a trustworthy embedding: inherit the neighbour's
         // cluster when there is a recent one, else no audio label.
         if voiced_ms < MIN_VOICED_MS {
-            let inherit = self.last_label[i].as_ref()?;
-            if req.start_ms.saturating_sub(inherit.end_ms) > SHORT_INHERIT_WINDOW_MS {
+            let Some(inherit) = self.last_label[i]
+                .as_ref()
+                .filter(|last| req.start_ms.saturating_sub(last.end_ms) <= SHORT_INHERIT_WINDOW_MS)
+            else {
+                let lines = &mut self.unlabeled[i];
+                let pos = lines.partition_point(|line| line.end_ms <= req.end_ms);
+                lines.insert(
+                    pos,
+                    Unlabeled {
+                        start_ms: req.start_ms,
+                        end_ms: req.end_ms,
+                    },
+                );
+                if lines.len() > MAX_UNLABELED_PER_SIDE {
+                    lines.remove(0);
+                }
                 return None;
-            }
+            };
             let key = self.clusters[i].resolve_key(&inherit.cluster_key)?;
             return Some(LineLabel {
                 side,
@@ -275,13 +312,34 @@ impl IdentityCore {
             cluster_key: cluster_key.clone(),
             confidence,
         });
-        Some(LineLabel {
+        let label = LineLabel {
             side,
             cluster_key,
             display_index,
             confidence,
             is_overlapping: side_overlap || windowed_overlap,
-        })
+        };
+        self.adopt_short_lines(req.start_ms, &label);
+        Some(label)
+    }
+
+    fn adopt_short_lines(&mut self, mut start_ms: u64, label: &LineLabel) {
+        let lines = &mut self.unlabeled[side_index(label.side)];
+        while let Some(line) = lines.last() {
+            if start_ms.saturating_sub(line.end_ms) > SHORT_INHERIT_WINDOW_MS {
+                break;
+            }
+            self.adoptions.push(Adoption {
+                start_ms: line.start_ms,
+                end_ms: line.end_ms,
+                label: LineLabel {
+                    is_overlapping: false,
+                    ..label.clone()
+                },
+            });
+            start_ms = line.start_ms;
+            lines.pop();
+        }
     }
 
     /// Vote a long line's 3 s sub-windows (1.5 s step) against the existing
@@ -432,6 +490,7 @@ pub(crate) struct SpeakerIdentity {
     tx: SyncSender<Job>,
     worker: Option<JoinHandle<()>>,
     pending: Arc<Mutex<Vec<(u64, Receiver<LineLabel>)>>>,
+    adoptions: Arc<Mutex<Vec<Adoption>>>,
     live: Arc<Mutex<[Option<ProbeLabel>; 2]>>,
     backlog: Arc<Mutex<Backlog>>,
     /// True while `label_line` is shedding new lines because the embedding
@@ -448,12 +507,14 @@ impl SpeakerIdentity {
     pub(crate) fn spawn(config: IdentityConfig, embedder: Box<dyn Embedder>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
         let pending: Arc<Mutex<Vec<(u64, Receiver<LineLabel>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let adoptions = Arc::new(Mutex::new(Vec::new()));
         let live: Arc<Mutex<[Option<ProbeLabel>; 2]>> = Arc::new(Mutex::new([None, None]));
         let backlog = Arc::new(Mutex::new(Backlog {
             inflight: 0,
             oldest: None,
         }));
         let worker = {
+            let adoptions = Arc::clone(&adoptions);
             let backlog = Arc::clone(&backlog);
             let live = Arc::clone(&live);
             std::thread::Builder::new()
@@ -464,6 +525,12 @@ impl SpeakerIdentity {
                         match job {
                             Job::Line { req, reply } => {
                                 let label = core.label_line(&req);
+                                if !core.adoptions.is_empty() {
+                                    adoptions
+                                        .lock()
+                                        .expect("adoptions poisoned")
+                                        .append(&mut core.adoptions);
+                                }
                                 backlog.lock().expect("backlog poisoned").complete();
                                 // A dropped sender signals "no audio label".
                                 if let Some(label) = label {
@@ -489,6 +556,7 @@ impl SpeakerIdentity {
             tx,
             worker,
             pending,
+            adoptions,
             live,
             backlog,
             shedding: AtomicBool::new(false),
@@ -571,6 +639,11 @@ impl SpeakerIdentity {
             }
         }
         out
+    }
+
+    /// Take the short lines attributed by subsequent embeddings since the last drain.
+    pub(crate) fn drain_adoptions(&self) -> Vec<Adoption> {
+        std::mem::take(&mut *self.adoptions.lock().expect("adoptions poisoned"))
     }
 
     /// Fire-and-forget live probe; the debounced result is read back with
@@ -700,6 +773,111 @@ mod tests {
                 far_samples: samples,
             },
         }
+    }
+
+    #[test]
+    fn dominant_side_requires_evidence_and_overlap_requires_two_strong_sides() {
+        let core = IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
+        let mut req = line(0, 2000, Side::Far, 1.0);
+        for (near, far, expected) in [
+            (None, Some(0.86), Some((Side::Far, false))),
+            (Some(0.0), Some(0.4998), Some((Side::Far, false))),
+            (Some(0.6), Some(0.55), Some((Side::Near, true))),
+            (Some(0.1), Some(0.15), None),
+            (Some(0.3), None, Some((Side::Near, false))),
+            (Some(0.5), Some(0.5), Some((Side::Far, true))),
+            (None, Some(0.2), Some((Side::Far, false))),
+        ] {
+            req.near_share = near;
+            req.far_share = far;
+            assert_eq!(core.pick_side(&req), expected, "near={near:?} far={far:?}");
+        }
+    }
+
+    fn short_line(start_ms: u64, end_ms: u64, side: Side) -> LineRequest {
+        let mut req = line(start_ms, end_ms, side, 1.0);
+        req.near_samples.truncate(SAMPLE_RATE as usize);
+        req.far_samples.truncate(SAMPLE_RATE as usize);
+        req
+    }
+
+    #[test]
+    fn opening_far_lines_adopt_both_short_lines_and_keep_the_same_cluster() {
+        let mut core =
+            IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
+        for (start, end, near, far) in [(5530, 7770, None, 0.86), (6650, 10010, Some(0.0), 0.86)] {
+            let mut req = short_line(start, end, Side::Far);
+            req.near_share = near;
+            req.far_share = Some(far);
+            assert!(core.label_line(&req).is_none());
+            assert!(core.adoptions.is_empty());
+        }
+        let mut third = line(8890, 14490, Side::Far, 1.0);
+        third.far_share = Some(0.90);
+        let label = core.label_line(&third).unwrap();
+        assert_eq!((label.side, label.cluster_key.as_str()), (Side::Far, "s0"));
+        let adopted = std::mem::take(&mut core.adoptions);
+        assert_eq!(adopted.len(), 2);
+        for (a, range) in adopted.iter().zip([(6650, 10010), (5530, 7770)]) {
+            assert_eq!((a.start_ms, a.end_ms), range);
+            assert_eq!(a.label.side, Side::Far);
+            assert_eq!(a.label.cluster_key, label.cluster_key);
+            assert_eq!(a.label.display_index, label.display_index);
+            assert_eq!(a.label.confidence, label.confidence);
+            assert!(!a.label.is_overlapping);
+        }
+        for (start, end, far) in [(13370, 16730, 0.84), (15610, 20090, 0.4998)] {
+            let mut req = line(start, end, Side::Far, 1.0);
+            req.far_share = Some(far);
+            let label = core.label_line(&req).unwrap();
+            assert_eq!((label.side, label.cluster_key.as_str()), (Side::Far, "s0"));
+            assert!(core.adoptions.is_empty());
+        }
+    }
+
+    #[test]
+    fn adoption_expires_old_lines_before_following_the_chain() {
+        let mut core =
+            IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
+        for (start, end) in [(0, 1000), (2000, 3000), (5000, 10_000)] {
+            assert!(core
+                .label_line(&short_line(start, end, Side::Far))
+                .is_none());
+        }
+        core.label_line(&line(11_001, 13_001, Side::Far, 1.0))
+            .unwrap();
+        let ends: Vec<_> = core.adoptions.iter().map(|a| a.end_ms).collect();
+        // The 2 s gap is inclusive. Only the oldest link expired (by 1 ms).
+        assert_eq!(ends, vec![10_000, 3000]);
+    }
+
+    #[test]
+    fn far_embedding_leaves_near_short_line_for_a_near_embedding() {
+        let mut core =
+            IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
+        assert!(core.label_line(&short_line(0, 1000, Side::Near)).is_none());
+        core.label_line(&line(1000, 3000, Side::Far, 1.0)).unwrap();
+        assert!(core.adoptions.is_empty());
+        core.label_line(&line(2000, 4000, Side::Near, 1.0)).unwrap();
+        assert_eq!(core.adoptions.len(), 1);
+        assert_eq!(core.adoptions[0].label.side, Side::Near);
+    }
+
+    #[test]
+    fn inherited_label_leaves_adjacent_short_line_for_an_embedding() {
+        let mut core =
+            IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
+        core.label_line(&line(0, 2000, Side::Far, 1.0)).unwrap();
+        assert!(core
+            .label_line(&short_line(4100, 5100, Side::Far))
+            .is_none());
+        // An overlapping line submitted later still has a recent labelled neighbour.
+        let inherited = core.label_line(&short_line(4000, 5000, Side::Far)).unwrap();
+        assert_eq!(inherited.cluster_key, "s0");
+        assert!(core.adoptions.is_empty());
+        core.label_line(&line(5100, 7100, Side::Far, 1.0)).unwrap();
+        assert_eq!(core.adoptions.len(), 1);
+        assert_eq!(core.adoptions[0].start_ms, 4100);
     }
 
     #[test]
@@ -877,6 +1055,34 @@ mod tests {
         let ticket = identity.label_line(line(0, 2000, Side::Far, 1.0)).unwrap();
         let label = identity.wait_label(ticket, LINE_TIMEOUT).unwrap();
         assert_eq!(label.cluster_key, "s0");
+        identity.finish();
+    }
+
+    #[test]
+    fn worker_publishes_the_eight_latest_short_lines_before_replying() {
+        let identity =
+            SpeakerIdentity::spawn(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
+        // Submit nested lines with decreasing end times.
+        for i in 0..9 {
+            let req = short_line(i * 100, 3000 - i * 100, Side::Far);
+            let ticket = identity.label_line(req).unwrap();
+            assert!(identity.wait_label(ticket, LINE_TIMEOUT).is_none());
+        }
+        let mut req = line(3100, 5100, Side::Far, 1.0);
+        req.near_share = Some(0.6);
+        let ticket = identity.label_line(req).unwrap();
+        assert!(
+            identity
+                .wait_label(ticket, LINE_TIMEOUT)
+                .unwrap()
+                .is_overlapping
+        );
+        let adopted = identity.drain_adoptions();
+        let ends: Vec<_> = adopted.iter().map(|a| a.end_ms).collect();
+        assert_eq!(ends, vec![3000, 2900, 2800, 2700, 2600, 2500, 2400, 2300]);
+        assert!(adopted.iter().all(|a| !a.label.is_overlapping));
+        assert!(identity.drain_adoptions().is_empty());
+        assert!(identity.drain_backfills().is_empty());
         identity.finish();
     }
 
