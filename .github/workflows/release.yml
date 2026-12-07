@@ -79,9 +79,26 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      # gh creates the tag v<version> at main's current commit when it is missing,
-      # so there is never a direct push to the protected branch. An existing
-      # draft (e.g. from a failed prior build) is reused so retries just work.
+      - name: Checkout main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      # A DRAFT release does not create its git tag, so create and push it here.
+      # Tags are outside the branch ruleset that protects main, so this push is
+      # allowed. Idempotent, so retries after a failed build just work.
+      - name: Create and push release tag
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if git ls-remote --tags --exit-code origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "Tag v$VERSION already exists; leaving it untouched."
+            exit 0
+          fi
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -98,7 +115,6 @@ jobs:
           fi
           gh release create "v$VERSION" \
             --repo "$GITHUB_REPOSITORY" \
-            --target main \
             --title "v$VERSION" \
             --draft \
             --generate-notes
