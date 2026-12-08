@@ -1,0 +1,166 @@
+name: PR check
+
+on:
+  pull_request:
+    branches: [main, 'release/**']
+  # Pushes to main re-run the checks after every merge and keep the default-branch
+  # caches warm: a pull request can restore caches saved on main, but not caches
+  # saved by other pull requests.
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Lint
+        working-directory: handy_core
+        run: bun run lint
+      - name: Type-check
+        working-directory: handy_core
+        run: bun run tsc --noEmit
+
+  rust:
+    name: rust
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Enable long paths
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
+            -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+          git config --system core.longpaths true
+
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            handy_core/src-tauri -> target
+            server -> target
+          key: windows-x64-pr-lib
+          cache-bin: false
+
+      - name: Install Vulkan SDK
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+
+      # ggml-vulkan's CMake does find_package(SPIRV-Headers CONFIG REQUIRED), which
+      # the CI Vulkan SDK does not expose findably. Provide the header-only package
+      # via vcpkg and put its prefix on CMAKE_PREFIX_PATH (forwarded to the
+      # transcribe-cpp-sys CMake configure by the cmake crate).
+      - name: Install SPIRV-Headers for transcribe-cpp Vulkan build
+        shell: pwsh
+        run: |
+          vcpkg install spirv-headers:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install spirv-headers failed" }
+          $prefix = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows" -replace '\\','/'
+          $combined = if ($env:CMAKE_PREFIX_PATH) { "$prefix;$env:CMAKE_PREFIX_PATH" } else { $prefix }
+          Add-Content $env:GITHUB_ENV "CMAKE_PREFIX_PATH=$combined"
+          Write-Host "CMAKE_PREFIX_PATH=$combined"
+
+      - name: Install ONNX Runtime (Windows x64, baseline)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $ORT_VERSION = '1.24.2'
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$ORT_VERSION/microsoft.ml.onnxruntime.$ORT_VERSION.nupkg"
+          $nupkg = Join-Path $env:RUNNER_TEMP "microsoft.ml.onnxruntime.$ORT_VERSION.nupkg"
+          Invoke-WebRequest -Uri $url -OutFile $nupkg
+          # A .nupkg is a zip; extract just the win-x64 native bits (the full
+          # package also carries large Android/iOS payloads we don't need).
+          $ortLib = Join-Path $env:RUNNER_TEMP "ort-win-x64"
+          New-Item -ItemType Directory -Force -Path $ortLib | Out-Null
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($nupkg)
+          try {
+            foreach ($name in 'onnxruntime.dll', 'onnxruntime.lib') {
+              $entry = $zip.Entries | Where-Object { $_.FullName -eq "runtimes/win-x64/native/$name" }
+              if (-not $entry) { throw "runtimes/win-x64/native/$name missing from NuGet package" }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $ortLib $name), $true)
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Write-Host "ORT_LIB_LOCATION=$ortLib"
+          Add-Content -Path $env:GITHUB_ENV -Value "ORT_LIB_LOCATION=$ortLib"
+          Add-Content -Path $env:GITHUB_ENV -Value "ORT_PREFER_DYNAMIC_LINK=1"
+
+      - name: Locate VC++ runtime redist for app-local bundling
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRoot = & $vswhere -latest -products * -property installationPath
+          if (-not $vsRoot) { throw "vswhere found no Visual Studio installation" }
+          $versionFile = Join-Path $vsRoot "VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt"
+          $redistVersion = (Get-Content $versionFile).Trim()
+          $archDir = Join-Path $vsRoot "VC\Redist\MSVC\$redistVersion\x64"
+          if (-not (Test-Path $archDir)) { throw "VC++ redist arch dir not found: $archDir" }
+          # Glob the VC generation folder; the runtime DLL names stay ABI-stable.
+          $crt = Get-ChildItem $archDir -Directory -Filter "Microsoft.VC*.CRT" |
+            Sort-Object Name | Select-Object -Last 1
+          if (-not $crt -or -not (Test-Path (Join-Path $crt.FullName "msvcp140.dll"))) {
+            throw "VC++ CRT redist dir not found or incomplete under: $archDir"
+          }
+          $omp = Get-ChildItem $archDir -Directory -Filter "Microsoft.VC*.OpenMP" |
+            Select-Object -Last 1
+          if (-not $omp -or -not (Test-Path (Join-Path $omp.FullName "vcomp140.dll"))) {
+            throw "VC++ OpenMP redist dir not found or incomplete under: $archDir"
+          }
+          $dirs = "$($crt.FullName);$($omp.FullName)"
+          Write-Host "HANDY_VC_REDIST_DIRS=$dirs"
+          Add-Content -Path $env:GITHUB_ENV -Value "HANDY_VC_REDIST_DIRS=$dirs"
+
+      - run: bun install --frozen-lockfile
+      # Use the debug sidecar from the same staging script as the Tauri build.
+      - name: Build and stage MCP sidecar
+        run: bun run mcp:sync
+
+      - name: Prepare Tauri assets and runtime DLL search path
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path handy_core/dist -Force | Out-Null
+          [IO.File]::WriteAllText("$env:GITHUB_WORKSPACE/handy_core/dist/index.html", "<!doctype html>")
+          # build.rs stages the native DLLs here before the library test binary starts.
+          Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE/handy_core/src-tauri/transcribe-libs"
+          Add-Content $env:GITHUB_PATH "$env:ORT_LIB_LOCATION"
+
+      - name: Run Rust library tests
+        working-directory: handy_core/src-tauri
+        run: cargo test --lib
+
+  skill-catalog:
+    name: skill-catalog
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python skill-catalog/test_build.py
+      - name: Ensure changed skills have a higher version
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python skill-catalog/check_versions.py "$BASE_SHA"
+      - name: Build catalog in runner temp
+        run: python skill-catalog/build.py --repository "$GITHUB_REPOSITORY" --tag "skills-${GITHUB_SHA}" --output "$RUNNER_TEMP/skill-catalog"
