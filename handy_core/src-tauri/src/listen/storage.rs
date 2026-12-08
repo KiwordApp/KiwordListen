@@ -19,6 +19,10 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::AppHandle;
 
+mod clusters;
+pub use clusters::MeetingSpeaker;
+pub(crate) use clusters::Cluster;
+
 /// Fallback speaker row ensured at startup (P4).
 pub const UNKNOWN_SPEAKER: &str = "Unknown Speaker";
 
@@ -189,6 +193,7 @@ impl StorageManager {
     /// Open (or create) the database at an explicit path; tests use this
     /// against a tempdir.
     pub fn open_at(db_path: &Path) -> Result<Self> {
+        let existing = db_path.is_file();
         let mut conn = Connection::open(db_path)
             .with_context(|| format!("open listen db at {}", db_path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -197,6 +202,23 @@ impl StorageManager {
         // SQLite defaults foreign keys to off; cascades rely on them.
         // Must be set before migrations so FK clauses apply (FR-1).
         conn.pragma_update(None, "foreign_keys", true)?;
+        if existing {
+            let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if version < 3 {
+                // VACUUM INTO includes committed WAL pages. Publish the snapshot only
+                // after SQLite finishes, so a failed backup can be retried on startup.
+                let backup = db_path.with_added_extension("pre-v3");
+                if !backup.exists() {
+                    let staging = backup.with_added_extension(format!("{}.tmp", std::process::id()));
+                    let result = conn.execute("VACUUM INTO ?1", [staging.to_str().context("backup path")?]);
+                    if let Err(error) = result {
+                        let _ = std::fs::remove_file(&staging);
+                        return Err(error).context("back up listen db before v3 migration");
+                    }
+                    std::fs::rename(staging, backup).context("publish pre-v3 listen db backup")?;
+                }
+            }
+        }
         migrations().to_latest(&mut conn).context("migrate listen db")?;
         let unknown_speaker_id = ensure_unknown_speaker(&conn)?;
         Ok(Self {
@@ -378,10 +400,9 @@ impl StorageManager {
             Err(e) => return Err(e.into()),
         };
         let mut stmt = conn.prepare(
-            "SELECT seg.id, sp.name, seg.speaker_label, seg.start_ms, seg.end_ms,
+            "SELECT seg.id, seg.speaker_name, seg.legacy_label, seg.start_ms, seg.end_ms,
                     seg.text, seg.chapter_title, seg.is_overlapping
-             FROM segments seg
-             LEFT JOIN speakers sp ON sp.id = seg.speaker_id
+             FROM resolved_listen_segments seg
              WHERE seg.meeting_id = ?1
              ORDER BY seg.start_ms ASC",
         )?;
@@ -526,13 +547,16 @@ impl StorageManager {
             id != self.unknown_speaker_id,
             "cannot rename the Unknown Speaker"
         );
-        let conn = self.lock_conn();
-        let updated = conn.execute(
-            "UPDATE speakers SET name = ?1 WHERE id = ?2",
-            rusqlite::params![name, id],
-        )?;
-        anyhow::ensure!(updated == 1, "speaker {id} not found");
-        Ok(())
+        self.transaction(|tx| {
+            anyhow::ensure!(!name.trim().is_empty(), "choose a person's name");
+            if let Some(other) = tx.query_row("SELECT id FROM speakers WHERE name=?1 AND id<>?2",
+                rusqlite::params![name, id], |r| r.get::<_, i64>(0)).optional()? {
+                anyhow::bail!("name already belongs to speaker {other}; merge the two people instead");
+            }
+            let updated = tx.execute("UPDATE speakers SET name=?1 WHERE id=?2", rusqlite::params![name, id])?;
+            anyhow::ensure!(updated == 1, "speaker {id} not found");
+            Ok(())
+        })
     }
 
     /// Delete a speaker; its historical segments fall back to the Unknown
@@ -544,6 +568,11 @@ impl StorageManager {
         );
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        tx.execute("UPDATE segments AS s SET speaker_id=NULL,
+            speaker_label=(SELECT 'Speaker ' || c.display_index FROM meeting_speakers c
+                WHERE c.meeting_id=s.meeting_id AND c.cluster_key=s.cluster_key)
+            WHERE speaker_id=?1 AND cluster_key IS NOT NULL", [id])?;
+        tx.execute("UPDATE meeting_speakers SET speaker_id=NULL, name_source=NULL WHERE speaker_id=?1", [id])?;
         tx.execute(
             "UPDATE segments SET speaker_id = ?1 WHERE speaker_id = ?2",
             rusqlite::params![self.unknown_speaker_id, id],
@@ -604,6 +633,7 @@ fn migrations() -> Migrations<'static> {
         M::up(BASELINE_SCHEMA_SQL),
         // v1 -> v2: Granola alignment (see GRANOLA_ALIGNMENT_SQL).
         M::up(GRANOLA_ALIGNMENT_SQL),
+        M::up(include_str!("speaker_clusters.sql")),
     ])
 }
 
@@ -919,7 +949,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let entities: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'entities'",
