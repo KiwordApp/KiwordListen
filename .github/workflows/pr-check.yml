@@ -150,13 +150,23 @@ jobs:
       # The test executable imports onnxruntime.dll. Windows looks in the executable's
       # own directory first, then System32, and PATH last. System32 ships an older
       # runtime (1.17) that lacks the API level ort needs, so a PATH entry is never
-      # reached; the pinned runtime has to sit beside the test binary.
-      - name: Place ONNX Runtime beside the test binaries
+      # reached; the pinned runtime has to sit beside the test binary. Cargo decides
+      # where that binary goes (the build-directory layout differs between releases),
+      # so build the tests first and ask cargo for the path.
+      - name: Build the library tests and place ONNX Runtime beside them
+        working-directory: handy_core/src-tauri
         shell: pwsh
         run: |
-          $deps = "handy_core/src-tauri/target/debug/deps"
-          New-Item -ItemType Directory -Path $deps -Force | Out-Null
-          Copy-Item "$env:ORT_LIB_LOCATION/onnxruntime.dll" $deps -Force
+          $messages = cargo test --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run failed" }
+          $exe = $messages |
+            Where-Object { $_ -like '*"reason":"compiler-artifact"*' -and $_ -like '*"test":true*' } |
+            ForEach-Object { ($_ | ConvertFrom-Json).executable } |
+            Where-Object { $_ } |
+            Select-Object -First 1
+          if (-not $exe) { throw "cargo did not report a test executable" }
+          Write-Host "test executable: $exe"
+          Copy-Item "$env:ORT_LIB_LOCATION/onnxruntime.dll" (Split-Path $exe) -Force
 
       - name: Run Rust library tests
         working-directory: handy_core/src-tauri
