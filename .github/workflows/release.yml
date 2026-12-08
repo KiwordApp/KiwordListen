@@ -1,21 +1,34 @@
 name: Release
 
-# One-click signed release that never pushes to the protected main branch:
-#   1. resolve the version (explicit input, else patch-bump the latest v* tag)
-#   2. create a DRAFT release + tag v<version> at main's current commit
-#   3. build and upload the signed Windows installers from that tag, overriding
-#      the installer version via --config (main's tauri.conf.json is never bumped)
-#
-# The draft is intentional: nothing reaches the in-app updater until the
-# operator manually publishes it from the Releases page.
+# Dispatch inputs:
+#   ref: main (default), release/vX.Y, or an existing v* tag. Resolve once to a SHA.
+#   version: X.Y.Z or X.Y.Z-rc.N. Required on release branches, on the same line.
+#     If empty, patch-bump the highest stable tag (or tauri.conf.json without one).
+#   prerelease: mark the draft as a pre-release. Defaults to false, required true for RCs.
+#   bundles: nsis (default) or nsis,msi.
+# Tag the selected commit and build the signed installers from that same SHA.
+# A maintainer installs and starts the draft before publishing it.
+# The draft is intentional: nothing reaches the in-app updater until a maintainer
+# publishes it from the Releases page. The workflow never pushes to a branch;
+# it only pushes the release tag.
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (semver). Leave empty to patch-bump the latest v* tag (or tauri.conf.json when no tag exists)."
+        description: "X.Y.Z or X.Y.Z-rc.N. Required on release branches. Otherwise empty bumps the highest stable patch."
         required: false
         type: string
+      ref:
+        description: "Source commit from main (default), a release/vX.Y branch, or an existing v* tag."
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark the draft as a pre-release (required for an RC)."
+        required: false
+        type: boolean
+        default: false
       bundles:
         description: "Tauri bundle targets. Default builds NSIS only; select nsis,msi to also build MSI."
         required: false
@@ -35,6 +48,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
     steps:
       - name: Checkout main
         uses: actions/checkout@v5
@@ -43,35 +59,14 @@ jobs:
           # fetch-depth 0 so the existing tags are available for the auto-bump.
           fetch-depth: 0
 
-      - name: Resolve version
+      - name: Resolve release ref and version
         id: resolve
         env:
+          INPUT_REF: ${{ inputs.ref }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         shell: bash
-        run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            VERSION="$INPUT_VERSION"
-            echo "Using requested version $VERSION"
-          else
-            # Prefer the highest released semver tag; fall back to tauri.conf.json.
-            LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
-            if [ -n "$LATEST_TAG" ]; then
-              BASE="${LATEST_TAG#v}"
-            else
-              BASE=$(grep -o '"version": "[^"]*"' handy_core/src-tauri/tauri.conf.json | cut -d'"' -f4)
-            fi
-            MAJOR=${BASE%%.*}
-            REST=${BASE#*.}
-            MINOR=${REST%%.*}
-            PATCH=${REST##*.}
-            VERSION="$MAJOR.$MINOR.$((PATCH + 1))"
-            echo "Auto-bumped $BASE -> $VERSION (source: ${LATEST_TAG:-tauri.conf.json})"
-          fi
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Invalid version '$VERSION' — expected semver like 1.2.3"
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        run: bash .github/scripts/resolve-release-ref.sh >> "$GITHUB_OUTPUT"
 
   create-release:
     needs: prepare
@@ -79,44 +74,53 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout main
+      - name: Checkout selected commit
         uses: actions/checkout@v5
         with:
-          ref: main
+          ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
 
-      # A DRAFT release does not create its git tag, so create and push it here.
-      # Tags are outside the branch ruleset that protects main, so this push is
-      # allowed. Idempotent, so retries after a failed build just work.
+      # A draft needs a real tag before the build can upload its assets.
       - name: Create and push release tag
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
         run: |
-          if git ls-remote --tags --exit-code origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
-            echo "Tag v$VERSION already exists; leaving it untouched."
-            exit 0
+          set -euo pipefail
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            # A retry of this job can see the tag pushed by its first attempt.
+            if [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$SHA" ]]; then
+              echo "::error::Tag $TAG already points to another commit."
+              exit 1
+            fi
+          else
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/$TAG"
           fi
-          git tag "v$VERSION"
-          git push origin "v$VERSION"
 
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
-          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            IS_DRAFT=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)
-            if [ "$IS_DRAFT" != "true" ]; then
-              echo "::error::Published release v$VERSION already exists; choose a different version."
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')
+            if [[ "$state" != "true $PRERELEASE" ]]; then
+              echo "::error::Existing release $TAG must be a draft with prerelease=$PRERELEASE."
               exit 1
             fi
-            echo "Draft release v$VERSION already exists; reusing it."
+            echo "Reusing draft release $TAG."
             exit 0
           fi
-          gh release create "v$VERSION" \
+          gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "v$VERSION" \
+            --title "$TAG" \
             --draft \
+            --prerelease="$PRERELEASE" \
+            --verify-tag \
             --generate-notes
 
   # Windows x64 only for now. To also ship ARM64, add a matrix with
@@ -127,9 +131,7 @@ jobs:
       contents: write
     uses: ./.github/workflows/build.yml
     with:
-      # Build from the release tag, not the triggering branch, so the artifacts
-      # always match the release.
-      ref: v${{ needs.prepare.outputs.version }}
+      ref: ${{ needs.prepare.outputs.sha }}
       target: x86_64-pc-windows-msvc
       build-args: ""
       bundles: ${{ inputs.bundles }}
@@ -138,7 +140,7 @@ jobs:
       # Certum SimplySign Authenticode (ssign) + Tauri updater minisign.
       sign-binaries: true
       sign-platform-binaries: true
-      release-tag: v${{ needs.prepare.outputs.version }}
+      release-tag: ${{ needs.prepare.outputs.tag }}
       # Releases always build from scratch — never restore the Rust cache.
       no-cache: true
     secrets: inherit
