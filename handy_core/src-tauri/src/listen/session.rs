@@ -41,8 +41,9 @@ use super::side_tap::{Side, SideTap};
 use super::speaker::{self, SIDE_MARGIN_MS, FarEndActivity, SpeakerTimeline};
 use super::storage::{SegmentInput, StorageManager};
 use super::voice::identity::{
-    CampplusEmbedder, IdentityConfig, LineRequest, SpeakerIdentity, LINE_TIMEOUT,
+    log_shadow_line, CampplusEmbedder, IdentityConfig, LineRequest, SpeakerIdentity, LINE_TIMEOUT,
 };
+use super::voice::window::{LINE_PRE_MARGIN_MS, LINE_POST_MARGIN_MS};
 
 /// Blocking model-availability gate run by `start_with` before any capture
 /// starts (design D3). `Err` aborts the session start cleanly. Production
@@ -96,17 +97,7 @@ const LECTURE_CHAPTER_SILENCE_MS: u64 = 2000;
 ///   a human-readable caption length and caps the per-segment ASR queue time.
 const MAX_SEGMENT_MS: u64 = 12_000;
 
-/// Audio window around a committed line used for its speaker embedding
-/// (design D4): ASR text timestamps lag the speech, so the range is extended
-/// before slicing the tap ring.
-const LINE_PRE_MARGIN_MS: u64 = 800;
-const LINE_POST_MARGIN_MS: u64 = 200;
-
-/// Far-end cluster soft-cap floor (design parameter table: it is
-/// `max(2, UIA far-end roster count) + 2`). The roster only streams in live
-/// as UIA events, so it is not known when the engine is built; the floor is
-/// used until a roster-aware refinement lands.
-const FAR_SOFT_CAP_FLOOR: usize = 4;
+pub(crate) const FAR_SOFT_CAP: usize = 8;
 
 /// Reason tokens carried by `ListenSpeakerAttributionEvent` (spec 运行模式与
 /// 自动退回); the UI maps them to localized notice text.
@@ -1682,7 +1673,7 @@ fn build_identity(app: Option<&AppHandle>, mode: SessionMode) -> Option<SpeakerI
         .and_then(|path| CampplusEmbedder::load(&path));
     match loaded {
         Ok(embedder) => Some(SpeakerIdentity::spawn(
-            IdentityConfig::new(FAR_SOFT_CAP_FLOOR),
+            IdentityConfig::new(FAR_SOFT_CAP),
             Box::new(embedder),
         )),
         Err(e) => {
@@ -1722,8 +1713,8 @@ pub(crate) fn line_request(
             .and_then(|f| f.share(share_start, share_end))
             .or_else(|| tap.share(Side::Far, share_start, share_end)),
         near_share: tap.share(Side::Near, share_start, share_end),
-        near_samples: tap.slice(Side::Near, audio_start, audio_end).unwrap_or_default(),
-        far_samples: tap.slice(Side::Far, audio_start, audio_end).unwrap_or_default(),
+        near_samples: tap.voiced_slice(Side::Near, audio_start, audio_end),
+        far_samples: tap.voiced_slice(Side::Far, audio_start, audio_end),
     }
 }
 
@@ -1799,10 +1790,7 @@ fn build_segment_input(
 /// change starts a new row.
 const SEGMENT_MERGE_GAP_MS: u64 = 2000;
 
-/// Longest persisted row, in chars, that a continuation may still extend.
-/// When every speaker resolves to Unknown Speaker, "one speaker's turn" is the
-/// whole meeting; without this cap the live stream merged a 16.7-minute
-/// meeting into a single row.
+/// Maximum combined length of a known speaker's merged transcript row.
 const MAX_MERGED_ROW_CHARS: usize = 200;
 
 /// Merge state of the newest persisted row, tracked by the live collector
@@ -1827,7 +1815,8 @@ impl MergeState {
     /// row: same track, same speaker identity, same chapter, a forward-only
     /// start within the gap threshold, and room left under the row cap.
     fn accepts(&self, segment: &SessionSegment, input: &SegmentInput, unknown_speaker_id: i64) -> bool {
-        let same_speaker = input.speaker_id.unwrap_or(unknown_speaker_id) == self.speaker_id;
+        let same_speaker = self.speaker_id != unknown_speaker_id
+            && input.speaker_id == Some(self.speaker_id);
         segment.start_ms >= self.end_ms
             && segment.start_ms - self.end_ms <= SEGMENT_MERGE_GAP_MS
             && segment.track_id == self.track_id
@@ -1874,61 +1863,27 @@ fn spawn_collector(
                         // far; a stop-time retry rebuilds with the final
                         // timeline through the same shared helper.
                         let events = speaker_events.lock().await.clone();
-                        let timeline =
-                            SpeakerTimeline::from_events(&events, segment.end_ms);
-                        // Speaker identity (task 4.5): submit the line's audio
-                        // first so the inference thread works while the row is
-                        // built and persisted. The std tap guard is released
-                        // before the wait below (the live-label observer reads
-                        // the same tap, and the wait can block up to
-                        // `LINE_TIMEOUT`).
-                        let ticket = identity.as_ref().and_then(|identity| {
+                        let timeline = SpeakerTimeline::from_events(&events, segment.end_ms);
+                        // Release the tap guard before waiting for inference.
+                        let (input, speaker_name, request) = {
                             let slot = side_tap.lock().expect("side tap slot poisoned");
-                            slot.as_ref()
-                                .map(|tap| line_request(tap, far_end.as_deref(), &segment))
-                                .and_then(|req| identity.label_line(req))
-                        });
-                        // The std guard must not cross the awaits below:
-                        // lock and build inside one block.
-                        let (input, speaker_name) = {
-                            let slot = side_tap.lock().expect("side tap slot poisoned");
-                            build_segment_input(
-                                &storage,
-                                &segment,
-                                &timeline,
-                                far_end.as_deref(),
-                                slot.as_ref(),
-                                started_at,
-                                unknown_id,
-                            )
+                            let (input, name) = build_segment_input(
+                                &storage, &segment, &timeline, far_end.as_deref(),
+                                slot.as_ref(), started_at, unknown_id,
+                            );
+                            let request = identity.as_ref().and_then(|_| slot.as_ref())
+                                .map(|tap| line_request(tap, far_end.as_deref(), &segment));
+                            (input, name, request)
                         };
-                        if let (Some(identity), Some(ticket)) = (identity.as_ref(), ticket) {
-                            let label = identity.wait_label(ticket, LINE_TIMEOUT);
-                            match &label {
-                                Some(label) => {
-                                    log::debug!(
-                                        "speaker identity: {}-{} ms side={:?} cluster={} conf={:.3} uia={:?}",
-                                        segment.start_ms,
-                                        segment.end_ms,
-                                        label.side,
-                                        label.cluster_key,
-                                        label.confidence,
-                                        speaker_name
-                                    );
-                                    if attribution_mode == SpeakerAttributionMode::On {
-                                        // Reserved (task 6.3): `on` applies
-                                        // `label` to the persisted row's
-                                        // cluster key and speaker label. This
-                                        // first version logs for every mode
-                                        // and never rewrites labels.
-                                    }
+                        if let Some(identity) = &identity {
+                            let ticket = request.and_then(|req| identity.shadow_line(req, speaker_name.clone()));
+                            if let Some(ticket) = ticket {
+                                let _label = identity.wait_label(ticket, LINE_TIMEOUT);
+                                if attribution_mode == SpeakerAttributionMode::On {
+                                    // The next stage applies pieces to persisted rows and labels.
                                 }
-                                None => log::debug!(
-                                    "speaker identity: {}-{} ms no audio label; uia={:?}",
-                                    segment.start_ms,
-                                    segment.end_ms,
-                                    speaker_name
-                                ),
+                            } else {
+                                log_shadow_line(segment.start_ms, segment.end_ms, None, speaker_name.as_deref());
                             }
                             // Labels that missed their wait are picked up here
                             // so the engine's pending queue stays bounded over
@@ -2080,6 +2035,15 @@ fn spawn_collector(
                     }
                 }
             }
+        }
+        if let Some(identity) = identity {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(result) = identity.finish() {
+                    for side in [Side::Far, Side::Near] {
+                        log::info!("speaker diarization summary: side={side:?} {}", result.side(side).summary());
+                    }
+                }
+            }).await;
         }
     })
 }
@@ -2942,10 +2906,8 @@ mod tests {
         /// Live persistence (FR-2) plus stop completion: an accepted final
         /// segment reaches the database while the session is still
         /// recording, and stop completes the existing row instead of
-        /// inserting a duplicate meeting or segment. The 12 s force cuts of
-        /// one continuous speech run share track and speaker, so the
-        /// same-speaker merge collapses them into a single row instead of
-        /// leaving the sentence fragmented.
+        /// inserting a duplicate meeting or segment. Each force cut has an
+        /// unknown speaker and therefore remains a separate transcript row.
         #[tokio::test]
         async fn segments_persist_live_and_stop_completes_the_row() {
             let engine = FakeEngine::new();
@@ -2955,7 +2917,7 @@ mod tests {
 
             // 31 s of speech: two 12 s force-cut segments while recording
             // (MAX_SEGMENT_MS), plus the stop-time flush of the trailing 7 s;
-            // all three merge into one row (zero gaps, same speaker).
+            // each has the unknown speaker ID.
             engine.send_speech_seconds(31);
             wait_for_segment_count(&manager.storage, 1).await;
             let active = manager.storage.list_meetings().unwrap();
@@ -2974,13 +2936,10 @@ mod tests {
                 "stop must complete, never duplicate, the row"
             );
             assert!(meetings[0].ended_at.is_some());
-            assert_eq!(meetings[0].segment_count, 1);
+            assert_eq!(meetings[0].segment_count, 3);
             let detail = manager.storage.get_meeting(meeting_id).unwrap().unwrap();
-            assert_eq!(detail.segments.len(), 1);
-            assert_eq!(
-                detail.segments[0].text,
-                "fake transcript fake transcript fake transcript"
-            );
+            assert_eq!(detail.segments.len(), 3);
+            assert!(detail.segments.iter().all(|s| s.text == "fake transcript"));
             // Wall-clock rebasing (P1): capture-relative zero becomes the
             // session's started_at.
             assert!(detail.segments[0].start_ms >= meetings[0].started_at);
@@ -3081,10 +3040,8 @@ mod tests {
             let meetings = manager.storage.list_meetings().unwrap();
             assert!(meetings[0].ended_at.is_some(), "exit must write ended_at");
             let detail = manager.storage.get_meeting(meeting_id).unwrap().unwrap();
-            assert_eq!(
-                detail.segments[0].text,
-                "fake transcript fake transcript fake transcript"
-            );
+            assert_eq!(detail.segments.len(), 3);
+            assert!(detail.segments.iter().all(|s| s.text == "fake transcript"));
         }
 
         /// A paused session still holds an open row: exit completes it too.
@@ -3148,10 +3105,8 @@ mod tests {
             // Returned only after the in-flight stop drained every segment.
             assert_eq!(manager.state(), SessionState::Done);
             let detail = manager.storage.get_meeting(meeting_id).unwrap().unwrap();
-            assert_eq!(
-                detail.segments[0].text,
-                "fake transcript fake transcript fake transcript"
-            );
+            assert_eq!(detail.segments.len(), 3);
+            assert!(detail.segments.iter().all(|s| s.text == "fake transcript"));
             stop.await.unwrap().unwrap();
         }
 
@@ -3296,6 +3251,16 @@ mod tests {
             let (seg, mut input) = continuation(TrackId::Loopback, 10_450);
             input.speaker_id = Some(4);
             assert!(!state().accepts(&seg, &input, UNKNOWN));
+        }
+
+        #[test]
+        fn consecutive_unknown_rows_stay_separate() {
+            let previous = MergeState { speaker_id: UNKNOWN, ..state() };
+            let (seg, mut input) = continuation(TrackId::Loopback, 10_000);
+            for id in [None, Some(UNKNOWN)] {
+                input.speaker_id = id;
+                assert!(!previous.accepts(&seg, &input, UNKNOWN));
+            }
         }
 
         #[test]

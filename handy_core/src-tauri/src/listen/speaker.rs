@@ -102,8 +102,7 @@ impl SpeakerTimeline {
 /// Attribution outcome for one transcribed segment (P3/P4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribution {
-    /// Winner's speaker name; `None` means "no UIA evidence" and the caller
-    /// must fall back to the Unknown Speaker row (P4).
+    /// A unique winner's name. Missing or tied evidence uses the Unknown Speaker row.
     pub speaker_name: Option<String>,
     /// True when the two sides overlap this segment or two or more remote
     /// speakers share it (FR-5).
@@ -162,37 +161,34 @@ pub fn attribute_segment(
 
 /// Duration Winner over every speaker except `excluded`.
 ///
-/// `speaker_name` is always the speaker with the longest overlap with the
-/// segment, single-named even when several speakers overlap: the UIA roster
-/// only knows mic state, not who is actually talking, so a joint label would
-/// read "Alex & Bob" for everyone with an open mic. `is_overlapping` flags
-/// every multi-speaker segment (FR-5) without changing the displayed name.
+/// Only a unique longest overlap supplies a name. Multiple open mics
+/// still flag overlap even when UIA cannot distinguish the speakers.
 fn duration_winner(
     seg_start: u64,
     seg_end: u64,
     timeline: &SpeakerTimeline,
     excluded: Option<&str>,
 ) -> Attribution {
-    // Overlap duration per speaker, longest first; the name breaks ties so
-    // the outcome is deterministic.
-    let mut hits: Vec<(&str, u64)> = timeline
+    let hits = timeline
         .speakers()
         .filter(|name| Some(*name) != excluded)
         .map(|name| (name, timeline.overlap_ms(name, seg_start, seg_end)))
-        .filter(|(_, ms)| *ms > 0)
-        .collect();
-    hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let Some(&(winner, _)) = hits.first() else {
-        // FR-5 AC 4: no UIA signal at all -> Unknown Speaker.
-        return Attribution {
-            speaker_name: None,
-            is_overlapping: false,
-        };
-    };
+        .filter(|(_, ms)| *ms > 0);
+    let mut longest = 0;
+    let mut winner = None;
+    let mut count = 0;
+    for (name, ms) in hits {
+        count += 1;
+        if ms > longest {
+            longest = ms;
+            winner = Some(name);
+        } else if ms == longest {
+            winner = None;
+        }
+    }
     Attribution {
-        speaker_name: Some(winner.to_string()),
-        is_overlapping: hits.len() > 1,
+        speaker_name: winner.map(str::to_owned),
+        is_overlapping: count > 1,
     }
 }
 
@@ -213,11 +209,11 @@ pub fn live_speaker(
     let self_open = self_name.is_some_and(|me| unmuted.iter().any(|name| name == me));
     let self_talking = near_end_active == Some(true) && self_open;
     let remotes = || {
-        unmuted
+        let mut open = unmuted
             .iter()
-            .filter(|name| Some(name.as_str()) != self_name)
-            .min()
-            .cloned()
+            .filter(|name| Some(name.as_str()) != self_name);
+        let first = open.next()?;
+        open.all(|name| name == first).then(|| first.clone())
     };
     match (self_talking, far_end_active == Some(true)) {
         // The far end talking: the open remotes compete.
@@ -416,8 +412,7 @@ mod tests {
     }
 
     // Meeting #12 (2026-10-24): the local user and a remote both unmuted
-    // while the mic carried the speech. Mic state alone made every segment
-    // a tie, won by the name sorting first ("David" < "Kevin").
+    // while the mic carried the speech. Side evidence identifies the local talker.
     fn both_unmuted() -> SpeakerTimeline {
         let events = [
             ev(0, "David Zhuang", true),
@@ -472,11 +467,12 @@ mod tests {
 
     // Without a self tile local speech has nobody to sign it.
     #[test]
-    fn unknown_self_keeps_duration_winner() {
+    fn unknown_self_and_equal_remote_durations_leave_the_name_unknown() {
         let events = [ev(0, "David Zhuang", true), ev(1000, "Kevin Cheng", true)];
         let timeline = SpeakerTimeline::from_events(&events, 60_000);
         let out = attribute_segment(10_000, 20_000, &timeline, Some(0.0), Some(0.0));
-        assert_eq!(out.speaker_name.as_deref(), Some("David Zhuang"));
+        assert_eq!(out.speaker_name, None);
+        assert!(out.is_overlapping);
     }
 
     #[test]
@@ -587,9 +583,7 @@ mod tests {
         assert_eq!(live_speaker(&[], me, Some(false), Some(false)), None);
     }
 
-    // Meeting 2026-11-21: David and Lucy both open, Lucy unmuted last, David
-    // talking. The persisted name is David (equal overlap, name order); the
-    // live label used to be the newest unmute (Lucy). Both must agree.
+    // Tile order provides no evidence when multiple remotes are open.
     #[test]
     fn live_label_ranks_open_remotes_like_the_persisted_winner() {
         let me = Some("Kevin Cheng");
@@ -600,7 +594,7 @@ mod tests {
         ];
         let timeline = SpeakerTimeline::from_events(&events, 60_000);
         let persisted = attribute_segment(10_000, 20_000, &timeline, Some(0.9), Some(0.0));
-        assert_eq!(persisted.speaker_name.as_deref(), Some("David Zhuang"));
+        assert_eq!(persisted.speaker_name, None);
 
         let david_first = vec!["David Zhuang".to_string(), "Lucy Liu".to_string()];
         let lucy_first = vec!["Lucy Liu".to_string(), "David Zhuang".to_string()];
@@ -611,12 +605,22 @@ mod tests {
             );
         }
         // Local user not identified: the rule covers everyone open.
-        assert_eq!(
-            live_speaker(&david_first, None, Some(true), Some(false)).as_deref(),
-            Some("David Zhuang")
-        );
+        assert_eq!(live_speaker(&david_first, None, Some(true), Some(false)), None);
         // Nobody carrying voice: the label is empty.
         assert_eq!(live_speaker(&david_first, None, None, None), None);
+    }
+
+    #[test]
+    fn three_open_remotes_have_no_unique_winner() {
+        let names = ["David", "Kevin", "Lucy"];
+        let events = names.map(|name| ev(0, name, true));
+        let timeline = SpeakerTimeline::from_events(&events, 5000);
+        let out = attribute_segment(0, 5000, &timeline, Some(1.0), None);
+        assert_eq!(out.speaker_name, None);
+        assert!(out.is_overlapping);
+        let open = names.map(str::to_string);
+        assert_eq!(live_speaker(&open, None, Some(true), None), None);
+        assert_eq!(live_speaker(&open[..1], None, Some(true), None), Some(open[0].clone()));
     }
 
     // The local user's own speech: muted on first sight, unmuting at 6 s. A

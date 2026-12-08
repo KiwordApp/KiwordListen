@@ -2,9 +2,7 @@
 //
 // Split in two layers, mirroring `side_tap.rs`:
 //   * `IdentityCore` — pure, synchronous logic: pick the line's side from the
-//     per-side voiced shares, extract one embedding through an `Embedder`,
-//     assign it to the side's `OnlineClusterer`, and keep the live-probe
-//     debounce. Unit-testable without threads or the ONNX model.
+//     per-side voiced shares, embed its voiced windows, and debounce probes.
 //   * `SpeakerIdentity` — the thread wrapper: owns the core on a dedicated
 //     inference thread so embedding never blocks the audio pump, ASR or
 //     storage. Lines are submitted and answered asynchronously: the caller
@@ -15,6 +13,7 @@
 // Any embedding failure degrades that one line to UIA fallback; transcript
 // text is never affected.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -22,41 +21,27 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::cluster::{ClusterThresholds, OnlineClusterer};
-use super::embedding::cosine_similarity;
+pub(crate) use super::window::{LinePiece, WindowThresholds};
+use super::window::WindowClusterer;
 use super::embedding::EmbeddingModel;
 use super::fbank::{subtract_global_mean, Fbank};
-use crate::listen::side_tap::Side;
+use crate::listen::side_tap::{Side, VoicedSamples};
 use crate::listen::speaker::FAR_END_SHARE;
 
 const SAMPLE_RATE: u64 = 16_000;
 /// Minimum voiced share on the dominant side to attribute a line.
 const SIDE_EVIDENCE_MIN: f64 = 0.2;
-/// A line needs at least this much audio before its own embedding is trusted
-/// (design parameter table: sub-1 s turns are unreliable).
-const MIN_VOICED_MS: u64 = 1500;
 /// Window within which a too-short line inherits the neighbour's cluster.
 const SHORT_INHERIT_WINDOW_MS: u64 = 2000;
 /// Unlabeled short lines ending more than this before a new line's start are dropped.
 const UNLABELED_RETENTION_MS: u64 = 10_000;
 /// Most unlabeled short lines kept per side; the earliest-ending one is evicted first.
 const MAX_UNLABELED_PER_SIDE: usize = 8;
-/// Lines longer than this are voted on with sub-windows (design parameter
-/// table): a single embedding over a long turn can be dominated by whoever
-/// talked more and hide a second speaker.
-const LONG_LINE_MS: u64 = 8000;
-const SUBWINDOW_MS: u64 = 3000;
-const SUBWINDOW_STEP_MS: u64 = 1500;
-/// A second cluster in a long line marks `is_overlapping` once it covers at
-/// least this much of the line (spec 行级声纹嵌入: >= 1.5 s and >= 30%).
-const OVERLAP_MIN_SECOND_MS: u64 = 1500;
 /// Line-embedding timeout: the caller stops waiting and backfills later.
 pub(crate) const LINE_TIMEOUT: Duration = Duration::from_millis(400);
 /// Consecutive consistent probes required before the live label switches.
 const PROBE_STABLE_RUNS: u32 = 2;
 
-/// Near-end cluster soft cap (design parameter table). The far-end cap comes
-/// from the UIA roster and is passed in per meeting.
 const NEAR_SOFT_CAP: usize = 4;
 
 /// Extracts a speaker embedding from working-rate (16 kHz) samples. A trait
@@ -98,10 +83,8 @@ impl Embedder for CampplusEmbedder {
 /// Per-meeting engine configuration.
 #[derive(Clone, Copy)]
 pub(crate) struct IdentityConfig {
-    /// Far-end cluster soft cap: max(2, UIA far-end roster count) + 2.
     pub far_soft_cap: usize,
-    /// Clustering thresholds (design parameter table; re-fitted in task 5.5).
-    pub cluster: ClusterThresholds,
+    pub cluster: WindowThresholds,
     /// Strong voiced share used for overlap detection and the echo guard.
     pub side_share_min: f64,
     /// Line backlog age past which new lines are shed (spec: 5 s).
@@ -115,7 +98,7 @@ impl IdentityConfig {
     pub(crate) fn new(far_soft_cap: usize) -> Self {
         Self {
             far_soft_cap,
-            cluster: ClusterThresholds::default(),
+            cluster: WindowThresholds::default(),
             side_share_min: FAR_END_SHARE,
             backlog_limit: Duration::from_secs(5),
             probe_shed_after: Duration::from_secs(1),
@@ -131,8 +114,8 @@ pub(crate) struct LineRequest {
     pub end_ms: u64,
     pub near_share: Option<f64>,
     pub far_share: Option<f64>,
-    pub near_samples: Vec<f32>,
-    pub far_samples: Vec<f32>,
+    pub near_samples: VoicedSamples,
+    pub far_samples: VoicedSamples,
 }
 
 /// Attribution of one line: its side, cluster key, display index, confidence
@@ -144,6 +127,64 @@ pub(crate) struct LineLabel {
     pub display_index: usize,
     pub confidence: f32,
     pub is_overlapping: bool,
+    pub pieces: Vec<LinePiece>,
+}
+
+pub(crate) fn dominant_piece(pieces: &[LinePiece]) -> Option<&LinePiece> {
+    // In a duration tie the earlier piece supplies the compatibility fields.
+    pieces.iter().rev().max_by_key(|p| p.end_ms - p.start_ms)
+}
+
+impl LineLabel {
+    fn from_pieces(side: Side, side_overlap: bool, pieces: Vec<LinePiece>) -> Option<Self> {
+        let dominant = dominant_piece(&pieces)?;
+        Some(Self {
+            side, cluster_key: dominant.cluster_key.clone(),
+            display_index: dominant.display_index, confidence: dominant.confidence,
+            is_overlapping: side_overlap || pieces.len() > 1, pieces,
+        })
+    }
+}
+
+/// Window memberships are retained through stop so retroactive candidate
+/// assignments and merged keys can be read on the original ASR timeline.
+pub(crate) struct Diarization {
+    clusters: [WindowClusterer; 2],
+    lines: [BTreeMap<(u64, u64), (bool, LineEvidence)>; 2],
+}
+
+enum LineEvidence {
+    Windows(Vec<usize>),
+    Neighbour(LinePiece),
+}
+
+impl Diarization {
+    pub(crate) fn line(&self, side: Side, start: u64, end: u64) -> Option<LineLabel> {
+        let (overlap, evidence) = self.lines[side_index(side)].get(&(start, end))?;
+        let clusters = self.side(side);
+        let pieces = match evidence {
+            LineEvidence::Windows(windows) => clusters.pieces(windows, start, end),
+            LineEvidence::Neighbour(piece) => vec![LinePiece {
+                cluster_key: clusters.resolve_key(&piece.cluster_key)?,
+                display_index: clusters.display_index(&piece.cluster_key)?,
+                ..piece.clone()
+            }],
+        };
+        LineLabel::from_pieces(side, *overlap, pieces)
+    }
+
+    pub(crate) fn side(&self, side: Side) -> &WindowClusterer {
+        &self.clusters[side_index(side)]
+    }
+}
+
+pub(crate) fn log_shadow_line(start: u64, end: u64, label: Option<&LineLabel>, uia: Option<&str>) {
+    if log::log_enabled!(log::Level::Debug) {
+        let pieces = label.map(|l| l.pieces.iter().map(|p| {
+            format!("{:?}/{}/{}-{}/{:.3}", l.side, p.cluster_key, p.start_ms, p.end_ms, p.confidence)
+        }).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        log::debug!("speaker identity: {start}-{end} ms pieces=[{pieces}] uia={uia:?}");
+    }
 }
 
 /// One live probe: the active side and its most recent window of samples.
@@ -164,6 +205,13 @@ fn side_index(side: Side) -> usize {
         Side::Near => 0,
         Side::Far => 1,
     }
+}
+
+pub(crate) fn dominant_side(near: f64, far: f64) -> Option<Side> {
+    if near.max(far) < SIDE_EVIDENCE_MIN {
+        return None;
+    }
+    Some(if near > far { Side::Near } else { Side::Far })
 }
 
 /// Set carried over to a short line from its most recent labelled neighbour
@@ -200,7 +248,7 @@ struct Debounce {
 /// the embedder and the probe debounce.
 struct IdentityCore {
     embedder: Box<dyn Embedder>,
-    clusters: [OnlineClusterer; 2],
+    diarization: Diarization,
     side_share_min: f64,
     last_label: [Option<Inherit>; 2],
     /// Sorted by end time so the closest preceding lines are visited first.
@@ -212,10 +260,13 @@ struct IdentityCore {
 impl IdentityCore {
     fn new(config: IdentityConfig, embedder: Box<dyn Embedder>) -> Self {
         Self {
-            clusters: [
-                OnlineClusterer::new(NEAR_SOFT_CAP, config.cluster),
-                OnlineClusterer::new(config.far_soft_cap, config.cluster),
-            ],
+            diarization: Diarization {
+                clusters: [
+                    WindowClusterer::new(NEAR_SOFT_CAP, config.cluster),
+                    WindowClusterer::new(config.far_soft_cap, config.cluster),
+                ],
+                lines: [BTreeMap::new(), BTreeMap::new()],
+            },
             embedder,
             side_share_min: config.side_share_min,
             last_label: [None, None],
@@ -229,15 +280,15 @@ impl IdentityCore {
     fn pick_side(&self, req: &LineRequest) -> Option<(Side, bool)> {
         let near = req.near_share.unwrap_or(0.0);
         let far = req.far_share.unwrap_or(0.0);
-        if near.max(far) < SIDE_EVIDENCE_MIN {
-            return None;
-        }
-        let side = if near > far { Side::Near } else { Side::Far };
+        let side = dominant_side(near, far)?;
         let overlap = near >= self.side_share_min && far >= self.side_share_min;
         Some((side, overlap))
     }
 
     fn label_line(&mut self, req: &LineRequest) -> Option<LineLabel> {
+        if req.end_ms <= req.start_ms {
+            return None;
+        }
         let cutoff = req.start_ms.saturating_sub(UNLABELED_RETENTION_MS);
         for lines in &mut self.unlabeled {
             lines.retain(|line| line.end_ms >= cutoff);
@@ -256,11 +307,12 @@ impl IdentityCore {
             Side::Near => &req.near_samples,
             Side::Far => &req.far_samples,
         };
-        let voiced_ms = samples.len() as u64 * 1000 / SAMPLE_RATE;
+        let voiced_ms = samples.pcm.len() as u64 * 1000 / SAMPLE_RATE;
+        let clusters = &mut self.diarization.clusters[i];
 
         // Too short for a trustworthy embedding: inherit the neighbour's
         // cluster when there is a recent one, else no audio label.
-        if voiced_ms < MIN_VOICED_MS {
+        if voiced_ms < clusters.thresholds.min_voiced_window_ms {
             let Some(inherit) = self.last_label[i]
                 .as_ref()
                 .filter(|last| req.start_ms.saturating_sub(last.end_ms) <= SHORT_INHERIT_WINDOW_MS)
@@ -279,46 +331,31 @@ impl IdentityCore {
                 }
                 return None;
             };
-            let key = self.clusters[i].resolve_key(&inherit.cluster_key)?;
-            return Some(LineLabel {
-                side,
-                display_index: self.clusters[i].display_index(&key)?,
-                cluster_key: key,
-                confidence: inherit.confidence,
-                is_overlapping: side_overlap,
-            });
+            let key = clusters.resolve_key(&inherit.cluster_key)?;
+            let piece = LinePiece {
+                start_ms: req.start_ms, end_ms: req.end_ms,
+                display_index: clusters.display_index(&key)?,
+                cluster_key: key, confidence: inherit.confidence,
+            };
+            self.diarization.lines[i].insert((req.start_ms, req.end_ms),
+                (side_overlap, LineEvidence::Neighbour(piece.clone())));
+            return LineLabel::from_pieces(side, side_overlap, vec![piece]);
         }
 
-        // Long lines vote over sub-windows; the winner supplies the line's
-        // embedding and a strong runner-up marks overlap.
-        let (embedding, windowed_overlap) = if voiced_ms > LONG_LINE_MS {
-            self.embed_long_line(i, samples)?
-        } else {
-            match self.embedder.embed(samples) {
-                Ok(e) => (e, false),
-                Err(e) => {
-                    log::warn!("speaker embedding failed (side {side:?}): {e}");
-                    return None;
-                }
+        let windows = match clusters.observe(samples, self.embedder.as_mut()) {
+            Ok(windows) => windows,
+            Err(e) => {
+                log::warn!("speaker window embedding failed (side {side:?}): {e}");
+                return None;
             }
         };
-        let cluster_key = self.clusters[i].assign(&embedding, voiced_ms)?;
-        let confidence = self.clusters[i]
-            .centroid(&cluster_key)
-            .map_or(0.0, |c| cosine_similarity(&embedding, &c));
-        let display_index = self.clusters[i].display_index(&cluster_key)?;
+        self.diarization.lines[i].insert((req.start_ms, req.end_ms),
+            (side_overlap, LineEvidence::Windows(windows)));
+        let label = self.diarization.line(side, req.start_ms, req.end_ms)?;
+        let last = label.pieces.last()?;
         self.last_label[i] = Some(Inherit {
-            end_ms: req.end_ms,
-            cluster_key: cluster_key.clone(),
-            confidence,
+            end_ms: req.end_ms, cluster_key: last.cluster_key.clone(), confidence: last.confidence,
         });
-        let label = LineLabel {
-            side,
-            cluster_key,
-            display_index,
-            confidence,
-            is_overlapping: side_overlap || windowed_overlap,
-        };
         self.adopt_short_lines(req.start_ms, &label);
         Some(label)
     }
@@ -329,82 +366,19 @@ impl IdentityCore {
             if start_ms.saturating_sub(line.end_ms) > SHORT_INHERIT_WINDOW_MS {
                 break;
             }
+            let piece = LinePiece {
+                start_ms: line.start_ms, end_ms: line.end_ms, ..label.pieces[0].clone()
+            };
+            self.diarization.lines[side_index(label.side)].insert((line.start_ms, line.end_ms),
+                (false, LineEvidence::Neighbour(piece.clone())));
             self.adoptions.push(Adoption {
                 start_ms: line.start_ms,
                 end_ms: line.end_ms,
-                label: LineLabel {
-                    is_overlapping: false,
-                    ..label.clone()
-                },
+                label: LineLabel::from_pieces(label.side, false, vec![piece]).expect("one piece"),
             });
             start_ms = line.start_ms;
             lines.pop();
         }
-    }
-
-    /// Vote a long line's 3 s sub-windows (1.5 s step) against the existing
-    /// clusters and return the winning cluster's mean embedding plus whether
-    /// a second cluster covered enough of the line to flag overlap. Windows
-    /// are matched with `nearest` (no centroid update); only the line's single
-    /// winning embedding is later assigned, so clustering line counts stay
-    /// per-line.
-    fn embed_long_line(&mut self, i: usize, samples: &[f32]) -> Option<(Vec<f32>, bool)> {
-        let win = (SAMPLE_RATE * SUBWINDOW_MS / 1000) as usize;
-        let step = (SAMPLE_RATE * SUBWINDOW_STEP_MS / 1000) as usize;
-        let mut windows: Vec<(Option<String>, Vec<f32>)> = Vec::new();
-        let mut start = 0usize;
-        while start < samples.len() {
-            let end = (start + win).min(samples.len());
-            if end - start < win / 2 {
-                break;
-            }
-            let embedding = match self.embedder.embed(&samples[start..end]) {
-                Ok(e) => e,
-                Err(e) => {
-                    log::warn!("sub-window embedding failed: {e}");
-                    return None;
-                }
-            };
-            let key = self.clusters[i].nearest(&embedding).map(|(k, _)| k);
-            windows.push((key, embedding));
-            start += step;
-        }
-        if windows.is_empty() {
-            return None;
-        }
-
-        // Tally per distinct key (None = matched nothing yet).
-        let mut tally: Vec<(Option<String>, usize)> = Vec::new();
-        for (key, _) in &windows {
-            match tally.iter_mut().find(|(k, _)| k == key) {
-                Some((_, count)) => *count += 1,
-                None => tally.push((key.clone(), 1)),
-            }
-        }
-        let mut ranked = tally;
-        ranked.sort_by(|a, b| b.1.cmp(&a.1));
-        let winner = ranked[0].0.clone();
-        let second_ms = ranked.get(1).map_or(0, |(_, c)| *c as u64 * SUBWINDOW_STEP_MS);
-        let total_ms = windows.len() as u64 * SUBWINDOW_STEP_MS;
-        let overlap = second_ms >= OVERLAP_MIN_SECOND_MS && second_ms * 10 >= total_ms * 3;
-
-        // Mean of the winner's windows (all windows when nothing matched yet,
-        // e.g. the first line of the meeting).
-        let dim = windows[0].1.len();
-        let mut mean = vec![0.0_f32; dim];
-        let mut n = 0usize;
-        for (key, embedding) in &windows {
-            if *key == winner {
-                for (m, x) in mean.iter_mut().zip(embedding) {
-                    *m += x;
-                }
-                n += 1;
-            }
-        }
-        for m in &mut mean {
-            *m /= n as f32;
-        }
-        Some((mean, overlap))
     }
 
     /// Probe the active side without updating any centroid; the label only
@@ -417,7 +391,7 @@ impl IdentityCore {
             return self.debounce[i].stable.clone();
         }
         let key = match self.embedder.embed(&req.samples) {
-            Ok(e) => self.clusters[i].nearest(&e).map(|(k, _)| k),
+            Ok(e) => self.diarization.side(req.side).nearest(&e).map(|(k, _)| k),
             Err(e) => {
                 log::warn!("live probe embedding failed (side {:?}): {e}", req.side);
                 return self.debounce[i].stable.clone();
@@ -434,7 +408,7 @@ impl IdentityCore {
             d.stable = Some(ProbeLabel {
                 display_index: key
                     .as_deref()
-                    .and_then(|k| self.clusters[i].display_index(k)),
+                    .and_then(|k| self.diarization.side(req.side).display_index(k)),
                 cluster_key: key,
             });
         }
@@ -442,8 +416,8 @@ impl IdentityCore {
     }
 
     fn finish(&mut self) {
-        for c in &mut self.clusters {
-            c.finish();
+        for c in &mut self.diarization.clusters {
+            c.merge_pass();
         }
     }
 }
@@ -452,8 +426,13 @@ impl IdentityCore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LineTicket(u64);
 
+enum LineLog {
+    Silent,
+    Shadow(Option<String>),
+}
+
 enum Job {
-    Line { req: LineRequest, reply: SyncSender<LineLabel> },
+    Line { req: LineRequest, reply: SyncSender<LineLabel>, log: LineLog },
     Probe { req: ProbeRequest },
     Finish,
 }
@@ -488,7 +467,7 @@ impl Backlog {
 /// non-blocking except `wait_label`.
 pub(crate) struct SpeakerIdentity {
     tx: SyncSender<Job>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Diarization>>,
     pending: Arc<Mutex<Vec<(u64, Receiver<LineLabel>)>>>,
     adoptions: Arc<Mutex<Vec<Adoption>>>,
     live: Arc<Mutex<[Option<ProbeLabel>; 2]>>,
@@ -523,8 +502,11 @@ impl SpeakerIdentity {
                     let mut core = IdentityCore::new(config, embedder);
                     while let Ok(job) = rx.recv() {
                         match job {
-                            Job::Line { req, reply } => {
+                            Job::Line { req, reply, log } => {
                                 let label = core.label_line(&req);
+                                if let LineLog::Shadow(uia) = log {
+                                    log_shadow_line(req.start_ms, req.end_ms, label.as_ref(), uia.as_deref());
+                                }
                                 if !core.adoptions.is_empty() {
                                     adoptions
                                         .lock()
@@ -549,6 +531,7 @@ impl SpeakerIdentity {
                             }
                         }
                     }
+                    core.diarization
                 })
                 .ok()
         };
@@ -569,6 +552,14 @@ impl SpeakerIdentity {
     /// shedding (backlog past the limit) or its queue is full: the line then
     /// lands with no audio label and falls back to UIA.
     pub(crate) fn label_line(&self, req: LineRequest) -> Option<LineTicket> {
+        self.submit(req, LineLog::Silent)
+    }
+
+    pub(crate) fn shadow_line(&self, req: LineRequest, uia: Option<String>) -> Option<LineTicket> {
+        self.submit(req, LineLog::Shadow(uia))
+    }
+
+    fn submit(&self, req: LineRequest, log: LineLog) -> Option<LineTicket> {
         let age = self.backlog.lock().expect("backlog poisoned").age();
         if age.is_some_and(|a| a >= self.config.backlog_limit) {
             log::warn!("speaker identity backlog {age:?}; shedding line attribution");
@@ -578,7 +569,7 @@ impl SpeakerIdentity {
         let (reply, rx) = mpsc::sync_channel(1);
         let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
         self.backlog.lock().expect("backlog poisoned").submit();
-        if self.tx.try_send(Job::Line { req, reply }).is_err() {
+        if self.tx.try_send(Job::Line { req, reply, log }).is_err() {
             self.backlog.lock().expect("backlog poisoned").complete();
             log::warn!("speaker identity queue full; shedding line attribution");
             self.shedding.store(true, Ordering::Relaxed);
@@ -665,11 +656,9 @@ impl SpeakerIdentity {
     }
 
     /// Stop the worker (reclusters once) and wait for it to exit.
-    pub(crate) fn finish(mut self) {
+    pub(crate) fn finish(mut self) -> Option<Diarization> {
         let _ = self.tx.send(Job::Finish);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.worker.take()?.join().ok()
     }
 }
 
@@ -687,20 +676,20 @@ mod tests {
         let embedder = CampplusEmbedder::load(&model).expect("model should load and self-check");
         let mut core = IdentityCore::new(IdentityConfig::new(4), Box::new(embedder));
 
-        let line_of = |name: &str| {
+        let line_of = |start_ms: u64, name: &str| {
             let samples = read_wav_samples(name);
             LineRequest {
-                start_ms: 0,
-                end_ms: samples.len() as u64 * 1000 / SAMPLE_RATE,
+                start_ms,
+                end_ms: start_ms + samples.len() as u64 * 1000 / SAMPLE_RATE,
                 near_share: Some(0.0),
                 far_share: Some(1.0),
-                near_samples: Vec::new(),
-                far_samples: samples,
+                near_samples: VoicedSamples::default(),
+                far_samples: VoicedSamples::contiguous(start_ms, samples),
             }
         };
-        let david_a = core.label_line(&line_of("tts_david_a.wav")).unwrap();
-        let david_b = core.label_line(&line_of("tts_david_b.wav")).unwrap();
-        let zira = core.label_line(&line_of("tts_zira_a.wav")).unwrap();
+        let david_a = core.label_line(&line_of(0, "tts_david_a.wav")).unwrap();
+        let david_b = core.label_line(&line_of(6000, "tts_david_b.wav")).unwrap();
+        let zira = core.label_line(&line_of(12_000, "tts_zira_a.wav")).unwrap();
         assert_eq!(david_a.cluster_key, david_b.cluster_key);
         assert_ne!(david_a.cluster_key, zira.cluster_key);
     }
@@ -717,7 +706,7 @@ mod tests {
             .collect()
     }
 
-    /// Scripted embedder: maps a sample's first value to a 4-d unit vector.
+    /// Scripted embedder: the centre sample selects the voice and its small perturbation.
     /// With a gate it blocks on the first `embed` (signalling `started`) until
     /// released, then stays open — so a test can hold the worker busy and
     /// still let it drain afterwards.
@@ -744,17 +733,18 @@ mod tests {
                     self.opened = true;
                 }
             }
-            Ok(match samples.first().copied().unwrap_or(0.0) {
-                // Key by first sample: 1.0 -> voice A, 2.0 -> voice B.
-                v if v > 1.5 => vec![0.0, 1.0, 0.0, 0.0],
-                _ => vec![1.0, 0.0, 0.0, 0.0],
-            })
+            let marker = samples[samples.len() / 2];
+            let voice = marker.round() as usize;
+            let mut embedding = vec![0.0; 4];
+            embedding[voice - 1] = 1.0;
+            embedding[3] = marker - voice as f32;
+            Ok(embedding)
         }
     }
 
-    /// A 2 s line whose samples encode voice A (1.0) or voice B (2.0).
+    /// A contiguous voiced interval starting on the session clock.
     fn line(start_ms: u64, end_ms: u64, side: Side, voice: f32) -> LineRequest {
-        let samples = vec![voice; (SAMPLE_RATE * 2) as usize];
+        let samples = VoicedSamples::contiguous(start_ms, vec![voice; ((end_ms - start_ms) * 16) as usize]);
         match side {
             Side::Near => LineRequest {
                 start_ms,
@@ -762,14 +752,14 @@ mod tests {
                 near_share: Some(1.0),
                 far_share: Some(0.0),
                 near_samples: samples,
-                far_samples: Vec::new(),
+                far_samples: VoicedSamples::default(),
             },
             Side::Far => LineRequest {
                 start_ms,
                 end_ms,
                 near_share: Some(0.0),
                 far_share: Some(1.0),
-                near_samples: Vec::new(),
+                near_samples: VoicedSamples::default(),
                 far_samples: samples,
             },
         }
@@ -796,8 +786,8 @@ mod tests {
 
     fn short_line(start_ms: u64, end_ms: u64, side: Side) -> LineRequest {
         let mut req = line(start_ms, end_ms, side, 1.0);
-        req.near_samples.truncate(SAMPLE_RATE as usize);
-        req.far_samples.truncate(SAMPLE_RATE as usize);
+        req.near_samples.pcm.truncate(SAMPLE_RATE as usize);
+        req.far_samples.pcm.truncate(SAMPLE_RATE as usize);
         req
     }
 
@@ -844,7 +834,7 @@ mod tests {
                 .label_line(&short_line(start, end, Side::Far))
                 .is_none());
         }
-        core.label_line(&line(11_001, 13_001, Side::Far, 1.0))
+        core.label_line(&line(11_001, 15_001, Side::Far, 1.0))
             .unwrap();
         let ends: Vec<_> = core.adoptions.iter().map(|a| a.end_ms).collect();
         // The 2 s gap is inclusive. Only the oldest link expired (by 1 ms).
@@ -856,9 +846,9 @@ mod tests {
         let mut core =
             IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
         assert!(core.label_line(&short_line(0, 1000, Side::Near)).is_none());
-        core.label_line(&line(1000, 3000, Side::Far, 1.0)).unwrap();
+        core.label_line(&line(1000, 5000, Side::Far, 1.0)).unwrap();
         assert!(core.adoptions.is_empty());
-        core.label_line(&line(2000, 4000, Side::Near, 1.0)).unwrap();
+        core.label_line(&line(2000, 6000, Side::Near, 1.0)).unwrap();
         assert_eq!(core.adoptions.len(), 1);
         assert_eq!(core.adoptions[0].label.side, Side::Near);
     }
@@ -867,17 +857,17 @@ mod tests {
     fn inherited_label_leaves_adjacent_short_line_for_an_embedding() {
         let mut core =
             IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
-        core.label_line(&line(0, 2000, Side::Far, 1.0)).unwrap();
+        core.label_line(&line(0, 4000, Side::Far, 1.0)).unwrap();
         assert!(core
-            .label_line(&short_line(4100, 5100, Side::Far))
+            .label_line(&short_line(6100, 7100, Side::Far))
             .is_none());
         // An overlapping line submitted later still has a recent labelled neighbour.
-        let inherited = core.label_line(&short_line(4000, 5000, Side::Far)).unwrap();
+        let inherited = core.label_line(&short_line(6000, 7000, Side::Far)).unwrap();
         assert_eq!(inherited.cluster_key, "s0");
         assert!(core.adoptions.is_empty());
-        core.label_line(&line(5100, 7100, Side::Far, 1.0)).unwrap();
+        core.label_line(&line(7100, 9100, Side::Far, 1.0)).unwrap();
         assert_eq!(core.adoptions.len(), 1);
-        assert_eq!(core.adoptions[0].start_ms, 4100);
+        assert_eq!(core.adoptions[0].start_ms, 6100);
     }
 
     #[test]
@@ -885,15 +875,15 @@ mod tests {
         let mut core =
             IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
         // Far-only: two different voices -> s0 then s1.
-        let a = core.label_line(&line(0, 2000, Side::Far, 1.0)).unwrap();
-        let b = core.label_line(&line(3000, 5000, Side::Far, 2.0)).unwrap();
+        let a = core.label_line(&line(0, 4000, Side::Far, 1.0)).unwrap();
+        let b = core.label_line(&line(4000, 8000, Side::Far, 2.0)).unwrap();
         assert_eq!((a.side, a.cluster_key.as_str()), (Side::Far, "s0"));
         assert_eq!((b.cluster_key.as_str(), b.display_index), ("s1", 2));
         assert!(a.confidence > 0.99);
         assert!(!a.is_overlapping);
 
         // Near-only lines cluster independently of the far side.
-        let n = core.label_line(&line(6000, 8000, Side::Near, 1.0)).unwrap();
+        let n = core.label_line(&line(8000, 12_000, Side::Near, 1.0)).unwrap();
         assert_eq!((n.side, n.cluster_key.as_str(), n.display_index), (Side::Near, "s0", 1));
     }
 
@@ -902,12 +892,10 @@ mod tests {
         let mut core =
             IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
         let near_larger = LineRequest {
-            start_ms: 0,
-            end_ms: 2000,
             near_share: Some(0.9),
             far_share: Some(0.6),
-            near_samples: vec![1.0; (SAMPLE_RATE * 2) as usize],
-            far_samples: vec![2.0; (SAMPLE_RATE * 2) as usize],
+            far_samples: VoicedSamples::contiguous(0, vec![2.0; (SAMPLE_RATE * 4) as usize]),
+            ..line(0, 4000, Side::Near, 1.0)
         };
         // Near would win on share, but the far side is voiced: echo
         // protection withholds the near embedding, so there is no audio
@@ -934,79 +922,87 @@ mod tests {
         assert_eq!((label.side, label.is_overlapping), (Side::Near, false));
     }
 
-    // A long line (> 8 s) where one speaker talks for 7 s and another for 5 s
-    // votes per 3 s sub-window: the majority cluster labels the line and the
-    // second one flags overlap.
     #[test]
-    fn long_line_with_two_speakers_votes_and_marks_overlapping() {
-        let mut core =
-            IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
-        // Seed both voices as known far-end clusters.
-        core.label_line(&line(0, 2000, Side::Far, 1.0)).unwrap();
-        core.label_line(&line(3000, 5000, Side::Far, 2.0)).unwrap();
-
-        let mut samples = vec![1.0_f32; SAMPLE_RATE as usize * 7];
-        samples.extend(std::iter::repeat(2.0).take(SAMPLE_RATE as usize * 5));
-        let long = LineRequest {
-            start_ms: 6000,
-            end_ms: 18_000,
-            near_share: Some(0.0),
-            far_share: Some(1.0),
-            near_samples: Vec::new(),
-            far_samples: samples,
-        };
-        let label = core.label_line(&long).unwrap();
-        assert_eq!(label.cluster_key, "s0");
-        assert!(label.is_overlapping);
+    fn first_mixed_line_discovers_three_voices_and_splits_at_their_turns() {
+        let mut core = IdentityCore::new(IdentityConfig::new(8), Box::new(ScriptedEmbedder::plain()));
+        let mut req = line(2000, 17_000, Side::Far, 1.0);
+        for (second, pcm) in req.far_samples.pcm.chunks_mut(SAMPLE_RATE as usize).enumerate() {
+            let voice = match second { 0..=3 | 11..=14 => 1.0, 4..=7 => 2.0, _ => 3.0 };
+            pcm.fill(voice + 0.01 * ((second % 3) as f32 - 1.0));
+        }
+        let online = core.label_line(&req).unwrap();
+        assert!(online.is_overlapping);
+        let mut start = req.end_ms;
+        for (voice, ms) in [(2.0, 1000), (3.0, 2000), (1.0, 3000), (2.0, 4000)] {
+            assert!(core.label_line(&line(start, start + ms, Side::Far, voice)).is_some());
+            start += ms;
+        }
+        core.finish();
+        let result = core.diarization.line(Side::Far, 2000, 17_000).unwrap();
+        for label in [&online, &result] {
+            assert_eq!(label.pieces.len(), 4);
+            let keys: Vec<_> = label.pieces.iter().map(|p| p.cluster_key.as_str()).collect();
+            assert_eq!(keys, ["s0", "s1", "s2", "s0"]);
+            for (p, cut) in label.pieces.iter().zip([6000, 10_000, 13_000, 17_000]) {
+                assert!(p.end_ms.abs_diff(cut) <= 1000);
+                assert!(p.confidence > 0.99);
+            }
+            let dominant = label.pieces.iter().max_by_key(|p| p.end_ms - p.start_ms).unwrap();
+            assert_eq!(label.cluster_key, dominant.cluster_key);
+            assert_eq!(label.display_index, dominant.display_index);
+            assert_eq!(label.confidence, dominant.confidence);
+        }
+        assert!(core.diarization.side(Side::Far).summary().starts_with("clusters=3 "));
     }
 
-    // A single-speaker long line is attributed without an overlap flag.
     #[test]
-    fn long_single_speaker_line_is_not_overlapping() {
-        let mut core =
-            IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
-        core.label_line(&line(0, 2000, Side::Far, 1.0)).unwrap();
-        // A genuinely long (> 8 s) single-voice line, so the sub-window vote
-        // path runs.
-        let long = LineRequest {
-            start_ms: 3000,
-            end_ms: 13_000,
-            near_share: Some(0.0),
-            far_share: Some(1.0),
-            near_samples: Vec::new(),
-            far_samples: vec![1.0; SAMPLE_RATE as usize * 10],
-        };
-        let label = core.label_line(&long).unwrap();
-        assert_eq!(label.cluster_key, "s0");
-        assert!(!label.is_overlapping);
+    fn single_voice_keeps_one_cluster_and_one_piece_per_line() {
+        let mut core = IdentityCore::new(IdentityConfig::new(8), Box::new(ScriptedEmbedder::plain()));
+        for (start, end) in [(0, 4000), (4000, 14_000), (15_000, 16_000)] {
+            let label = core.label_line(&line(start, end, Side::Far, 1.0)).unwrap();
+            assert_eq!(label.cluster_key, "s0");
+            assert!(!label.is_overlapping);
+            assert_eq!(label.pieces.len(), 1);
+            assert_eq!((label.pieces[0].start_ms, label.pieces[0].end_ms), (start, end));
+        }
+        core.finish();
+        assert!(core.diarization.side(Side::Far).summary().starts_with("clusters=1 [s0 100%]"));
+    }
+
+    #[test]
+    fn a_candidate_confirmed_on_a_later_line_reassigns_earlier_windows() {
+        let mut core = IdentityCore::new(IdentityConfig::new(8), Box::new(ScriptedEmbedder::plain()));
+        core.label_line(&line(0, 4000, Side::Far, 1.0)).unwrap();
+        let b = line(4000, 7000, Side::Far, 2.0);
+        let pending = core.label_line(&b).unwrap();
+        assert_eq!(pending.cluster_key, "s0");
+        assert_eq!(pending.confidence, 0.0);
+        // Re-reading the same two windows cannot confirm a third vote.
+        assert_eq!(core.label_line(&b).unwrap().cluster_key, "s0");
+        assert_eq!(core.diarization.side(Side::Far).alive_count(), 1);
+        let confirmed = core.label_line(&line(7000, 8500, Side::Far, 2.0)).unwrap();
+        assert_eq!(confirmed.cluster_key, "s1");
+        core.finish();
+        let earlier = core.diarization.line(Side::Far, 4000, 7000).unwrap();
+        assert_eq!(earlier.cluster_key, "s1");
+        assert_eq!(earlier.confidence, 1.0);
+        assert_eq!(earlier.pieces.len(), 1);
     }
 
     #[test]
     fn short_line_inherits_recent_same_side_cluster_or_falls_back() {
         let mut core =
             IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
-        let full = core.label_line(&line(0, 2000, Side::Far, 1.0)).unwrap();
+        let full = core.label_line(&line(0, 4000, Side::Far, 1.0)).unwrap();
 
-        // 1 s line starting 2 s after the neighbour: inherits the cluster...
-        let short = LineRequest {
-            start_ms: 4000,
-            end_ms: 5000,
-            near_share: Some(0.0),
-            far_share: Some(1.0),
-            near_samples: Vec::new(),
-            far_samples: vec![1.0; SAMPLE_RATE as usize],
-        };
+        // A short line starting 2 s after the neighbour inherits the cluster.
+        let short = short_line(6000, 7000, Side::Far);
         let inherited = core.label_line(&short).unwrap();
         assert_eq!(inherited.cluster_key, full.cluster_key);
         assert_eq!(inherited.side, Side::Far);
 
         // ...but a short line with no recent neighbour gets no label.
-        let orphan = LineRequest {
-            start_ms: 30_000,
-            end_ms: 31_000,
-            far_share: Some(1.0),
-            ..short
-        };
+        let orphan = short_line(30_000, 31_000, Side::Far);
         assert!(core.label_line(&orphan).is_none());
     }
 
@@ -1015,12 +1011,9 @@ mod tests {
         let mut core =
             IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
         let req = LineRequest {
-            start_ms: 0,
-            end_ms: 2000,
             near_share: None,
             far_share: Some(0.1),
-            near_samples: Vec::new(),
-            far_samples: Vec::new(),
+            ..line(0, 2000, Side::Far, 1.0)
         };
         assert!(core.label_line(&req).is_none());
     }
@@ -1029,8 +1022,8 @@ mod tests {
     fn probe_switches_only_after_two_consistent_runs() {
         let mut core =
             IdentityCore::new(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
-        core.label_line(&line(0, 2000, Side::Far, 1.0)).unwrap();
-        core.label_line(&line(3000, 5000, Side::Far, 2.0)).unwrap();
+        core.label_line(&line(0, 4000, Side::Far, 1.0)).unwrap();
+        core.label_line(&line(4000, 8000, Side::Far, 2.0)).unwrap();
 
         let probe = |v: f32| ProbeRequest {
             side: Side::Far,
@@ -1052,7 +1045,7 @@ mod tests {
     fn wait_label_returns_when_result_is_ready() {
         let identity =
             SpeakerIdentity::spawn(IdentityConfig::new(4), Box::new(ScriptedEmbedder::plain()));
-        let ticket = identity.label_line(line(0, 2000, Side::Far, 1.0)).unwrap();
+        let ticket = identity.label_line(line(0, 4000, Side::Far, 1.0)).unwrap();
         let label = identity.wait_label(ticket, LINE_TIMEOUT).unwrap();
         assert_eq!(label.cluster_key, "s0");
         identity.finish();
@@ -1068,7 +1061,7 @@ mod tests {
             let ticket = identity.label_line(req).unwrap();
             assert!(identity.wait_label(ticket, LINE_TIMEOUT).is_none());
         }
-        let mut req = line(3100, 5100, Side::Far, 1.0);
+        let mut req = line(3100, 7100, Side::Far, 1.0);
         req.near_share = Some(0.6);
         let ticket = identity.label_line(req).unwrap();
         assert!(
@@ -1099,7 +1092,7 @@ mod tests {
         };
         let identity = SpeakerIdentity::spawn(IdentityConfig::new(4), Box::new(embedder));
 
-        let ticket = identity.label_line(line(0, 2000, Side::Far, 1.0)).unwrap();
+        let ticket = identity.label_line(line(0, 4000, Side::Far, 1.0)).unwrap();
         // The worker is now blocked inside `embed`.
         started_rx.recv().unwrap();
         assert!(identity.wait_label(ticket, Duration::from_millis(20)).is_none());
