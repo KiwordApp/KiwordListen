@@ -115,10 +115,6 @@ tag fails validation. Otherwise a source tag selects code for a **new** version.
 - [ ] Before publishing any draft, install its actual installer and start the
   application at least once. Check the version and the latest/pre-release
   selection on the draft.
-- [ ] Before publishing any draft, start a meeting session once with the installed
-  build and confirm the application log (`handy.log`) has no `speaker identity
-  disabled` line. The unit tests link ONNX Runtime statically, so this is the check
-  that the pinned runtime shipped in the installer passes the speaker model self-check.
 
 ## Support policy
 

@@ -103,9 +103,7 @@ bun run tsc --noEmit
 **Rust.** Use a Windows x64 development shell with stable Rust and the native
 dependencies from the [Windows build workflow](.github/workflows/build.yml).
 The [PR workflow](.github/workflows/pr-check.yml) shows the Vulkan SDK,
-SPIRV-Headers and VC++ runtime setup, including the DLL search path. It does not
-set up ONNX Runtime: without `ORT_PREFER_DYNAMIC_LINK` the `ort` crate links its own
-runtime, as in a local build.
+SPIRV-Headers, ONNX Runtime and VC++ runtime setup, including DLL search paths.
 After installing workspace dependencies, start at the repository root:
 
 ```sh
