@@ -1941,6 +1941,16 @@ fn spawn_collector(
                                     late.confidence
                                 );
                             }
+                            // Persisting adopted labels in on mode is reserved for a later task.
+                            for adoption in identity.drain_adoptions() {
+                                log::debug!(
+                                    "speaker identity (adopt): {}-{} ms side={:?} cluster={} (adopted from a later line)",
+                                    adoption.start_ms,
+                                    adoption.end_ms,
+                                    adoption.label.side,
+                                    adoption.label.cluster_key
+                                );
+                            }
                         }
                         // Report a backlog fallback and its recovery (spec
                         // 运行模式与自动退回): lines shed to UIA while the
