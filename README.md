@@ -83,6 +83,12 @@ Tools exposed to Claude and other AI agents:
 - **Tasks**: send extracted action items to Google Tasks in one click.
 - **Calendar**: running sessions pick up the current Google Calendar event as the transcript title.
 
+### Skill Management
+
+Extend Kiword Listen with community Skills from the [KiwordListen Skills catalog](https://github.com/KiwordApp/KiwordListen-skills). In the sidebar, open **Skill → Browse** to search by scenario — the catalog is fetched online once, then available offline. **My Skills** lists what Codex has installed and the ZIP archives exported for Claude; Codex verifies files before updating or uninstalling and flags any conflicts at the shown path.
+
+From a session's detail view, pick **Use Skill**: Codex installs the Skill and continues; Claude first needs the exported ZIP uploaded and enabled, then the handoff confirmed. Copy the starter prompt and paste it into your agent. If only the Codex CLI is installed, launch `codex` yourself. On first MCP use, verify the tools are available inside your agent.
+
 ### Live Bilingual Subtitles (Coming Soon)
 
 - Always-on-top, borderless HUD at the bottom of your screen (`Ctrl + Shift + L` to toggle).
@@ -146,9 +152,3 @@ Standing on the shoulders of:
 ## License
 
 The upstream core (`handy_core/`) is MIT-licensed — see [handy_core/LICENSE](handy_core/LICENSE). Kiword Listen product terms and licensing are described on [kiword.app](https://www.kiword.app/).
-
-### Listen Skill 管理
-
-在 Listen 侧栏打开 **Skill → 浏览**，按场景搜索。首次检查需要联网，之后可离线浏览最近的目录。**我的 Skill** 显示 Codex 的安装记录和 Claude 的 ZIP 导出记录。Codex 更新和卸载前会核对文件；提示冲突时，请到显示的目录检查自己的改动。
-
-在历史录音详情选择 **使用 Skill**。Codex 可安装后继续；Claude 需将导出的 ZIP 上传并启用，再确认本次交接。复制开场提示后在 Agent 中粘贴并发送。仅安装 Codex CLI 时，请自行启动 codex。首次使用 MCP 时，请在 Agent 内验证工具可用。
