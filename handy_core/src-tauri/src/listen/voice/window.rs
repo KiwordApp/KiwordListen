@@ -84,6 +84,7 @@ pub(crate) struct WindowClusterer {
     candidate: Vec<usize>,
     candidate_mean: Cluster,
     merges: usize,
+    pub(super) key_rewrites: Vec<(String, String, usize)>,
 }
 
 impl WindowClusterer {
@@ -97,6 +98,7 @@ impl WindowClusterer {
             candidate: Vec::new(),
             candidate_mean: Cluster::default(),
             merges: 0,
+            key_rewrites: Vec::new(),
         }
     }
 
@@ -260,6 +262,7 @@ impl WindowClusterer {
             }
             self.clusters[keep].count += removed_count;
             self.clusters[drop].merged_into = Some(keep);
+            self.key_rewrites.push((format!("s{drop}"), format!("s{keep}"), keep + 1));
             self.merges += 1;
         }
     }

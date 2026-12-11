@@ -350,6 +350,16 @@ impl SideTap {
         voiced
     }
 
+    /// A complete fresh window on the capture clock for a live identity probe.
+    pub(crate) fn probe_samples(&self, side: Side, now: Instant) -> Option<Vec<f32>> {
+        let state = self.state[side.index()].lock().expect("side tap state poisoned");
+        let (seen, end) = state.latest?;
+        if now.saturating_duration_since(seen) > LIVE_FRESHNESS {
+            return None;
+        }
+        state.ring.slice_range(ms_to_sample(end.checked_sub(1500)?), ms_to_sample(end))
+    }
+
     /// Whether this side is voiced "now": the smoothed share over the last
     /// [`LIVE_WINDOW_MS`], `None` without fresh samples. Call sites merge the
     /// far side with the render session meters (D2: either being true means

@@ -424,7 +424,10 @@ impl IdentityCore {
 
 /// A submitted line awaiting its label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LineTicket(u64);
+pub(crate) struct LineTicket {
+    id: u64,
+    pub span: (u64, u64),
+}
 
 enum LineLog {
     Silent,
@@ -467,9 +470,10 @@ impl Backlog {
 /// non-blocking except `wait_label`.
 pub(crate) struct SpeakerIdentity {
     tx: SyncSender<Job>,
-    worker: Option<JoinHandle<Diarization>>,
-    pending: Arc<Mutex<Vec<(u64, Receiver<LineLabel>)>>>,
+    worker: Mutex<Option<JoinHandle<Diarization>>>,
+    pending: Arc<Mutex<Vec<(LineTicket, Receiver<LineLabel>)>>>,
     adoptions: Arc<Mutex<Vec<Adoption>>>,
+    rewrites: Arc<Mutex<Vec<(String, String, usize)>>>,
     live: Arc<Mutex<[Option<ProbeLabel>; 2]>>,
     backlog: Arc<Mutex<Backlog>>,
     /// True while `label_line` is shedding new lines because the embedding
@@ -485,8 +489,9 @@ impl SpeakerIdentity {
     /// Start the engine on a dedicated inference thread.
     pub(crate) fn spawn(config: IdentityConfig, embedder: Box<dyn Embedder>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
-        let pending: Arc<Mutex<Vec<(u64, Receiver<LineLabel>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending = Arc::new(Mutex::new(Vec::new()));
         let adoptions = Arc::new(Mutex::new(Vec::new()));
+        let rewrites = Arc::new(Mutex::new(Vec::new()));
         let live: Arc<Mutex<[Option<ProbeLabel>; 2]>> = Arc::new(Mutex::new([None, None]));
         let backlog = Arc::new(Mutex::new(Backlog {
             inflight: 0,
@@ -494,6 +499,7 @@ impl SpeakerIdentity {
         }));
         let worker = {
             let adoptions = Arc::clone(&adoptions);
+            let rewrites = Arc::clone(&rewrites);
             let backlog = Arc::clone(&backlog);
             let live = Arc::clone(&live);
             std::thread::Builder::new()
@@ -504,6 +510,8 @@ impl SpeakerIdentity {
                         match job {
                             Job::Line { req, reply, log } => {
                                 let label = core.label_line(&req);
+                                rewrites.lock().expect("rewrites poisoned").append(
+                                    &mut core.diarization.clusters[side_index(Side::Far)].key_rewrites);
                                 if let LineLog::Shadow(uia) = log {
                                     log_shadow_line(req.start_ms, req.end_ms, label.as_ref(), uia.as_deref());
                                 }
@@ -527,6 +535,8 @@ impl SpeakerIdentity {
                             }
                             Job::Finish => {
                                 core.finish();
+                                rewrites.lock().expect("rewrites poisoned").append(
+                                    &mut core.diarization.clusters[side_index(Side::Far)].key_rewrites);
                                 break;
                             }
                         }
@@ -537,9 +547,10 @@ impl SpeakerIdentity {
         };
         Self {
             tx,
-            worker,
+            worker: Mutex::new(worker),
             pending,
             adoptions,
+            rewrites,
             live,
             backlog,
             shedding: AtomicBool::new(false),
@@ -567,7 +578,10 @@ impl SpeakerIdentity {
             return None;
         }
         let (reply, rx) = mpsc::sync_channel(1);
-        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        let ticket = LineTicket {
+            id: self.next_ticket.fetch_add(1, Ordering::Relaxed),
+            span: (req.start_ms, req.end_ms),
+        };
         self.backlog.lock().expect("backlog poisoned").submit();
         if self.tx.try_send(Job::Line { req, reply, log }).is_err() {
             self.backlog.lock().expect("backlog poisoned").complete();
@@ -580,7 +594,7 @@ impl SpeakerIdentity {
             .expect("pending poisoned")
             .push((ticket, rx));
         self.shedding.store(false, Ordering::Relaxed);
-        Some(LineTicket(ticket))
+        Some(ticket)
     }
 
     /// Whether new lines are currently being shed because the embedding
@@ -595,7 +609,7 @@ impl SpeakerIdentity {
     pub(crate) fn wait_label(&self, ticket: LineTicket, timeout: Duration) -> Option<LineLabel> {
         let rx = {
             let mut pending = self.pending.lock().expect("pending poisoned");
-            let pos = pending.iter().position(|(id, _)| *id == ticket.0)?;
+            let pos = pending.iter().position(|(id, _)| *id == ticket)?;
             pending.remove(pos).1
         };
         match rx.recv_timeout(timeout) {
@@ -604,7 +618,7 @@ impl SpeakerIdentity {
                 self.pending
                     .lock()
                     .expect("pending poisoned")
-                    .push((ticket.0, rx));
+                    .push((ticket, rx));
                 None
             }
             // No audio label (engine dropped the reply).
@@ -621,7 +635,7 @@ impl SpeakerIdentity {
             match pending[i].1.try_recv() {
                 Ok(label) => {
                     let (id, _) = pending.swap_remove(i);
-                    out.push((LineTicket(id), label));
+                    out.push((id, label));
                 }
                 Err(TryRecvError::Empty) => i += 1,
                 Err(TryRecvError::Disconnected) => {
@@ -635,6 +649,10 @@ impl SpeakerIdentity {
     /// Take the short lines attributed by subsequent embeddings since the last drain.
     pub(crate) fn drain_adoptions(&self) -> Vec<Adoption> {
         std::mem::take(&mut *self.adoptions.lock().expect("adoptions poisoned"))
+    }
+
+    pub(crate) fn drain_key_rewrites(&self) -> Vec<(String, String, usize)> {
+        std::mem::take(&mut *self.rewrites.lock().expect("rewrites poisoned"))
     }
 
     /// Fire-and-forget live probe; the debounced result is read back with
@@ -656,9 +674,9 @@ impl SpeakerIdentity {
     }
 
     /// Stop the worker (reclusters once) and wait for it to exit.
-    pub(crate) fn finish(mut self) -> Option<Diarization> {
+    pub(crate) fn finish(&self) -> Option<Diarization> {
         let _ = self.tx.send(Job::Finish);
-        self.worker.take()?.join().ok()
+        self.worker.lock().expect("worker poisoned").take()?.join().ok()
     }
 }
 

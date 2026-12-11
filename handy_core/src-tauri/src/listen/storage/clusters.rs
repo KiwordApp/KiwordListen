@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 use specta::Type;
 
@@ -33,7 +33,7 @@ fn speaker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSpeaker> {
 pub(crate) struct Cluster;
 
 impl Cluster {
-    pub(super) fn lookup(conn: &Connection, meeting: i64, key: &str) -> Result<MeetingSpeaker> {
+    pub(crate) fn lookup(conn: &Connection, meeting: i64, key: &str) -> Result<MeetingSpeaker> {
         Ok(conn.query_row(
             &format!("{LOOKUP} WHERE original.meeting_id = ?1 AND original.cluster_key = ?2"),
             params![meeting, key], speaker_row,
@@ -59,7 +59,7 @@ impl Cluster {
         if let Some(id) = replace {
             ensure!(conn.execute("UPDATE segments SET speaker_id=?2, speaker_label=?3, cluster_key=?4,
                 start_ms=?5, end_ms=?6, text=?7, chapter_title=?8, is_overlapping=?9
-                WHERE meeting_id=?1 AND id=:id", rusqlite::params_from_iter(
+                WHERE meeting_id=?1 AND id=?10", rusqlite::params_from_iter(
                     values.iter().copied().chain(std::iter::once(&id as &dyn rusqlite::ToSql))
                 ))? == 1, "segment {id} not found");
             Ok(id)

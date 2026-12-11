@@ -1027,6 +1027,83 @@ mod tests {
         assert_eq!(mgr.search_meetings("legacy words").unwrap().len(), 1);
     }
 
+    #[test]
+    fn populated_v2_upgrade_preserves_history_and_wal_in_pre_v3_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        let old = Connection::open(&path).unwrap();
+        old.pragma_update(None, "journal_mode", "WAL").unwrap();
+        old.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+        old.execute_batch(GRANOLA_ALIGNMENT_SQL).unwrap();
+        old.pragma_update(None, "user_version", 2).unwrap();
+        let meeting = insert_meeting(&old, "meeting");
+        old.execute("INSERT INTO speakers(name) VALUES ('Ada')", []).unwrap();
+        insert_segment(&old, meeting, old.last_insert_rowid(), "archived transcript");
+
+        let mgr = StorageManager::open_at(&path).unwrap();
+        let backup = Connection::open(dir.path().join("listen.db.pre-v3")).unwrap();
+        assert_eq!(backup.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(fts_count(&backup, "archived"), 1);
+        assert!(backup.prepare("SELECT cluster_key FROM segments").is_err());
+        let row = mgr.get_meeting(meeting).unwrap().unwrap().segments.remove(0);
+        assert_eq!(row.speaker_name.as_deref(), Some("Ada"));
+        assert_eq!(row.text, "archived transcript");
+        assert_eq!(mgr.search_meetings("archived").unwrap()[0].id, meeting);
+        mgr.rename_speaker(old.last_insert_rowid(), "Ada Lovelace").unwrap();
+        drop(StorageManager::open_at(&path).unwrap());
+        assert_eq!(backup.query_row("SELECT name FROM speakers", [], |r| r.get::<_, String>(0)).unwrap(), "Ada");
+    }
+
+    #[test]
+    fn cluster_edits_are_atomic_and_person_names_resolve_across_meetings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let a = mgr.create_active_meeting("meeting", "one", 0).unwrap();
+        let b = mgr.create_active_meeting("meeting", "two", 0).unwrap();
+        let add = |meeting, key, index| mgr.transaction(|tx| {
+            let c = Cluster::ensure(tx, meeting, key, index)?;
+            Cluster::write_segment(tx, meeting, &segment("words", index as i64), Some(&c), None)
+        }).unwrap();
+        let names = |id| mgr.get_meeting(id).unwrap().unwrap().segments.into_iter()
+            .map(|s| s.speaker_name.unwrap()).collect::<Vec<_>>();
+        add(a, "s0", 1);
+        add(a, "s1", 2);
+        add(b, "s0", 1);
+        assert_eq!(names(a), ["Speaker 1", "Speaker 2"]);
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        mgr.rename_meeting_speaker(a, "s0", "Ada").unwrap();
+        mgr.rename_meeting_speaker(b, "s0", "Ada").unwrap();
+        mgr.rename_speaker(ada, "Ada Lovelace").unwrap();
+        assert_eq!(mgr.meeting_speaker(a, "s0").unwrap().name_source.as_deref(), Some("manual"));
+        assert_eq!(names(a), ["Ada Lovelace", "Speaker 2"]);
+        assert_eq!(names(b), ["Ada Lovelace"]);
+
+        mgr.conn().execute_batch("CREATE TRIGGER reject_update BEFORE UPDATE ON segments
+            BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+        assert!(mgr.rename_meeting_speaker(a, "s1", "Rolled back").is_err());
+        assert!(mgr.merge_meeting_speakers(a, "s1", "s0").is_err());
+        assert!(!mgr.list_speakers().unwrap().iter().any(|(_, name)| name == "Rolled back"));
+        assert_eq!(mgr.list_meeting_speakers(a).unwrap().len(), 2);
+        assert_eq!(names(a), ["Ada Lovelace", "Speaker 2"]);
+        mgr.conn().execute_batch("DROP TRIGGER reject_update").unwrap();
+        mgr.merge_meeting_speakers(a, "s1", "s0").unwrap();
+        let rewrite = ("s0".to_string(), "s2".to_string(), 3);
+        assert!(mgr.rewrite_cluster_keys(a, &[rewrite.clone(), ("bad".into(), "s3".into(), 4)]).is_err());
+        assert_eq!(mgr.list_meeting_speakers(a).unwrap()[0].cluster_key, "s0");
+        mgr.rewrite_cluster_keys(a, &[rewrite]).unwrap();
+        add(a, "s1", 2);
+        assert_eq!(mgr.list_meeting_speakers(a).unwrap().len(), 1);
+        assert_eq!(mgr.meeting_speaker(a, "s1").unwrap().cluster_key, "s2");
+        assert_eq!(mgr.conn().query_row("SELECT count(*) FROM segments WHERE meeting_id=?1 AND cluster_key='s2'",
+            [a], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        assert_eq!(names(a), ["Ada Lovelace", "Ada Lovelace", "Ada Lovelace"]);
+        let grace = mgr.ensure_speaker("Grace").unwrap();
+        assert!(mgr.rename_speaker(ada, "Grace").unwrap_err().to_string().contains("merge"));
+        mgr.merge_speakers(ada, grace).unwrap();
+        assert_eq!(names(a), ["Grace", "Grace", "Grace"]);
+        assert_eq!(names(b), ["Grace"]);
+    }
+
     /// A corrupted schema state (here: duplicate column the M2 ALTER would
     /// create) must surface as an explicit error, never silently rebuild
     /// the database file (FR-1).
