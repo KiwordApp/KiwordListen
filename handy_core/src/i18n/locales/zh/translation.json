@@ -930,7 +930,17 @@
       "deleteConfirmAction": "删除",
       "cancel": "取消",
       "back": "返回",
-      "noSegments": "该会话没有转写内容。"
+      "noSegments": "该会话没有转写内容。",
+      "speakers": {
+        "title": "发言人",
+        "hint": "给发言人命名后，同一个人在所有会议里都显示这个名字。",
+        "rename": "重命名发言人",
+        "merge": "合并到其他发言人",
+        "mergeLabel": "合并到",
+        "mergeBody": "{{name}} 的所有发言会并入所选发言人，此操作无法撤销。",
+        "mergeAction": "合并",
+        "error": "无法更新发言人"
+      }
     },
     "speakers": {
       "empty": "暂无发言人。会议中识别到的名字会自动出现在这里。",
@@ -979,6 +989,16 @@
       "auto_detect_meetings": {
         "title": "自动检测会议",
         "description": "开启后，Listen 会监视支持的会议应用，并通过悬浮提示开始或停止转写。关闭后不再显示任何会议提示，但不影响会议应用筛选。"
+      },
+      "speaker_attribution": {
+        "group": "发言人识别",
+        "title": "按声音区分发言人",
+        "description": "关闭：只使用会议软件里的名字。仅记录：分析声音但不改动标签。开启：在新会议里按声音给远端发言人标注“发言人 1、发言人 2……”，会后可以重命名。",
+        "options": {
+          "off": "关闭",
+          "shadow": "仅记录",
+          "on": "开启"
+        }
       },
       "about": {
         "version": {

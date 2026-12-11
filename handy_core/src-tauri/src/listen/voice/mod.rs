@@ -5,3 +5,4 @@ pub mod cluster;
 pub mod embedding;
 pub mod fbank;
 pub mod identity;
+pub(crate) mod window;

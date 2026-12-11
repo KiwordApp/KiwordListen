@@ -984,6 +984,41 @@ async listListenSpeakers() : Promise<Result<ContactEntry[], string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async listenListMeetingSpeakers(meetingId: number) : Promise<Result<MeetingSpeaker[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_list_meeting_speakers", { meetingId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listenRenameMeetingSpeaker(meetingId: number, clusterKey: string, name: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_rename_meeting_speaker", { meetingId, clusterKey, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listenMergeMeetingSpeakers(meetingId: number, fromKey: string, intoKey: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_merge_meeting_speakers", { meetingId, fromKey, intoKey }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listenMergeSpeakers(fromId: number, intoId: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_merge_speakers", { fromId, intoId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listenSetSpeakerAttributionMode(mode: SpeakerAttributionMode) : Promise<void> {
+    await TAURI_INVOKE("listen_set_speaker_attribution_mode", { mode });
+},
 async createListenSpeaker(name: string) : Promise<Result<number, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("create_listen_speaker", { name }) };
@@ -1255,6 +1290,7 @@ listenMicGateEvent: ListenMicGateEvent,
 listenSessionStateEvent: ListenSessionStateEvent,
 listenSpeakerActiveEvent: ListenSpeakerActiveEvent,
 listenSpeakerAttributionEvent: ListenSpeakerAttributionEvent,
+listenSpeakersChangedEvent: ListenSpeakersChangedEvent,
 listenTranscriptEvent: ListenTranscriptEvent,
 listenTranscriptFailed: ListenTranscriptFailed,
 meetingDetectedEvent: MeetingDetectedEvent,
@@ -1269,6 +1305,7 @@ listenMicGateEvent: "listen-mic-gate-event",
 listenSessionStateEvent: "listen-session-state-event",
 listenSpeakerActiveEvent: "listen-speaker-active-event",
 listenSpeakerAttributionEvent: "listen-speaker-attribution-event",
+listenSpeakersChangedEvent: "listen-speakers-changed-event",
 listenTranscriptEvent: "listen-transcript-event",
 listenTranscriptFailed: "listen-transcript-failed",
 meetingDetectedEvent: "meeting-detected-event",
@@ -1612,6 +1649,7 @@ active: boolean;
  * Stable token for why attribution is off; `None` when `active` is true.
  */
 reason?: string | null }
+export type ListenSpeakersChangedEvent = { meeting_id: number }
 /**
  * Live transcript segment broadcast while a session records; the
  * Meeting/Lecture UI shows these as they are recognized. Timestamps are
@@ -1667,6 +1705,7 @@ export type MeetingDetectedEvent = { provider_id: string; process_id: number; me
  * meeting shape for two consecutive polls, or the process exited).
  */
 export type MeetingEndedEvent = { provider_id: string; process_id: number; meeting_title: string }
+export type MeetingSpeaker = { cluster_key: string; side: string; display_index: number; speaker_id: number | null; name_source: string | null; display_name: string }
 /**
  * List/search row for the History module (FR-11): one finished session.
  */

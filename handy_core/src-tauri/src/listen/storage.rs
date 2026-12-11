@@ -19,6 +19,10 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::AppHandle;
 
+mod clusters;
+pub use clusters::MeetingSpeaker;
+pub(crate) use clusters::Cluster;
+
 /// Fallback speaker row ensured at startup (P4).
 pub const UNKNOWN_SPEAKER: &str = "Unknown Speaker";
 
@@ -189,6 +193,7 @@ impl StorageManager {
     /// Open (or create) the database at an explicit path; tests use this
     /// against a tempdir.
     pub fn open_at(db_path: &Path) -> Result<Self> {
+        let existing = db_path.is_file();
         let mut conn = Connection::open(db_path)
             .with_context(|| format!("open listen db at {}", db_path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -197,6 +202,23 @@ impl StorageManager {
         // SQLite defaults foreign keys to off; cascades rely on them.
         // Must be set before migrations so FK clauses apply (FR-1).
         conn.pragma_update(None, "foreign_keys", true)?;
+        if existing {
+            let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if version < 3 {
+                // VACUUM INTO includes committed WAL pages. Publish the snapshot only
+                // after SQLite finishes, so a failed backup can be retried on startup.
+                let backup = db_path.with_added_extension("pre-v3");
+                if !backup.exists() {
+                    let staging = backup.with_added_extension(format!("{}.tmp", std::process::id()));
+                    let result = conn.execute("VACUUM INTO ?1", [staging.to_str().context("backup path")?]);
+                    if let Err(error) = result {
+                        let _ = std::fs::remove_file(&staging);
+                        return Err(error).context("back up listen db before v3 migration");
+                    }
+                    std::fs::rename(staging, backup).context("publish pre-v3 listen db backup")?;
+                }
+            }
+        }
         migrations().to_latest(&mut conn).context("migrate listen db")?;
         let unknown_speaker_id = ensure_unknown_speaker(&conn)?;
         Ok(Self {
@@ -378,10 +400,9 @@ impl StorageManager {
             Err(e) => return Err(e.into()),
         };
         let mut stmt = conn.prepare(
-            "SELECT seg.id, sp.name, seg.speaker_label, seg.start_ms, seg.end_ms,
+            "SELECT seg.id, seg.speaker_name, seg.legacy_label, seg.start_ms, seg.end_ms,
                     seg.text, seg.chapter_title, seg.is_overlapping
-             FROM segments seg
-             LEFT JOIN speakers sp ON sp.id = seg.speaker_id
+             FROM resolved_listen_segments seg
              WHERE seg.meeting_id = ?1
              ORDER BY seg.start_ms ASC",
         )?;
@@ -526,13 +547,16 @@ impl StorageManager {
             id != self.unknown_speaker_id,
             "cannot rename the Unknown Speaker"
         );
-        let conn = self.lock_conn();
-        let updated = conn.execute(
-            "UPDATE speakers SET name = ?1 WHERE id = ?2",
-            rusqlite::params![name, id],
-        )?;
-        anyhow::ensure!(updated == 1, "speaker {id} not found");
-        Ok(())
+        self.transaction(|tx| {
+            anyhow::ensure!(!name.trim().is_empty(), "choose a person's name");
+            if let Some(other) = tx.query_row("SELECT id FROM speakers WHERE name=?1 AND id<>?2",
+                rusqlite::params![name, id], |r| r.get::<_, i64>(0)).optional()? {
+                anyhow::bail!("name already belongs to speaker {other}; merge the two people instead");
+            }
+            let updated = tx.execute("UPDATE speakers SET name=?1 WHERE id=?2", rusqlite::params![name, id])?;
+            anyhow::ensure!(updated == 1, "speaker {id} not found");
+            Ok(())
+        })
     }
 
     /// Delete a speaker; its historical segments fall back to the Unknown
@@ -544,6 +568,11 @@ impl StorageManager {
         );
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        tx.execute("UPDATE segments AS s SET speaker_id=NULL,
+            speaker_label=(SELECT 'Speaker ' || c.display_index FROM meeting_speakers c
+                WHERE c.meeting_id=s.meeting_id AND c.cluster_key=s.cluster_key)
+            WHERE speaker_id=?1 AND cluster_key IS NOT NULL", [id])?;
+        tx.execute("UPDATE meeting_speakers SET speaker_id=NULL, name_source=NULL WHERE speaker_id=?1", [id])?;
         tx.execute(
             "UPDATE segments SET speaker_id = ?1 WHERE speaker_id = ?2",
             rusqlite::params![self.unknown_speaker_id, id],
@@ -604,6 +633,7 @@ fn migrations() -> Migrations<'static> {
         M::up(BASELINE_SCHEMA_SQL),
         // v1 -> v2: Granola alignment (see GRANOLA_ALIGNMENT_SQL).
         M::up(GRANOLA_ALIGNMENT_SQL),
+        M::up(include_str!("speaker_clusters.sql")),
     ])
 }
 
@@ -919,7 +949,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let entities: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'entities'",
@@ -995,6 +1025,83 @@ mod tests {
         assert_eq!(detail.folder_id, None);
         // And history search still works after the migration.
         assert_eq!(mgr.search_meetings("legacy words").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn populated_v2_upgrade_preserves_history_and_wal_in_pre_v3_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        let old = Connection::open(&path).unwrap();
+        old.pragma_update(None, "journal_mode", "WAL").unwrap();
+        old.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+        old.execute_batch(GRANOLA_ALIGNMENT_SQL).unwrap();
+        old.pragma_update(None, "user_version", 2).unwrap();
+        let meeting = insert_meeting(&old, "meeting");
+        old.execute("INSERT INTO speakers(name) VALUES ('Ada')", []).unwrap();
+        insert_segment(&old, meeting, old.last_insert_rowid(), "archived transcript");
+
+        let mgr = StorageManager::open_at(&path).unwrap();
+        let backup = Connection::open(dir.path().join("listen.db.pre-v3")).unwrap();
+        assert_eq!(backup.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(fts_count(&backup, "archived"), 1);
+        assert!(backup.prepare("SELECT cluster_key FROM segments").is_err());
+        let row = mgr.get_meeting(meeting).unwrap().unwrap().segments.remove(0);
+        assert_eq!(row.speaker_name.as_deref(), Some("Ada"));
+        assert_eq!(row.text, "archived transcript");
+        assert_eq!(mgr.search_meetings("archived").unwrap()[0].id, meeting);
+        mgr.rename_speaker(old.last_insert_rowid(), "Ada Lovelace").unwrap();
+        drop(StorageManager::open_at(&path).unwrap());
+        assert_eq!(backup.query_row("SELECT name FROM speakers", [], |r| r.get::<_, String>(0)).unwrap(), "Ada");
+    }
+
+    #[test]
+    fn cluster_edits_are_atomic_and_person_names_resolve_across_meetings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let a = mgr.create_active_meeting("meeting", "one", 0).unwrap();
+        let b = mgr.create_active_meeting("meeting", "two", 0).unwrap();
+        let add = |meeting, key, index| mgr.transaction(|tx| {
+            let c = Cluster::ensure(tx, meeting, key, index)?;
+            Cluster::write_segment(tx, meeting, &segment("words", index as i64), Some(&c), None)
+        }).unwrap();
+        let names = |id| mgr.get_meeting(id).unwrap().unwrap().segments.into_iter()
+            .map(|s| s.speaker_name.unwrap()).collect::<Vec<_>>();
+        add(a, "s0", 1);
+        add(a, "s1", 2);
+        add(b, "s0", 1);
+        assert_eq!(names(a), ["Speaker 1", "Speaker 2"]);
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        mgr.rename_meeting_speaker(a, "s0", "Ada").unwrap();
+        mgr.rename_meeting_speaker(b, "s0", "Ada").unwrap();
+        mgr.rename_speaker(ada, "Ada Lovelace").unwrap();
+        assert_eq!(mgr.meeting_speaker(a, "s0").unwrap().name_source.as_deref(), Some("manual"));
+        assert_eq!(names(a), ["Ada Lovelace", "Speaker 2"]);
+        assert_eq!(names(b), ["Ada Lovelace"]);
+
+        mgr.conn().execute_batch("CREATE TRIGGER reject_update BEFORE UPDATE ON segments
+            BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+        assert!(mgr.rename_meeting_speaker(a, "s1", "Rolled back").is_err());
+        assert!(mgr.merge_meeting_speakers(a, "s1", "s0").is_err());
+        assert!(!mgr.list_speakers().unwrap().iter().any(|(_, name)| name == "Rolled back"));
+        assert_eq!(mgr.list_meeting_speakers(a).unwrap().len(), 2);
+        assert_eq!(names(a), ["Ada Lovelace", "Speaker 2"]);
+        mgr.conn().execute_batch("DROP TRIGGER reject_update").unwrap();
+        mgr.merge_meeting_speakers(a, "s1", "s0").unwrap();
+        let rewrite = ("s0".to_string(), "s2".to_string(), 3);
+        assert!(mgr.rewrite_cluster_keys(a, &[rewrite.clone(), ("bad".into(), "s3".into(), 4)]).is_err());
+        assert_eq!(mgr.list_meeting_speakers(a).unwrap()[0].cluster_key, "s0");
+        mgr.rewrite_cluster_keys(a, &[rewrite]).unwrap();
+        add(a, "s1", 2);
+        assert_eq!(mgr.list_meeting_speakers(a).unwrap().len(), 1);
+        assert_eq!(mgr.meeting_speaker(a, "s1").unwrap().cluster_key, "s2");
+        assert_eq!(mgr.conn().query_row("SELECT count(*) FROM segments WHERE meeting_id=?1 AND cluster_key='s2'",
+            [a], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        assert_eq!(names(a), ["Ada Lovelace", "Ada Lovelace", "Ada Lovelace"]);
+        let grace = mgr.ensure_speaker("Grace").unwrap();
+        assert!(mgr.rename_speaker(ada, "Grace").unwrap_err().to_string().contains("merge"));
+        mgr.merge_speakers(ada, grace).unwrap();
+        assert_eq!(names(a), ["Grace", "Grace", "Grace"]);
+        assert_eq!(names(b), ["Grace"]);
     }
 
     /// A corrupted schema state (here: duplicate column the M2 ALTER would

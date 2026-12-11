@@ -11,7 +11,60 @@ use crate::adapters::meeting_detection::win_monitor::MeetingDetectedEvent;
 use super::processes::{ensure_process_eligible, list_capture_processes, CaptureProcess};
 use super::session::{SessionManager, SessionMode};
 use super::status_overlay::ListenSessionStateEvent;
-use super::storage::{MeetingDetail, MeetingSummary, StorageManager, SummarySection};
+use super::storage::{MeetingDetail, MeetingSpeaker, MeetingSummary, StorageManager, SummarySection};
+use crate::settings::SpeakerAttributionMode;
+
+#[derive(Clone, Debug, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
+pub struct ListenSpeakersChangedEvent {
+    pub meeting_id: i64,
+}
+
+pub(super) fn speakers_changed(app: &AppHandle, meeting_id: i64) {
+    let _ = tauri_specta::Event::emit(&ListenSpeakersChangedEvent { meeting_id }, app);
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn listen_list_meeting_speakers(
+    storage: State<'_, Arc<StorageManager>>, meeting_id: i64,
+) -> Result<Vec<MeetingSpeaker>, String> {
+    storage.list_meeting_speakers(meeting_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn listen_rename_meeting_speaker(
+    app: AppHandle, storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64, cluster_key: String, name: String,
+) -> Result<(), String> {
+    storage.rename_meeting_speaker(meeting_id, &cluster_key, &name).map_err(|e| e.to_string())?;
+    speakers_changed(&app, meeting_id);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn listen_merge_meeting_speakers(
+    app: AppHandle, storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64, from_key: String, into_key: String,
+) -> Result<(), String> {
+    storage.merge_meeting_speakers(meeting_id, &from_key, &into_key).map_err(|e| e.to_string())?;
+    speakers_changed(&app, meeting_id);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn listen_merge_speakers(
+    app: AppHandle, storage: State<'_, Arc<StorageManager>>, from_id: i64, into_id: i64,
+) -> Result<(), String> {
+    let meetings = storage.speaker_meetings(from_id).map_err(|e| e.to_string())?;
+    storage.merge_speakers(from_id, into_id).map_err(|e| e.to_string())?;
+    for id in meetings {
+        speakers_changed(&app, id);
+    }
+    Ok(())
+}
 
 #[tauri::command]
 #[specta::specta]
@@ -100,20 +153,34 @@ pub fn create_listen_speaker(
 #[tauri::command]
 #[specta::specta]
 pub fn rename_listen_speaker(
+    app: AppHandle,
+    storage: State<'_, Arc<StorageManager>>,
     provider: State<'_, Arc<dyn ContactProvider>>,
     speaker_id: i64,
     name: String,
 ) -> Result<(), String> {
-    provider.rename(speaker_id, &name).map_err(|e| e.to_string())
+    let meetings = storage.speaker_meetings(speaker_id).map_err(|e| e.to_string())?;
+    provider.rename(speaker_id, &name).map_err(|e| e.to_string())?;
+    for id in meetings {
+        speakers_changed(&app, id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 #[specta::specta]
 pub fn delete_listen_speaker(
+    app: AppHandle,
+    storage: State<'_, Arc<StorageManager>>,
     provider: State<'_, Arc<dyn ContactProvider>>,
     speaker_id: i64,
 ) -> Result<(), String> {
-    provider.delete(speaker_id).map_err(|e| e.to_string())
+    let meetings = storage.speaker_meetings(speaker_id).map_err(|e| e.to_string())?;
+    provider.delete(speaker_id).map_err(|e| e.to_string())?;
+    for id in meetings {
+        speakers_changed(&app, id);
+    }
+    Ok(())
 }
 
 // Capture process discovery (FR-1).
@@ -191,6 +258,17 @@ pub fn change_auto_detect_meetings_setting(app: AppHandle, enabled: bool) -> Res
     );
 
     Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn listen_set_speaker_attribution_mode(app: AppHandle, mode: SpeakerAttributionMode) {
+    let mut settings = crate::settings::get_settings(&app);
+    settings.speaker_attribution_mode = mode;
+    crate::settings::write_settings(&app, settings);
+    let _ = app.emit("settings-changed", serde_json::json!({
+        "setting": "speaker_attribution_mode", "value": mode
+    }));
 }
 
 // Session lifecycle (FR-2/FR-3/FR-9). The command boundary validates the

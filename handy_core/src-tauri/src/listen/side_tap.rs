@@ -52,6 +52,35 @@ impl Side {
     }
 }
 
+/// Packed voiced PCM and the session sample coordinate at each span boundary.
+#[derive(Default)]
+pub(crate) struct VoicedSamples {
+    pub(crate) pcm: Vec<f32>,
+    spans: Vec<(usize, u64)>,
+}
+
+impl VoicedSamples {
+    fn append(&mut self, start_sample: u64, pcm: &[f32]) {
+        self.spans.push((self.pcm.len(), start_sample));
+        self.pcm.extend_from_slice(pcm);
+    }
+
+    /// Map a nonempty packed window back to its half-open session interval.
+    pub(crate) fn bounds_ms(&self, start: usize, end: usize) -> (u64, u64) {
+        let absolute = |offset| {
+            let i = self.spans.partition_point(|&(first, _)| first <= offset) - 1;
+            let (first, sample) = self.spans[i];
+            sample + (offset - first) as u64
+        };
+        (sample_to_ms(absolute(start)), sample_to_ms(absolute(end - 1) + 1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contiguous(start_ms: u64, pcm: Vec<f32>) -> Self {
+        Self { pcm, spans: vec![(0, ms_to_sample(start_ms))] }
+    }
+}
+
 /// Builds one side's inner detector; `None` (e.g. model load failure)
 /// disables span detection while raw recording continues.
 pub(crate) type VadFactory = Box<dyn Fn() -> Option<Box<dyn VoiceActivityDetector>> + Send>;
@@ -302,6 +331,35 @@ impl SideTap {
             .slice_range(ms_to_sample(start_ms), ms_to_sample(end_ms))
     }
 
+    /// Intersect VAD spans with both the request and the retained ring run.
+    pub(crate) fn voiced_slice(&self, side: Side, start_ms: u64, end_ms: u64) -> VoicedSamples {
+        let state = self.state[side.index()].lock().expect("side tap state poisoned");
+        let ring = &state.ring;
+        let first = state.voiced.partition_point(|&(_, end)| end <= start_ms);
+        let mut voiced = VoicedSamples::default();
+        for &(from, to) in &state.voiced[first..] {
+            if from >= end_ms {
+                break;
+            }
+            let start = ms_to_sample(from.max(start_ms)).max(ring.run_start);
+            let end = ms_to_sample(to.min(end_ms)).min(ring.run_start + ring.len as u64);
+            if let Some(samples) = ring.slice_range(start, end) {
+                voiced.append(start, &samples);
+            }
+        }
+        voiced
+    }
+
+    /// A complete fresh window on the capture clock for a live identity probe.
+    pub(crate) fn probe_samples(&self, side: Side, now: Instant) -> Option<Vec<f32>> {
+        let state = self.state[side.index()].lock().expect("side tap state poisoned");
+        let (seen, end) = state.latest?;
+        if now.saturating_duration_since(seen) > LIVE_FRESHNESS {
+            return None;
+        }
+        state.ring.slice_range(ms_to_sample(end.checked_sub(1500)?), ms_to_sample(end))
+    }
+
     /// Whether this side is voiced "now": the smoothed share over the last
     /// [`LIVE_WINDOW_MS`], `None` without fresh samples. Call sites merge the
     /// far side with the render session meters (D2: either being true means
@@ -500,6 +558,21 @@ mod tests {
         // Past the newest sample / beyond the covered run.
         assert_eq!(tap.slice(Side::Near, 150, 250), None);
         assert_eq!(tap.slice(Side::Near, 300, 400), None);
+    }
+
+    #[test]
+    fn voiced_windows_keep_absolute_times_across_silence_and_ring_edges() {
+        let (state, _) = scripted_worker(&[], &[]);
+        {
+            let mut far = state[Side::Far.index()].lock().unwrap();
+            far.ring.push(&vec![1.0; 4800], ms_to_sample(500));
+            far.voiced = vec![(450, 550), (650, 900)];
+        }
+        let samples = handle(state).voiced_slice(Side::Far, 480, 810);
+        assert_eq!(samples.pcm.len(), 3200);
+        assert_eq!(samples.bounds_ms(0, 800), (500, 550));
+        assert_eq!(samples.bounds_ms(800, 3200), (650, 800));
+        assert_eq!(samples.bounds_ms(400, 1600), (525, 700));
     }
 
     // The ring wraps by overwriting the oldest samples; a request reaching

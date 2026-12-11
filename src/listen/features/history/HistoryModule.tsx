@@ -17,6 +17,7 @@ import { RecordNote } from "@listen/features/record/RecordNote";
 import { RecordSummary } from "@listen/features/record/RecordSummary";
 import { RecordTabs } from "@listen/features/record/RecordTabs";
 import type { RecordTabId } from "@listen/features/record/RecordTabs";
+import { MeetingSpeakers } from "@listen/features/history/MeetingSpeakers";
 import { formatTimestamp } from "@listen/ui/utils/formatTimestamp";
 
 // The mode strings stored in the DB ("meeting"/"lecture"/"dictation") reuse
@@ -144,7 +145,13 @@ function DetailSegments({ detail }: { detail: MeetingDetail }) {
 // `detail` fields as initial data, so opening a meeting still issues exactly
 // one `getListenMeeting`; only the active tab's panel is mounted. Keyed by
 // meeting id at the call site so switching meetings resets to Transcript.
-function RecordDetailView({ detail }: { detail: MeetingDetail }) {
+function RecordDetailView({
+  detail,
+  onChanged,
+}: {
+  detail: MeetingDetail;
+  onChanged: () => void;
+}) {
   const { t } = useTranslation();
   const [skills, setSkills] = useState(false);
   const [tab, setTab] = useState<RecordTabId>("transcript");
@@ -154,7 +161,12 @@ function RecordDetailView({ detail }: { detail: MeetingDetail }) {
       active={tab}
       onChange={setTab}
       panels={{
-        transcript: <DetailSegments detail={detail} />,
+        transcript: (
+          <>
+            <MeetingSpeakers meetingId={detail.id} onChanged={onChanged} />
+            <DetailSegments detail={detail} />
+          </>
+        ),
         myNote: (
           <RecordNote
             meetingId={detail.id}
@@ -296,7 +308,11 @@ export function HistoryModule() {
           </p>
         )}
         {detail ? (
-          <RecordDetailView key={detail.id} detail={detail} />
+          <RecordDetailView
+            key={detail.id}
+            detail={detail}
+            onChanged={() => void openDetail(detail.id)}
+          />
         ) : (
           <MeetingList
             meetings={meetings}

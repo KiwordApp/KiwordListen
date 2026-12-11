@@ -7,6 +7,7 @@ import type {
   TranscribeAcceleratorSetting,
   OrtAcceleratorSetting,
   ShortcutActivation,
+  SpeakerAttributionMode,
   VadBackend,
 } from "@/bindings";
 import { commands } from "@/bindings";
@@ -96,6 +97,8 @@ const settingUpdaters: {
     commands.changeUpdateChecksSetting(value as boolean),
   auto_detect_meetings: (value) =>
     commands.changeAutoDetectMeetingsSetting(value as boolean),
+  speaker_attribution_mode: (value) =>
+    commands.listenSetSpeakerAttributionMode(value as SpeakerAttributionMode),
   show_whats_new_on_update: (value) =>
     commands.changeShowWhatsNewOnUpdateSetting(value as boolean),
   whats_new_last_seen_version: (value) =>

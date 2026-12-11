@@ -32,11 +32,12 @@ use crate::audio_toolkit::audio::{
 use crate::audio_toolkit::vad::{SileroVad, VoiceActivityDetector};
 
 use super::mixer::{ms_to_sample, sample_to_ms, MixerTapFrame};
-use super::session::{line_request, SessionSegment};
+use super::session::{line_request, SessionSegment, FAR_SOFT_CAP};
 use super::side_tap::{Side, SideTap};
 use super::voice::embedding::cosine_similarity;
 use super::voice::identity::{
-    CampplusEmbedder, Embedder, IdentityConfig, LineLabel, SpeakerIdentity,
+    dominant_piece, dominant_side, CampplusEmbedder, Embedder, IdentityConfig, LineLabel,
+    SpeakerIdentity,
 };
 
 /// Working sample rate of both input WAVs (the replay premise).
@@ -63,7 +64,6 @@ const REPLAY_LINE_WAIT: Duration = Duration::from_secs(30);
 const ENDPOINT_SILENCE_MS: u64 = 450;
 const MAX_SEGMENT_MS: u64 = 12_000;
 const VAD_THRESHOLD: f32 = 0.3;
-const SOFT_CAP: usize = 4;
 const EMBEDDING_MODEL: &str = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx";
 const VAD_MODEL: &str = "silero_vad_v4.onnx";
 
@@ -76,6 +76,12 @@ struct AttributedLine {
     near_share: Option<f64>,
     far_share: Option<f64>,
     label: Option<LineLabel>,
+}
+
+struct Replay {
+    lines: Vec<AttributedLine>,
+    near_clusters: usize,
+    far_clusters: usize,
 }
 
 #[test]
@@ -92,7 +98,8 @@ fn replays_a_wav_pair_through_the_attribution_chain() {
         }
     };
 
-    let lines = run_chain(&read_mono_wav(&near_path), &read_mono_wav(&far_path));
+    let replay = run_chain(&read_mono_wav(&near_path), &read_mono_wav(&far_path));
+    let lines = &replay.lines;
 
     let mut attributed: Vec<(Side, String)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -109,7 +116,7 @@ fn replays_a_wav_pair_through_the_attribution_chain() {
                     label.confidence,
                     label.is_overlapping
                 );
-                attributed.push((label.side, label.cluster_key.clone()));
+                attributed.extend(label.pieces.iter().map(|p| (label.side, p.cluster_key.clone())));
             }
             None => println!(
                 "line {:>3}  {:>6}-{:<6} ms  no audio label (UIA fallback)",
@@ -132,7 +139,7 @@ fn replays_a_wav_pair_through_the_attribution_chain() {
     println!(
         "summary: {} lines, {} attributed; near clusters={:?} far clusters={:?}",
         lines.len(),
-        attributed.len(),
+        lines.iter().filter(|line| line.label.is_some()).count(),
         near_clusters,
         far_clusters
     );
@@ -179,8 +186,8 @@ fn scores_a_synthetic_meeting_against_ground_truth() {
     let near = read_mono_wav(&dir.join("near.wav"));
     let far = read_mono_wav(&dir.join("far.wav"));
 
-    let lines = run_chain(&near, &far);
-    let m = metrics(&lines, &truth);
+    let replay = run_chain(&near, &far);
+    let m = metrics(&replay, &truth);
 
     // EER per side: the two conditions (clean mic vs lossy loopback) differ,
     // and a speaker only ever appears on one side.
@@ -220,6 +227,8 @@ fn scores_a_synthetic_meeting_against_ground_truth() {
         None => println!("EER (far):  n/a (needs >= 2 speakers with repeated turns)"),
     }
     println!("profile misnaming rate: n/a (voice profiles arrive in task 6.5)");
+    println!("G1 {}", if m.passes_g1() { "PASS" } else { "FAIL" });
+    assert!(m.passes_g1(), "G1 requires cluster-count error <= 1 and accuracy >= 85%");
 }
 
 /// Metric bundle shared by the 5.3 scorer and the 5.5 fitting harness.
@@ -262,7 +271,8 @@ impl Metrics {
     }
 }
 
-fn metrics(lines: &[AttributedLine], truth: &GroundTruth) -> Metrics {
+fn metrics(replay: &Replay, truth: &GroundTruth) -> Metrics {
+    let lines = &replay.lines;
     let attributed = lines.iter().filter(|l| l.label.is_some()).count();
     let reference = reference_speakers(lines, truth);
     let (correct, referenced) = score_lines(lines, &reference);
@@ -270,9 +280,9 @@ fn metrics(lines: &[AttributedLine], truth: &GroundTruth) -> Metrics {
         lines: lines.len(),
         attributed,
         near_true: truth.near_speakers.len(),
-        near_detected: distinct_clusters(lines, Side::Near),
+        near_detected: replay.near_clusters,
         far_true: truth.far_speakers.len(),
-        far_detected: distinct_clusters(lines, Side::Far),
+        far_detected: replay.far_clusters,
         correct,
         referenced,
     }
@@ -306,8 +316,8 @@ fn fits_attribution_thresholds_on_the_validation_set() {
     // admits more lines (higher coverage), raising it drops lines whose
     // winning share falls below. Sweep across and just below the default.
     const SIDE_MIN: [f64; 3] = [0.40, 0.50, 0.60];
-    const ASSIGN: [f32; 2] = [0.50, 0.55];
-    const MERGE: [f32; 3] = [0.40, 0.45, 0.50];
+    const ASSIGN: [f32; 2] = [0.60, 0.65];
+    const MERGE: [f32; 3] = [0.68, 0.72, 0.76];
 
     println!("=== listen speaker attribution: 5.5 threshold fit ===");
     println!("dir: {}", dir.display());
@@ -316,12 +326,12 @@ fn fits_attribution_thresholds_on_the_validation_set() {
     for &side_min in &SIDE_MIN {
         for &assign in &ASSIGN {
             for &merge in &MERGE {
-                let mut config = IdentityConfig::new(SOFT_CAP);
+                let mut config = IdentityConfig::new(FAR_SOFT_CAP);
                 config.side_share_min = side_min;
-                config.cluster.assign = assign;
+                config.cluster.join = assign;
                 config.cluster.merge = merge;
-                let lines = run_chain_with(&near, &far, config);
-                let m = metrics(&lines, &truth);
+                let replay = run_chain_with(&near, &far, config);
+                let m = metrics(&replay, &truth);
                 println!(
                     "  {:.2}    {:.2}   {:.2}  | {:>5} {:>6} {:>4.0}% {:>11} {:>6} {:>5} {:>6.1}%{}",
                     side_min,
@@ -374,7 +384,7 @@ fn diagnoses_line_shares_on_the_validation_set() {
     };
     let near = read_mono_wav(&dir.join("near.wav"));
     let far = read_mono_wav(&dir.join("far.wav"));
-    let lines = run_chain(&near, &far);
+    let lines = run_chain(&near, &far).lines;
 
     println!("=== 5.5 line-share diagnostic (default config) ===");
     println!("  idx   span_ms      near  far   label");
@@ -402,13 +412,13 @@ fn share_str(share: Option<f64>) -> String {
 /// Runs the replay chain over a padded copy of the two sides and returns every
 /// closed non-boundary line with its label. Shared by 5.1 (inspection) and 5.3
 /// (scoring).
-fn run_chain(near: &[f32], far: &[f32]) -> Vec<AttributedLine> {
-    run_chain_with(near, far, IdentityConfig::new(SOFT_CAP))
+fn run_chain(near: &[f32], far: &[f32]) -> Replay {
+    run_chain_with(near, far, IdentityConfig::new(FAR_SOFT_CAP))
 }
 
 /// Same chain with an explicit engine configuration, so the fitting harness
 /// (5.5) can sweep thresholds/soft caps without touching production defaults.
-fn run_chain_with(near: &[f32], far: &[f32], config: IdentityConfig) -> Vec<AttributedLine> {
+fn run_chain_with(near: &[f32], far: &[f32], config: IdentityConfig) -> Replay {
     let len = near.len().max(far.len()) + ms_to_sample(TAIL_PAD_MS) as usize;
     let mut near = near.to_vec();
     let mut far = far.to_vec();
@@ -488,8 +498,18 @@ fn run_chain_with(near: &[f32], far: &[f32], config: IdentityConfig) -> Vec<Attr
     }
 
     drop(tap_tx);
-    identity.finish();
-    out
+    let result = identity.finish().expect("replay worker must finish");
+    for line in &mut out {
+        // Score the dominant final piece after candidate confirmation, short
+        // line adoption, and the stop-time merge have resolved earlier keys.
+        let side = dominant_side(line.near_share.unwrap_or(0.0), line.far_share.unwrap_or(0.0));
+        line.label = side.and_then(|s| result.line(s, line.start_ms, line.end_ms));
+    }
+    Replay {
+        lines: out,
+        near_clusters: result.side(Side::Near).alive_count(),
+        far_clusters: result.side(Side::Far).alive_count(),
+    }
 }
 
 /// Relays one committed line to the engine and records its label (`None` = no
@@ -530,17 +550,6 @@ fn push_line(
     });
 }
 
-/// Distinct cluster keys the engine produced for one side.
-fn distinct_clusters(lines: &[AttributedLine], side: Side) -> usize {
-    lines
-        .iter()
-        .filter_map(|l| l.label.as_ref())
-        .filter(|l| l.side == side)
-        .map(|l| l.cluster_key.as_str())
-        .collect::<BTreeSet<_>>()
-        .len()
-}
-
 fn side_name(side: Side) -> &'static str {
     match side {
         Side::Near => "near",
@@ -560,21 +569,22 @@ fn overlap_ms(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> u64 {
     a_end.min(b_end).saturating_sub(a_start.max(b_start))
 }
 
-/// True speaker for each line: the same-side utterance with the most temporal
-/// overlap. `None` when the line's side has no overlapping utterance (padding
+/// Reference for the dominant piece: the same-side utterance with the most
+/// overlap in that piece. `None` when it has no overlapping utterance (padding
 /// or faint cross-side bleed) or the line got no label, which is left out of
 /// the accuracy denominator.
 fn reference_speakers(lines: &[AttributedLine], truth: &GroundTruth) -> Vec<Option<String>> {
     lines
         .iter()
         .map(|line| {
-            let side = line.label.as_ref().map(|l| l.side)?;
+            let label = line.label.as_ref()?;
+            let piece = dominant_piece(&label.pieces)?;
             truth
                 .utterances
                 .iter()
-                .filter(|u| u.side == side_name(side))
+                .filter(|u| u.side == side_name(label.side))
                 .filter_map(|u| {
-                    let overlap = overlap_ms(line.start_ms, line.end_ms, u.start_ms, u.end_ms);
+                    let overlap = overlap_ms(piece.start_ms, piece.end_ms, u.start_ms, u.end_ms);
                     (overlap > 0).then_some((overlap, u.speaker.clone()))
                 })
                 .max_by_key(|(overlap, _)| *overlap)

@@ -201,6 +201,16 @@ impl ListenServer {
             .map_err(|e| McpError::internal_error(format!("failed to open listen.db: {e}"), None))?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|e| McpError::internal_error(format!("set busy timeout failed: {e}"), None))?;
+        // The standalone server can open an older app's database before migration.
+        let has_view: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='resolved_listen_segments')",
+            [], |row| row.get(0),
+        ).map_err(query_err)?;
+        if !has_view {
+            conn.execute_batch("CREATE TEMP VIEW resolved_listen_segments AS
+                SELECT s.*, p.name AS speaker_name, s.speaker_label AS legacy_label
+                FROM segments s LEFT JOIN speakers p ON p.id=s.speaker_id").map_err(query_err)?;
+        }
         Ok(conn)
     }
 
@@ -264,11 +274,7 @@ impl ListenServer {
                     .prepare(
                         // Fall back to the segment's inline label when no
                         // identified speaker row exists, then to Unknown.
-                        "SELECT DISTINCT COALESCE(sp.name, seg.speaker_label, 'Unknown Speaker') AS name \
-                         FROM segments seg \
-                         LEFT JOIN speakers sp ON sp.id = seg.speaker_id \
-                         WHERE seg.meeting_id = ?1 \
-                         ORDER BY name COLLATE NOCASE",
+                        ATTENDEES_SQL,
                     )
                     .map_err(query_err)?;
                 let names = stmt
@@ -344,7 +350,10 @@ impl ListenServer {
             "SELECT m.id, m.title, m.mode, m.started_at, m.ended_at, \
              (SELECT COUNT(*) FROM segments s WHERE s.meeting_id = m.id) AS segment_count, \
              (m.enhanced_summary IS NOT NULL AND m.enhanced_summary NOT IN ('', '[]')) \
-               AS has_summary \
+               AS has_summary, \
+             (SELECT json_group_array(name) FROM (SELECT DISTINCT \
+                COALESCE(s.speaker_name, s.legacy_label, 'Unknown Speaker') AS name \
+                FROM resolved_listen_segments s WHERE s.meeting_id=m.id ORDER BY name COLLATE NOCASE)) \
              FROM meetings m WHERE {} \
              ORDER BY m.started_at DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}",
             clauses.join(" AND "),
@@ -433,9 +442,10 @@ impl ListenServer {
                 .prepare(
                     "SELECT m.id, m.title, m.mode, m.started_at, m.ended_at, \
                      s.start_ms, \
-                     snippet(segments_fts, 0, '[', ']', '…', 24) \
+                     snippet(segments_fts, 0, '[', ']', '…', 24), \
+                     COALESCE(s.legacy_label, s.speaker_name, 'Unknown Speaker') \
                      FROM segments_fts f \
-                     JOIN segments s ON s.id = f.rowid \
+                     JOIN resolved_listen_segments s ON s.id = f.rowid \
                      JOIN meetings m ON m.id = s.meeting_id \
                      WHERE segments_fts MATCH ?1 AND s.meeting_id = ?2 \
                      ORDER BY s.start_ms ASC LIMIT 1",
@@ -451,6 +461,7 @@ impl ListenServer {
                         "endedAt": row.get::<_, Option<i64>>(4)?,
                         "startMs": row.get::<_, i64>(5)?,
                         "snippet": row.get::<_, String>(6)?,
+                        "speakerName": row.get::<_, String>(7)?,
                     }))
                 })
                 .map_err(query_err)?;
@@ -523,11 +534,7 @@ impl ListenServer {
         let attendees: Vec<String> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT DISTINCT COALESCE(sp.name, seg.speaker_label, 'Unknown Speaker') \
-                     FROM segments seg \
-                     LEFT JOIN speakers sp ON sp.id = seg.speaker_id \
-                     WHERE seg.meeting_id = ?1 \
-                     ORDER BY 1 COLLATE NOCASE",
+                    ATTENDEES_SQL,
                 )
                 .map_err(query_err)?;
             // Bind to a local first: a tail expression's temporaries live
@@ -643,7 +650,7 @@ impl ListenServer {
         let mut params: Vec<SqlValue> = vec![SqlValue::Integer(req.meeting_id)];
         if let Some(speaker) = req.speaker_name.as_deref() {
             clauses.push(format!(
-                "COALESCE(s.speaker_label, sp.name, 'Unknown Speaker') LIKE ?{} ESCAPE '\\'",
+                "COALESCE(s.legacy_label, s.speaker_name, 'Unknown Speaker') LIKE ?{} ESCAPE '\\'",
                 params.len() + 1
             ));
             params.push(SqlValue::Text(like_pattern(speaker)));
@@ -664,10 +671,9 @@ impl ListenServer {
         }
 
         let sql = format!(
-            "SELECT COALESCE(s.speaker_label, sp.name, 'Unknown Speaker') AS speaker, \
+            "SELECT COALESCE(s.legacy_label, s.speaker_name, 'Unknown Speaker') AS speaker, \
              s.start_ms, s.end_ms, s.text, s.chapter_title \
-             FROM segments s \
-             LEFT JOIN speakers sp ON sp.id = s.speaker_id \
+             FROM resolved_listen_segments s \
              WHERE {} \
              ORDER BY s.start_ms ASC LIMIT {}",
             clauses.join(" AND "),
@@ -891,26 +897,29 @@ fn meeting_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
         "endedAt": row.get::<_, Option<i64>>(4)?,
         "segmentCount": row.get::<_, i64>(5)?,
         "hasSummary": row.get::<_, i64>(6)? != 0,
+        "attendees": serde_json::from_str::<Vec<String>>(&row.get::<_, String>(7)?)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e)))?,
     }))
 }
 
+const ATTENDEES_SQL: &str = "SELECT DISTINCT COALESCE(speaker_name, legacy_label, 'Unknown Speaker')
+    FROM resolved_listen_segments WHERE meeting_id=?1 ORDER BY 1 COLLATE NOCASE";
+
 /// Segments of the meeting in progress: its whole current timeline, capped.
 const SQL_ACTIVE_SEGMENTS: &str = "SELECT s.start_ms, s.end_ms, \
-     COALESCE(s.speaker_label, sp.name, 'Unknown Speaker') AS speaker, \
+     COALESCE(s.legacy_label, s.speaker_name, 'Unknown Speaker') AS speaker, \
      s.is_overlapping, s.text \
-     FROM segments s \
-     LEFT JOIN speakers sp ON sp.id = s.speaker_id \
+     FROM resolved_listen_segments s \
      WHERE s.meeting_id = ?1 \
      ORDER BY s.start_ms ASC \
      LIMIT ?2";
 
 /// Recent segments of completed Meetings inside the requested time window.
 const SQL_RECENT_SEGMENTS: &str = "SELECT s.start_ms, s.end_ms, \
-     COALESCE(s.speaker_label, sp.name, 'Unknown Speaker') AS speaker, \
+     COALESCE(s.legacy_label, s.speaker_name, 'Unknown Speaker') AS speaker, \
      s.is_overlapping, s.text \
-     FROM segments s \
+     FROM resolved_listen_segments s \
      JOIN meetings m ON m.id = s.meeting_id AND m.mode = 'meeting' \
-     LEFT JOIN speakers sp ON sp.id = s.speaker_id \
      WHERE s.start_ms >= ?1 \
      ORDER BY s.start_ms ASC \
      LIMIT ?2";
@@ -1066,6 +1075,8 @@ mod tests {
         let path = temp_db_path(tag);
         let conn = Connection::open(&path).expect("create temp db");
         conn.execute_batch(SCHEMA_SQL).expect("apply schema");
+        conn.execute_batch(include_str!("../../handy_core/src-tauri/src/listen/speaker_clusters.sql"))
+            .expect("apply speaker migration");
         seed(&conn);
         path
     }
@@ -1714,6 +1725,88 @@ mod tests {
             }))
             .expect_err("unknown meeting must fail");
         assert!(format!("{err}").contains("meeting 42 not found"));
+    }
+
+    #[test]
+    fn voice_clusters_resolve_to_names_in_every_reader() {
+        let now = now_ms();
+        let (done_at, live_at) = (now - 3_500_000, now - 500_000);
+        let path = seeded_db("voice-clusters", |conn| {
+            let done = insert_meeting_titled(conn, "meeting", "Standup", now - 3_600_000, Some(now - 1_800_000));
+            let live = insert_meeting_titled(conn, "meeting", "Live", now - 600_000, None);
+            let ada = speaker_id(conn, "Ada");
+            let kevin = speaker_id(conn, "Kevin");
+            // s0 is bound to a person, s1 is anonymous and s2 was merged into s1.
+            for (meeting, key, index, person, merged_into) in [
+                (done, "s0", 1, Some(ada), None),
+                (done, "s1", 2, None, None),
+                (done, "s2", 3, None, Some("s1")),
+                (live, "s0", 1, None, None),
+            ] {
+                conn.execute(
+                    "INSERT INTO meeting_speakers \
+                     (meeting_id, cluster_key, side, display_index, speaker_id, name_source, merged_into) \
+                     VALUES (?1, ?2, 'far', ?3, ?4, ?5, ?6)",
+                    rusqlite::params![meeting, key, index, person, person.map(|_| "manual"), merged_into],
+                )
+                .expect("insert cluster");
+            }
+            // Rows as the app writes them: clustered rows carry the key (plus the person or the
+            // "Speaker N" label); UIA-named and self rows stay unclustered.
+            for (meeting, at, text, person, label, key) in [
+                (done, done_at, "budget review", Some(ada), None, Some("s0")),
+                (done, done_at + 10_000, "shipping plan", None, Some("Speaker 2"), Some("s1")),
+                (done, done_at + 20_000, "more shipping", None, Some("Speaker 2"), Some("s1")),
+                (done, done_at + 30_000, "uia named line", None, Some("Bob"), None),
+                (done, done_at + 40_000, "my own line", Some(kevin), None, None),
+                (live, live_at, "live words", None, Some("Speaker 1"), Some("s0")),
+            ] {
+                conn.execute(
+                    "INSERT INTO segments \
+                     (meeting_id, speaker_id, speaker_label, cluster_key, start_ms, end_ms, text, is_overlapping) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                    rusqlite::params![meeting, person, label, key, at, at + 1_000, text],
+                )
+                .expect("insert segment");
+            }
+        });
+        let server = ListenServer::new(path.clone());
+        let segment_request = |speaker_name: Option<&str>| TranscriptSegmentRequest {
+            meeting_id: 1, speaker_name: speaker_name.map(String::from), time_range: None, keyword: None,
+        };
+
+        let all = segments_json(&server, segment_request(None));
+        let names: Vec<_> = all["segments"].as_array().expect("segments array").iter()
+            .map(|s| s["speakerName"].as_str().expect("speaker name").to_owned()).collect();
+        assert_eq!(names, ["Ada", "Speaker 2", "Speaker 2", "Bob", "Kevin"]);
+        // The speaker filter matches the resolved cluster name as well.
+        for (filter, expected) in [("speaker 2", 2), ("ada", 1)] {
+            let value = segments_json(&server, segment_request(Some(filter)));
+            assert_eq!(value["segments"].as_array().expect("segments array").len(), expected, "{filter}");
+        }
+
+        let attendees = serde_json::json!(["Ada", "Bob", "Kevin", "Speaker 2"]);
+        assert_eq!(overview_json(&server, 1)["attendees"], attendees);
+        let listed = list_json(&server, ListMeetingsRequest {
+            start_date: None, end_date: None, status: None, mode: None,
+            folder_id: None, limit: None, offset: None,
+        });
+        assert_eq!(listed["meetings"][0]["attendees"], serde_json::json!(["Speaker 1"]));
+        assert_eq!(listed["meetings"][1]["attendees"], attendees);
+
+        let found = search_json(&server, SearchMeetingsRequest { query: "shipping".into(), scope: None, limit: None });
+        assert_eq!(found["results"][0]["speakerName"], serde_json::json!("Speaker 2"));
+
+        // The meeting in progress reads through the same resolved view.
+        assert_eq!(transcript_json(&server, Some(10))["segments"][0]["speaker"], serde_json::json!("Speaker 1"));
+        assert_eq!(participants_json(&server)["participants"], serde_json::json!(["Speaker 1"]));
+
+        // Voice material never reaches the database the MCP server reads.
+        let conn = Connection::open(&path).expect("reopen temp db");
+        let columns: Vec<String> = conn.prepare("PRAGMA table_info(meeting_speakers)").expect("table_info")
+            .query_map([], |row| row.get::<_, String>(1)).expect("columns")
+            .collect::<Result<_, _>>().expect("column names");
+        assert!(columns.iter().all(|c| !c.contains("embed") && !c.contains("centroid")), "{columns:?}");
     }
 }
 
