@@ -933,7 +933,17 @@
       "deleteConfirmAction": "Delete",
       "cancel": "Cancel",
       "back": "Back",
-      "noSegments": "No transcript in this session."
+      "noSegments": "No transcript in this session.",
+      "speakers": {
+        "title": "Speakers",
+        "hint": "Name a speaker to link them to a person; the name then shows in every meeting with that person.",
+        "rename": "Rename speaker",
+        "merge": "Merge into another speaker",
+        "mergeLabel": "Merge into",
+        "mergeBody": "All lines by {{name}} move to the chosen speaker. This cannot be undone.",
+        "mergeAction": "Merge",
+        "error": "Could not update the speaker"
+      }
     },
     "speakers": {
       "empty": "No speakers yet. Names captured from meetings appear here automatically.",
@@ -997,6 +1007,16 @@
       "auto_detect_meetings": {
         "title": "Detect meetings automatically",
         "description": "When enabled, Listen watches for supported conferencing apps and offers to start or stop transcription via the status overlay. Turning this off stops all meeting prompts without affecting the Meeting picker filter."
+      },
+      "speaker_attribution": {
+        "group": "Speaker identification",
+        "title": "Tell speakers apart by voice",
+        "description": "Off: use names from the meeting app only. Log only: analyze voices without changing labels. On: label remote speakers in new meetings by voice (Speaker 1, Speaker 2, …); you can rename them afterwards.",
+        "options": {
+          "off": "Off",
+          "shadow": "Log only",
+          "on": "On"
+        }
       },
       "about": {
         "version": {

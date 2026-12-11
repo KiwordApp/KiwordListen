@@ -33,6 +33,7 @@ import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
 import { ListenApp } from "@listen/ui/ListenApp";
 import { KiwordAboutSettings } from "@listen/features/settings/KiwordAboutSettings";
 import { MeetingDetectionSettings } from "@listen/features/settings/MeetingDetectionSettings";
+import { SpeakerAttributionSettings } from "@listen/features/settings/SpeakerAttributionSettings";
 
 type OnboardingStep = "accessibility" | "model" | "done";
 
@@ -60,6 +61,7 @@ const renderSettingsContent = (
       <div className="mx-auto w-full max-w-3xl space-y-6">
         <SECTIONS_CONFIG.general.component />
         <MeetingDetectionSettings />
+        <SpeakerAttributionSettings />
       </div>
     );
   }
