@@ -952,7 +952,8 @@
         "noCandidates": "No name on the roster fits this speaker.",
         "existing": "People you already have",
         "existingPlaceholder": "Pick a person",
-        "coverage": "mic open {{percent}}%"
+        "coverage": "mic open {{percent}}%",
+        "shared": "Shared account"
       }
     },
     "speakers": {
@@ -972,7 +973,14 @@
       "deleteConfirmBody": "Delete \"{{name}}\"? Their transcript segments will be re-attributed to the Unknown Speaker.",
       "deleteConfirmAction": "Delete",
       "cancel": "Cancel",
-      "loadError": "Failed to load speakers."
+      "loadError": "Failed to load speakers.",
+      "sharedBadge": "Shared account",
+      "markShared": "Mark as shared account",
+      "unmarkShared": "Not a shared account",
+      "selfBadge": "This is me",
+      "markSelf": "This is me",
+      "unmarkSelf": "Not me",
+      "markError": "Failed to update the speaker."
     },
     "mcp": {
       "title": "Claude Desktop",

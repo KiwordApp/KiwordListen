@@ -24,10 +24,14 @@ function SpeakerList({
   speakers,
   onRename,
   onDelete,
+  onToggleShared,
+  onToggleSelf,
 }: {
   speakers: ContactEntry[] | null;
   onRename: (speaker: ContactEntry) => void;
   onDelete: (speaker: ContactEntry) => void;
+  onToggleShared: (speaker: ContactEntry) => void;
+  onToggleSelf: (speaker: ContactEntry) => void;
 }) {
   const { t } = useTranslation();
   if (speakers === null) return null;
@@ -48,6 +52,20 @@ function SpeakerList({
               <span className="block truncate text-sm font-medium text-kw-text-primary">
                 {isUnknown ? t("listen.speakers.unknownSpeaker") : speaker.name}
               </span>
+              {(speaker.kind === "shared" || speaker.is_self) && (
+                <span className="mt-1 flex flex-wrap gap-1">
+                  {speaker.kind === "shared" && (
+                    <span className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-500">
+                      {t("listen.speakers.sharedBadge")}
+                    </span>
+                  )}
+                  {speaker.is_self && (
+                    <span className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-500">
+                      {t("listen.speakers.selfBadge")}
+                    </span>
+                  )}
+                </span>
+              )}
               {isUnknown && (
                 <span className="text-xs text-kw-text-secondary">
                   {t("listen.speakers.unknownHint")}
@@ -56,6 +74,26 @@ function SpeakerList({
             </div>
             {!isUnknown && (
               <>
+                <KiwordButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onToggleShared(speaker)}
+                  className="shrink-0"
+                >
+                  {speaker.kind === "shared"
+                    ? t("listen.speakers.unmarkShared")
+                    : t("listen.speakers.markShared")}
+                </KiwordButton>
+                <KiwordButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onToggleSelf(speaker)}
+                  className="shrink-0"
+                >
+                  {speaker.is_self
+                    ? t("listen.speakers.unmarkSelf")
+                    : t("listen.speakers.markSelf")}
+                </KiwordButton>
                 <KiwordButton
                   variant="ghost"
                   size="icon"
@@ -124,6 +162,31 @@ export function SpeakersModule() {
     void refresh();
   };
 
+  // Marking a person as a shared account (or back) stops the automatic naming
+  // from offering them as a cluster's name (D3); the backend re-emits the
+  // affected meetings so we only refresh the list here.
+  const toggleShared = async (speaker: ContactEntry) => {
+    const res = await commands.setListenPersonKind(
+      speaker.id,
+      speaker.kind === "shared" ? "person" : "shared",
+    );
+    if (res.status === "error") {
+      setError(`${t("listen.speakers.markError")} (${res.error})`);
+      return;
+    }
+    void refresh();
+  };
+
+  // Only one person can be the local user; passing null clears the mark.
+  const toggleSelf = async (speaker: ContactEntry) => {
+    const res = await commands.setListenPersonSelf(speaker.is_self ? null : speaker.id);
+    if (res.status === "error") {
+      setError(`${t("listen.speakers.markError")} (${res.error})`);
+      return;
+    }
+    void refresh();
+  };
+
   const editing = dialog !== null && dialog.kind !== "delete";
 
   return (
@@ -154,6 +217,8 @@ export function SpeakersModule() {
           speakers={speakers}
           onRename={(target) => setDialog({ kind: "rename", target, name: target.name })}
           onDelete={(target) => setDialog({ kind: "delete", target })}
+          onToggleShared={(target) => void toggleShared(target)}
+          onToggleSelf={(target) => void toggleSelf(target)}
         />
       </div>
 
