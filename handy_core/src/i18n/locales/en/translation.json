@@ -7,7 +7,8 @@
     "model": "Model",
     "quit": "Quit",
     "cancel": "Cancel",
-    "secureInputWarning": "⚠ Shortcuts blocked by Secure Input"
+    "secureInputWarning": "⚠ Shortcuts blocked by Secure Input",
+    "audioStalled": "⚠ Audio interrupted"
   },
   "sidebar": {
     "general": "General",
@@ -830,7 +831,9 @@
       "dismiss": "Dismiss",
       "micRecording": "Speaking in meeting: microphone is being recorded, click to pause",
       "micSuspended": "Microphone recording paused, click to resume",
-      "micAutoSuspended": "Meeting mute detected, microphone recording paused, click to resume"
+      "micAutoSuspended": "Meeting mute detected, microphone recording paused, click to resume",
+      "audioStalled": "Audio interrupted",
+      "audioStalledHint": "No audio is reaching transcription. It resumes by itself when audio is back; if it does not, pause and resume the session."
     },
     "app": {
       "nav": {
@@ -900,7 +903,9 @@
       "transcriptErrorTitle": "A segment could not be transcribed.",
       "transcriptErrorHint": "Recording continues; this part may be missing from the saved transcript.",
       "loopbackSilentTitle": "Can't capture this app's call audio",
-      "loopbackSilentHint": "Windows keeps call audio (such as Teams meetings) out of per-app capture, so the other participants are not transcribed. Your microphone is still transcribed."
+      "loopbackSilentHint": "Windows keeps call audio (such as Teams meetings) out of per-app capture, so the other participants are not transcribed. Your microphone is still transcribed.",
+      "audioStalledTitle": "Audio interrupted, transcription is waiting",
+      "audioStalledHint": "No audio has reached transcription for a few seconds, for example because a headset disconnected or the output device changed. It resumes by itself once audio is back; if it does not, pause and resume the session."
     },
     "record": {
       "tabs": {

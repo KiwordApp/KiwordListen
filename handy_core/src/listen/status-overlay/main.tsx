@@ -59,6 +59,13 @@ interface StreamCaptionEventMirror {
   is_final: boolean;
 }
 
+// Mirrors managers::transcription::StreamStallEvent (bindings.ts). True while
+// no audio reaches the live stream worker; the backend repeats it on every
+// further timeout and sends false once audio resumes or the stream ends.
+interface StreamStallEventMirror {
+  stalled: boolean;
+}
+
 // Mirrors listen::session::ListenSpeakerActiveEvent (bindings.ts). The
 // streaming caption worker never carries speaker names, so the overlay
 // tracks the live talker separately and stamps caption lines on arrival.
@@ -203,6 +210,9 @@ const StatusOverlay: React.FC = () => {
   const [expanded, setExpanded] = useState(false);
   const [segments, setSegments] = useState<ListenTranscriptEventMirror[]>([]);
   const [captions, setCaptions] = useState<StreamCaptionEventMirror[]>([]);
+  // The live stream lost its audio feed (e.g. a headset disconnected): the
+  // pill turns amber and says so until audio resumes.
+  const [audioStalled, setAudioStalled] = useState(false);
   // Live talker label (ListenSpeakerActiveEvent): used to stamp incoming
   // caption lines, which arrive speaker-less. Not shown in the pill — long
   // names overflow the compact overlay.
@@ -231,6 +241,7 @@ const StatusOverlay: React.FC = () => {
     // deliberately do NOT call the expanded command here (design D3).
     if (payload.state === "idle" || payload.state === "done") {
       setWarning(null);
+      setAudioStalled(false);
       setElapsed(0);
       setMode(null);
       setMicGate(null);
@@ -293,6 +304,11 @@ const StatusOverlay: React.FC = () => {
           auto: event.payload.auto_suspended,
         });
       },
+    );
+    // Audio feed lost / restored (StreamStallEvent).
+    const unlistenStall = listen<StreamStallEventMirror>(
+      "stream-stall-event",
+      (event) => setAudioStalled(event.payload.stalled),
     );
     // Live transcript segments; already broadcast to every webview by the
     // session collector, so this is a plain subscription (design D4).
@@ -406,6 +422,7 @@ const StatusOverlay: React.FC = () => {
       unlistenSilent.then((dispose) => dispose());
       unlistenSpeaker.then((dispose) => dispose());
       unlistenMicGate.then((dispose) => dispose());
+      unlistenStall.then((dispose) => dispose());
       unlistenTranscript.then((dispose) => dispose());
       unlistenCaptions.then((dispose) => dispose());
       unlistenDetected.then((dispose) => dispose());
@@ -627,11 +644,23 @@ const StatusOverlay: React.FC = () => {
           type="button"
           className="pill-action"
           aria-label={expandLabel}
-          title={expandLabel}
+          title={
+            audioStalled
+              ? t("listen.statusOverlay.audioStalledHint")
+              : expandLabel
+          }
           onClick={handlePillClick}
         >
-          <span className={`status-dot ${state}`} />
-          <span className="status-label">{warning ? t(warning) : label}</span>
+          <span
+            className={`status-dot ${state}${audioStalled ? " stalled" : ""}`}
+          />
+          <span className="status-label">
+            {audioStalled
+              ? t("listen.statusOverlay.audioStalled")
+              : warning
+                ? t(warning)
+                : label}
+          </span>
           {state !== "finalizing" && (
             <span className="status-time">{formatElapsed(elapsed)}</span>
           )}

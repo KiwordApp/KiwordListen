@@ -47,10 +47,12 @@ const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// A single `stream.feed` slower than this gets its own diagnostics line.
 const STREAM_SLOW_FEED_THRESHOLD: Duration = Duration::from_millis(300);
 const STREAM_FINALIZE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
-/// No audio fed to the worker for this long means the capture tracks died
-/// silently (e.g. an invalidated audio device): neither track delivers chunks
-/// any more — silence alone still produces zero-sample chunks. End the stream
-/// instead of idling forever while the session looks alive but never emits.
+/// No audio fed to the worker for this long means the capture tracks went
+/// quiet (e.g. an invalidated audio device): neither track delivers chunks
+/// any more — silence alone still produces zero-sample chunks. The worker
+/// keeps the stream open and tells the UI (`StreamStallEvent`): capture can
+/// recover on its own (loopback retarget, mic reopen) and nothing restarts a
+/// stream that has ended.
 const STREAM_FEED_STARVATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Trailing silence that closes one segmented-dictation segment. Kept in
 /// step with Listen's ENDPOINT_SILENCE_MS so the standalone dictation path and the
@@ -214,6 +216,49 @@ pub struct StreamPhaseEvent {
     /// Present only when `phase` is `Working`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<StreamWorkKind>,
+}
+
+/// Emitted while the live stream's audio feed is quiet. `true` means no audio
+/// has reached the stream worker for a while; it repeats on every further
+/// timeout so a webview that mounts mid-stall catches up. `false` follows once
+/// audio flows again or the stream ends.
+#[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
+pub struct StreamStallEvent {
+    pub stalled: bool,
+}
+
+/// Tracks whether the stream worker's audio feed has gone quiet, so a stall is
+/// logged once per episode instead of on every timeout.
+struct FeedWatch {
+    last_audio: Instant,
+    stalled: bool,
+}
+
+impl FeedWatch {
+    fn new() -> Self {
+        Self {
+            last_audio: Instant::now(),
+            stalled: false,
+        }
+    }
+
+    /// A starvation timeout elapsed with no audio. True only for the first
+    /// timeout of a stall.
+    fn timed_out(&mut self) -> bool {
+        !std::mem::replace(&mut self.stalled, true)
+    }
+
+    /// Audio arrived. Returns how long the feed was quiet when this ends a
+    /// stall, `None` when there was no stall to end.
+    fn fed(&mut self) -> Option<Duration> {
+        let quiet = self.last_audio.elapsed();
+        self.last_audio = Instant::now();
+        std::mem::replace(&mut self.stalled, false).then_some(quiet)
+    }
+
+    fn is_stalled(&self) -> bool {
+        self.stalled
+    }
 }
 
 /// Commands sent to the streaming worker thread. Audio frames and the finalize
@@ -1487,22 +1532,32 @@ impl TranscriptionManager {
             .emit(&self.app_handle);
 
             let mut perf = StreamPerf::new(worker_started);
+            let mut feed_watch = FeedWatch::new();
             loop {
-                // Bound the idle wait: a session that feeds no audio for this
-                // long has lost its capture tracks, so end the stream (the
-                // router close below also unblocks a later finalize handshake).
+                // A session that feeds no audio for this long has lost its
+                // capture tracks. Keep the stream open: capture can recover by
+                // itself, and nothing restarts a stream that has ended. Tell
+                // the UI instead, again on every further timeout.
                 let cmd = match rx.recv_timeout(STREAM_FEED_STARVATION_TIMEOUT) {
                     Ok(cmd) => cmd,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        error!(
-                            "stream worker received no audio for {STREAM_FEED_STARVATION_TIMEOUT:?}; \
-                             capture looks dead, ending the live stream"
-                        );
-                        exit_reason = "starvation timeout";
-                        break;
+                        if feed_watch.timed_out() {
+                            warn!(
+                                "stream worker received no audio for {STREAM_FEED_STARVATION_TIMEOUT:?}; \
+                                 capture looks interrupted, keeping the stream open until it resumes"
+                            );
+                        }
+                        self.announce_stall(true);
+                        continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                if matches!(cmd, StreamCmd::Feed(_)) {
+                    if let Some(quiet) = feed_watch.fed() {
+                        info!("stream worker audio resumed after {quiet:.1?} without audio");
+                        self.announce_stall(false);
+                    }
+                }
                 match cmd {
                     StreamCmd::Feed(pcm) => {
                         self.touch_activity();
@@ -1634,6 +1689,11 @@ impl TranscriptionManager {
                 }
             }
 
+            // Leaving mid-stall (pause, stop, cancel): clear the UI notice.
+            if feed_watch.is_stalled() {
+                self.announce_stall(false);
+            }
+
             true
         };
         // `stream` + the `&mut engine` borrow are released here.
@@ -1652,7 +1712,7 @@ impl TranscriptionManager {
 
         // Close the route before releasing the engine. After a Finalize or
         // Cancel this is a no-op (the channel is already taken/cleared); after
-        // a starvation exit it marks the route closed so `finalize_stream`
+        // a disconnect exit it marks the route closed so `finalize_stream`
         // returns `Ok(None)` immediately instead of waiting out its reply
         // timeout on a worker that is already gone.
         self.router.clear();
@@ -1832,6 +1892,13 @@ impl TranscriptionManager {
             kind: Some(kind),
         }
         .emit(&self.app_handle);
+    }
+
+    /// Tells every sink that the live stream lost (`true`) or regained its audio
+    /// feed: the UIs through `StreamStallEvent`, and the tray icon.
+    fn announce_stall(&self, stalled: bool) {
+        let _ = StreamStallEvent { stalled }.emit(&self.app_handle);
+        crate::tray::set_audio_stalled(&self.app_handle, stalled);
     }
 
     fn emit_stream_text(&self, committed: &str, tentative: &str) {
@@ -2933,6 +3000,26 @@ mod tests {
 
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()
+    }
+
+    #[test]
+    fn feed_watch_reports_each_stall_once_and_how_long_it_lasted() {
+        let mut watch = FeedWatch::new();
+        assert!(!watch.is_stalled());
+        assert!(watch.fed().is_none(), "audio without a stall ends nothing");
+
+        assert!(watch.timed_out(), "the first timeout starts the stall");
+        assert!(watch.is_stalled());
+        assert!(
+            !watch.timed_out(),
+            "later timeouts belong to the same stall"
+        );
+
+        assert!(watch.fed().is_some(), "audio ends the stall");
+        assert!(!watch.is_stalled());
+        assert!(watch.fed().is_none(), "a stall ends only once");
+
+        assert!(watch.timed_out(), "a new stall is reported again");
     }
 
     #[test]
