@@ -1080,6 +1080,30 @@ async deleteListenSpeaker(speakerId: number) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Mark a person as a shared account or back to a real person (D3). The
+ * automatic naming stops offering a shared account as a cluster's name.
+ */
+async setListenPersonKind(personId: number, kind: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_listen_person_kind", { personId, kind }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Mark a person as the local user; `None` clears the mark (D3). Setting a new
+ * one clears the previous one in the same transaction.
+ */
+async setListenPersonSelf(personId: number | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_listen_person_self", { personId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async readListenSkillPrompt(id: string, version: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("read_listen_skill_prompt", { id, version }) };
@@ -1612,9 +1636,10 @@ export type Clients = { codex_cli: boolean; codex_desktop: boolean; claude_deskt
 claude_code: boolean }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 /**
- * One directory entry as seen by the UI.
+ * One directory entry as seen by the UI. `kind` is 'person' or 'shared' (a
+ * meeting-room account behind several people); `is_self` marks the local user.
  */
-export type ContactEntry = { id: number; name: string }
+export type ContactEntry = { id: number; name: string; kind: string; is_self: boolean }
 export type CustomSkill = { id: string; description: string; body: string }
 export type CustomSounds = { start: boolean; stop: boolean }
 export type EngineType = 
@@ -1907,7 +1932,11 @@ coverage: number;
 /**
  * The person this name already belongs to (by name or alias), if any.
  */
-speaker_id: number | null }
+speaker_id: number | null; 
+/**
+ * True when the name is a shared account (a room device or dial-in line).
+ */
+shared: boolean }
 /**
  * One stored segment as rendered in the detail view: display name resolved
  * through the speakers table. `speaker_label` only carries historical

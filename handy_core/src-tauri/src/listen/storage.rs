@@ -179,6 +179,16 @@ pub struct MeetingDetail {
     pub segments: Vec<StoredSegment>,
 }
 
+/// One row of the people directory: the id, the current display name, and the two
+/// account markers the Speakers page toggles (`kind`, `is_self`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersonSummary {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub is_self: bool,
+}
+
 pub struct StorageManager {
     conn: Mutex<Connection>,
     #[allow(dead_code)] // consumed by the speaker resolver (task 5.x)
@@ -228,10 +238,10 @@ impl StorageManager {
             return Ok(id);
         }
         conn.execute(
-            "INSERT INTO speakers (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+            "INSERT INTO people (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
             [name],
         )?;
-        conn.query_row("SELECT id FROM speakers WHERE name = ?1", [name], |row| {
+        conn.query_row("SELECT id FROM people WHERE name = ?1", [name], |row| {
             row.get(0)
         })
         .context("fetch speaker id")
@@ -518,12 +528,21 @@ impl StorageManager {
         Ok(())
     }
 
-    /// All speaker rows (including Unknown Speaker); the directory UI
+    /// All people rows (including Unknown Speaker); the directory UI
     /// disables rename/delete for the Unknown row (FR-12).
-    pub fn list_speakers(&self) -> Result<Vec<(i64, String)>> {
+    pub fn list_speakers(&self) -> Result<Vec<PersonSummary>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT id, name FROM speakers ORDER BY name COLLATE NOCASE")?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, is_self FROM people ORDER BY name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PersonSummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                is_self: row.get(3)?,
+            })
+        })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -538,7 +557,7 @@ impl StorageManager {
         );
         self.transaction(|tx| {
             anyhow::ensure!(!name.trim().is_empty(), "choose a person's name");
-            if let Some(other) = tx.query_row("SELECT id FROM speakers WHERE name=?1 AND id<>?2",
+            if let Some(other) = tx.query_row("SELECT id FROM people WHERE name=?1 AND id<>?2",
                 rusqlite::params![name, id], |r| r.get::<_, i64>(0)).optional()? {
                 anyhow::bail!("name already belongs to speaker {other}; merge the two people instead");
             }
@@ -547,9 +566,9 @@ impl StorageManager {
                 anyhow::bail!("name is already an alias of speaker {other}; merge the two people instead");
             }
             let old: String = tx
-                .query_row("SELECT name FROM speakers WHERE id=?1", [id], |r| r.get(0))
+                .query_row("SELECT name FROM people WHERE id=?1", [id], |r| r.get(0))
                 .with_context(|| format!("speaker {id} not found"))?;
-            tx.execute("UPDATE speakers SET name=?1 WHERE id=?2", rusqlite::params![name, id])?;
+            tx.execute("UPDATE people SET name=?1 WHERE id=?2", rusqlite::params![name, id])?;
             // The new name may have been one of this person's aliases; it is the name now.
             tx.execute("DELETE FROM speaker_aliases WHERE speaker_id=?1 AND alias=?2", rusqlite::params![id, name])?;
             // The old name stays resolvable: a later meeting that shows it lands on the same person.
@@ -579,9 +598,50 @@ impl StorageManager {
             "UPDATE segments SET speaker_id = ?1 WHERE speaker_id = ?2",
             rusqlite::params![self.unknown_speaker_id, id],
         )?;
-        tx.execute("DELETE FROM speakers WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM people WHERE id = ?1", [id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Mark a person as a real person or a shared account (D3): a meeting-room
+    /// device or dial-in line whose mic is open behind several people. The
+    /// Unknown Speaker stays a plain person because P4 semantics depend on it.
+    pub fn set_person_kind(&self, id: i64, kind: &str) -> Result<()> {
+        anyhow::ensure!(
+            id != self.unknown_speaker_id,
+            "cannot change the Unknown Speaker's kind"
+        );
+        anyhow::ensure!(
+            matches!(kind, "person" | "shared"),
+            "kind must be 'person' or 'shared'"
+        );
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE people SET kind = ?1 WHERE id = ?2",
+            rusqlite::params![kind, id],
+        )?;
+        anyhow::ensure!(changed == 1, "person {id} not found");
+        Ok(())
+    }
+
+    /// Mark one person as the local user (`is_self = 1`) or clear it with
+    /// `None` (D3). The clear and the set share one transaction so the partial
+    /// unique index never sees two self rows at once.
+    pub fn set_person_self(&self, id: Option<i64>) -> Result<()> {
+        if let Some(id) = id {
+            anyhow::ensure!(
+                id != self.unknown_speaker_id,
+                "the Unknown Speaker cannot be the local user"
+            );
+        }
+        self.transaction(|tx| {
+            tx.execute("UPDATE people SET is_self = 0 WHERE is_self = 1", [])?;
+            if let Some(id) = id {
+                let changed = tx.execute("UPDATE people SET is_self = 1 WHERE id = ?1", [id])?;
+                anyhow::ensure!(changed == 1, "person {id} not found");
+            }
+            Ok(())
+        })
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
@@ -638,16 +698,18 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("speaker_clusters.sql")),
         // v3 -> v4: automatic naming evidence, aliases, more binding sources.
         M::up(include_str!("speaker_naming.sql")),
+        // v4 -> v5: speakers renamed to people, plus kind and is_self (see people_table.sql).
+        M::up(include_str!("people_table.sql")),
     ])
 }
 
 fn ensure_unknown_speaker(conn: &Connection) -> Result<i64> {
     conn.execute(
-        "INSERT INTO speakers (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+        "INSERT INTO people (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
         [UNKNOWN_SPEAKER],
     )?;
     conn.query_row(
-        "SELECT id FROM speakers WHERE name = ?1",
+        "SELECT id FROM people WHERE name = ?1",
         [UNKNOWN_SPEAKER],
         |row| row.get(0),
     )
@@ -691,7 +753,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
         let conn = mgr.conn();
-        for name in ["meetings", "speakers", "segments", "segments_fts"] {
+        for name in ["meetings", "people", "segments", "segments_fts"] {
             let n: i64 = conn
                 .query_row(
                     "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -722,7 +784,7 @@ mod tests {
         assert_eq!(first.unknown_speaker_id(), second.unknown_speaker_id());
         let n: i64 = second
             .conn()
-            .query_row("SELECT count(*) FROM speakers", [], |row| row.get(0))
+            .query_row("SELECT count(*) FROM people", [], |row| row.get(0))
             .unwrap();
         assert_eq!(n, 1);
     }
@@ -753,7 +815,7 @@ mod tests {
         let unknown = mgr.unknown_speaker_id();
         let (alice, meeting) = {
             let conn = mgr.conn();
-            conn.execute("INSERT INTO speakers (name) VALUES ('Alice')", [])
+            conn.execute("INSERT INTO people (name) VALUES ('Alice')", [])
                 .unwrap();
             let alice = conn.last_insert_rowid();
             let meeting = insert_meeting(&conn, "meeting");
@@ -772,7 +834,7 @@ mod tests {
             .unwrap();
         assert_eq!(n, 2, "Alice's segments must re-point to Unknown Speaker");
         let n: i64 = conn
-            .query_row("SELECT count(*) FROM speakers", [], |row| row.get(0))
+            .query_row("SELECT count(*) FROM people", [], |row| row.get(0))
             .unwrap();
         assert_eq!(n, 1);
         drop(conn);
@@ -786,6 +848,50 @@ mod tests {
             .query_row("SELECT count(*) FROM segments", [], |row| row.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    fn kind_of(mgr: &StorageManager, id: i64) -> String {
+        mgr.conn()
+            .query_row("SELECT kind FROM people WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn self_rows(mgr: &StorageManager) -> Vec<i64> {
+        let conn = mgr.conn();
+        let mut stmt = conn.prepare("SELECT id FROM people WHERE is_self = 1 ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn person_kind_and_self_markers_are_writable_and_guarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let alice = mgr.ensure_speaker("Alice").unwrap();
+        let bob = mgr.ensure_speaker("Bob").unwrap();
+
+        // kind starts as a real person, flips to a shared account and back; any
+        // other value is rejected.
+        assert_eq!(kind_of(&mgr, alice), "person");
+        mgr.set_person_kind(alice, "shared").unwrap();
+        assert_eq!(kind_of(&mgr, alice), "shared");
+        mgr.set_person_kind(alice, "person").unwrap();
+        assert_eq!(kind_of(&mgr, alice), "person");
+        assert!(mgr.set_person_kind(alice, "device").is_err());
+
+        // is_self keeps at most one row: a new one clears the previous, None clears.
+        mgr.set_person_self(Some(alice)).unwrap();
+        assert_eq!(self_rows(&mgr), vec![alice]);
+        mgr.set_person_self(Some(bob)).unwrap();
+        assert_eq!(self_rows(&mgr), vec![bob]);
+        mgr.set_person_self(None).unwrap();
+        assert!(self_rows(&mgr).is_empty());
+
+        // The Unknown Speaker and unknown ids are explicit errors, not silent no-ops.
+        let unknown = mgr.unknown_speaker_id();
+        assert!(mgr.set_person_kind(unknown, "shared").is_err());
+        assert!(mgr.set_person_self(Some(unknown)).is_err());
+        assert!(mgr.set_person_kind(9999, "shared").is_err());
+        assert!(mgr.set_person_self(Some(9999)).is_err());
     }
 
     fn segment(text: &str, start_ms: i64) -> SegmentInput {
@@ -953,7 +1059,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let entities: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'entities'",
@@ -1079,7 +1185,7 @@ mod tests {
             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
         assert!(mgr.rename_meeting_speaker(a, "s1", "Rolled back", None).is_err());
         assert!(mgr.merge_meeting_speakers(a, "s1", "s0").is_err());
-        assert!(!mgr.list_speakers().unwrap().iter().any(|(_, name)| name == "Rolled back"));
+        assert!(!mgr.list_speakers().unwrap().iter().any(|p| p.name == "Rolled back"));
         assert_eq!(mgr.list_meeting_speakers(a).unwrap().len(), 2);
         assert_eq!(names(a), ["Ada Lovelace", "Speaker 2"]);
         mgr.conn().execute_batch("DROP TRIGGER reject_update").unwrap();

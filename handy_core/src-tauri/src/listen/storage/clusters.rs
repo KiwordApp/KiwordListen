@@ -26,7 +26,7 @@ const LOOKUP: &str = "SELECT c.cluster_key, c.side, c.display_index, c.speaker_i
     FROM meeting_speakers original
     JOIN meeting_speakers c ON c.meeting_id = original.meeting_id
       AND c.cluster_key = COALESCE(original.merged_into, original.cluster_key)
-    LEFT JOIN speakers p ON p.id = c.speaker_id";
+    LEFT JOIN people p ON p.id = c.speaker_id";
 
 fn speaker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSpeaker> {
     Ok(MeetingSpeaker {
@@ -185,14 +185,14 @@ impl StorageManager {
         ensure!(from != into && from != self.unknown_speaker_id && into != self.unknown_speaker_id,
             "choose two different people");
         self.transaction(|tx| {
-            tx.query_row("SELECT id FROM speakers WHERE id=?1", [into], |_| Ok(()))?;
+            tx.query_row("SELECT id FROM people WHERE id=?1", [into], |_| Ok(()))?;
             let from_name: String = tx
-                .query_row("SELECT name FROM speakers WHERE id=?1", [from], |r| r.get(0))
+                .query_row("SELECT name FROM people WHERE id=?1", [from], |r| r.get(0))
                 .with_context(|| format!("speaker {from} not found"))?;
             tx.execute("UPDATE segments SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
             tx.execute("UPDATE meeting_speakers SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
             tx.execute("UPDATE speaker_aliases SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
-            ensure!(tx.execute("DELETE FROM speakers WHERE id=?1", [from])? == 1, "speaker {from} not found");
+            ensure!(tx.execute("DELETE FROM people WHERE id=?1", [from])? == 1, "speaker {from} not found");
             // The merged name keeps resolving: a later meeting that shows it lands on the survivor.
             naming::record_alias(tx, into, &from_name, "manual")?;
             Ok(())

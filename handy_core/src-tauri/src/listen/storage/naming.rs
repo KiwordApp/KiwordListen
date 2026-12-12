@@ -21,6 +21,8 @@ pub struct SpeakerCandidate {
     pub coverage: f64,
     /// The person this name already belongs to (by name or alias), if any.
     pub speaker_id: Option<i64>,
+    /// True when the name is a shared account (a room device or dial-in line).
+    pub shared: bool,
 }
 
 /// One stretch with a participant's microphone open, in session-relative milliseconds.
@@ -34,7 +36,7 @@ pub(crate) struct MicSpanRow {
 /// The existing person called `name`: by name first, then by alias.
 pub(crate) fn person_by_name_or_alias(conn: &Connection, name: &str) -> Result<Option<i64>> {
     let by_name = conn
-        .query_row("SELECT id FROM speakers WHERE name = ?1", [name], |row| row.get(0))
+        .query_row("SELECT id FROM people WHERE name = ?1", [name], |row| row.get(0))
         .optional()?;
     if by_name.is_some() {
         return Ok(by_name);
@@ -49,7 +51,7 @@ pub(crate) fn person_for_name(conn: &Connection, name: &str) -> Result<i64> {
     if let Some(id) = person_by_name_or_alias(conn, name)? {
         return Ok(id);
     }
-    conn.execute("INSERT INTO speakers (name) VALUES (?1)", [name])?;
+    conn.execute("INSERT INTO people (name) VALUES (?1)", [name])?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -62,7 +64,7 @@ pub(crate) fn record_alias(conn: &Connection, person: i64, alias: &str, source: 
         return Ok(false);
     }
     let is_a_name: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM speakers WHERE name = ?1 COLLATE NOCASE)",
+        "SELECT EXISTS(SELECT 1 FROM people WHERE name = ?1 COLLATE NOCASE)",
         [alias],
         |row| row.get(0),
     )?;
@@ -75,6 +77,33 @@ pub(crate) fn record_alias(conn: &Connection, person: i64, alias: &str, source: 
         params![person, alias, source, chrono::Utc::now().timestamp_millis()],
     )?;
     Ok(stored == 1)
+}
+
+/// Whether `person` is a shared account (a room device or dial-in line whose mic is
+/// open behind several people, D3).
+fn person_is_shared(conn: &Connection, person: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM people WHERE id = ?1 AND kind = 'shared')",
+        [person],
+        |row| row.get(0),
+    )?)
+}
+
+/// Drop the mic spans whose name resolves to a shared account, so `decide` never treats
+/// one as a cluster's unambiguous name. Resolution goes through aliases too.
+fn drop_shared_mics(conn: &Connection, mics: &mut MicSpans) -> Result<()> {
+    let mut shared = Vec::new();
+    for name in mics.keys() {
+        if let Some(person) = person_by_name_or_alias(conn, name)? {
+            if person_is_shared(conn, person)? {
+                shared.push(name.clone());
+            }
+        }
+    }
+    for name in shared {
+        mics.remove(&name);
+    }
+    Ok(())
 }
 
 /// Who spoke where, and who had a mic open when, for one meeting.
@@ -122,7 +151,10 @@ fn load_evidence(conn: &Connection, meeting: i64) -> Result<(Vec<ClusterSpeech>,
 /// person has named, confirmed or cleared is never touched; one that only carries an
 /// automatic name follows the evidence, so it is revoked when the evidence stops holding.
 fn apply_auto_names(conn: &Connection, meeting: i64) -> Result<bool> {
-    let (clusters, mics) = load_evidence(conn, meeting)?;
+    let (clusters, mut mics) = load_evidence(conn, meeting)?;
+    // A shared account never takes part in the decision (D3): with its name gone, a cluster
+    // with only that account plus one real person open is named after the real person.
+    drop_shared_mics(conn, &mut mics)?;
     let picks = scoring::decide(&clusters, &mics);
     let mut stmt = conn.prepare(
         "SELECT cluster_key, speaker_id, name_source FROM meeting_speakers
@@ -144,24 +176,33 @@ fn apply_auto_names(conn: &Connection, meeting: i64) -> Result<bool> {
         let target = match picks.get(&key) {
             Some(pick) => {
                 let existing = person_by_name_or_alias(conn, &pick.name)?;
-                // One person is one cluster per meeting; a second claim is for the user to merge.
-                let taken: bool = match existing {
-                    Some(person) => conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM meeting_speakers WHERE meeting_id = ?1
-                         AND speaker_id = ?2 AND cluster_key <> ?3 AND merged_into IS NULL)",
-                        params![meeting, person, key],
-                        |row| row.get(0),
-                    )?,
+                // A shared account is never bound to a cluster, even if it slipped through.
+                let shared = match existing {
+                    Some(person) => person_is_shared(conn, person)?,
                     None => false,
                 };
-                if taken {
+                if shared {
                     None
                 } else {
-                    let person = match existing {
-                        Some(person) => person,
-                        None => person_for_name(conn, &pick.name)?,
+                    // One person is one cluster per meeting; a second claim is for the user to merge.
+                    let taken: bool = match existing {
+                        Some(person) => conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM meeting_speakers WHERE meeting_id = ?1
+                             AND speaker_id = ?2 AND cluster_key <> ?3 AND merged_into IS NULL)",
+                            params![meeting, person, key],
+                            |row| row.get(0),
+                        )?,
+                        None => false,
                     };
-                    Some((person, pick.coverage))
+                    if taken {
+                        None
+                    } else {
+                        let person = match existing {
+                            Some(person) => person,
+                            None => person_for_name(conn, &pick.name)?,
+                        };
+                        Some((person, pick.coverage))
+                    }
                 }
             }
             None => None,
@@ -227,10 +268,17 @@ impl StorageManager {
             .into_iter()
             .filter(|candidate| !candidate.excluded && candidate.coverage > 0.0)
             .map(|candidate| {
+                let speaker_id = person_by_name_or_alias(&conn, &candidate.name)?;
+                // A shared account is still listed, marked so the user can pick it by hand.
+                let shared = match speaker_id {
+                    Some(person) => person_is_shared(&conn, person)?,
+                    None => false,
+                };
                 Ok(SpeakerCandidate {
-                    speaker_id: person_by_name_or_alias(&conn, &candidate.name)?,
+                    speaker_id,
                     name: candidate.name,
                     coverage: candidate.coverage,
+                    shared,
                 })
             })
             .collect()
@@ -461,7 +509,7 @@ mod tests {
         f.mgr.rename_speaker(person, "Jazz").unwrap();
         assert_eq!(f.mgr.ensure_speaker("Jazz Zhang").unwrap(), person);
         assert_eq!(f.mgr.ensure_speaker("jazz zhang").unwrap(), person);
-        assert!(!f.mgr.list_speakers().unwrap().iter().any(|(_, name)| name == "Jazz Zhang"));
+        assert!(!f.mgr.list_speakers().unwrap().iter().any(|p| p.name == "Jazz Zhang"));
         // Taking the old name back makes it the name again, not an alias of itself.
         f.mgr.rename_speaker(person, "Jazz Zhang").unwrap();
         let aliases: Vec<String> = f
@@ -524,7 +572,80 @@ mod tests {
     }
 
     #[test]
-    fn a_v3_database_migrates_to_v4_without_losing_clusters_or_names() {
+    fn a_shared_account_never_names_a_cluster_on_its_own() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        let room = f.mgr.ensure_speaker("Meeting Room").unwrap();
+        f.mgr.set_person_kind(room, "shared").unwrap();
+        // The account and one real person both have their mic open for the whole cluster;
+        // the account is left out, so the person is the only candidate and takes the name.
+        assert!(f.run(&[open("Meeting Room", 0, 60), open("Alice", 0, 60)]));
+        let speaker = f.speaker("s0");
+        assert_eq!(speaker.display_name, "Alice");
+        assert_eq!(speaker.speaker_id, Some(f.mgr.ensure_speaker("Alice").unwrap()));
+    }
+
+    #[test]
+    fn marking_a_person_shared_revokes_the_automatic_name_but_not_a_manual_one() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        f.run(&[open("Alice", 0, 60)]);
+        let alice = f.speaker("s0").speaker_id.unwrap();
+        assert_eq!(f.speaker("s0").name_source.as_deref(), Some("uia"));
+        f.mgr.set_person_kind(alice, "shared").unwrap();
+        assert!(f.run(&[open("Alice", 0, 60)]));
+        let speaker = f.speaker("s0");
+        assert_eq!((speaker.speaker_id, speaker.name_source.as_deref()), (None, None));
+
+        // A name a person chose by hand is left alone even when they are a shared account.
+        f.talks("s1", 2, 30);
+        f.mgr.rename_meeting_speaker(f.meeting, "s1", "Bob", None).unwrap();
+        f.mgr.set_person_kind(f.mgr.ensure_speaker("Bob").unwrap(), "shared").unwrap();
+        assert!(!f.run(&[open("Bob", 30, 60)]));
+        assert_eq!(f.speaker("s1").display_name, "Bob");
+    }
+
+    #[test]
+    fn clearing_shared_lets_the_account_name_clusters_again() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        let room = f.mgr.ensure_speaker("Meeting Room").unwrap();
+        f.mgr.set_person_kind(room, "shared").unwrap();
+        assert!(!f.run(&[open("Meeting Room", 0, 60)]));
+        assert_eq!(f.speaker("s0").display_name, "Speaker 1");
+        f.mgr.set_person_kind(room, "person").unwrap();
+        assert!(f.run(&[open("Meeting Room", 0, 60)]));
+        assert_eq!(f.speaker("s0").speaker_id, Some(room));
+        assert_eq!(f.speaker("s0").display_name, "Meeting Room");
+    }
+
+    #[test]
+    fn candidates_still_list_a_shared_account_with_its_marker() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        let room = f.mgr.ensure_speaker("Meeting Room").unwrap();
+        f.mgr.set_person_kind(room, "shared").unwrap();
+        f.run(&[open("Meeting Room", 0, 60)]);
+        let candidates = f.mgr.speaker_candidates(f.meeting, "s0").unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].shared);
+        assert_eq!(candidates[0].speaker_id, Some(room));
+    }
+
+    #[test]
+    fn an_alias_of_a_shared_account_is_left_out_of_naming() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        let room = f.mgr.ensure_speaker("Meeting Room").unwrap();
+        f.mgr.rename_speaker(room, "Room Account").unwrap(); // the old name becomes an alias
+        f.mgr.set_person_kind(room, "shared").unwrap();
+        // The roster still shows the alias; it is left out of the decision.
+        assert!(!f.run(&[open("Meeting Room", 0, 60)]));
+        assert_eq!(f.speaker("s0").display_name, "Speaker 1");
+    }
+
+    #[test]
+    fn a_v3_database_migrates_to_latest_without_losing_clusters_or_names() {
         use rusqlite_migration::{Migrations, M};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("listen.db");
@@ -581,6 +702,6 @@ mod tests {
             .unwrap();
         assert_eq!(violations, 0);
         let version: u32 = mgr.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
     }
 }

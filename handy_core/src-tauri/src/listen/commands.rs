@@ -220,6 +220,44 @@ pub fn delete_listen_speaker(
     Ok(())
 }
 
+/// Mark a person as a shared account or back to a real person (D3). The
+/// automatic naming stops offering a shared account as a cluster's name.
+#[tauri::command]
+#[specta::specta]
+pub fn set_listen_person_kind(
+    app: AppHandle,
+    storage: State<'_, Arc<StorageManager>>,
+    person_id: i64,
+    kind: String,
+) -> Result<(), String> {
+    let meetings = storage.speaker_meetings(person_id).map_err(|e| e.to_string())?;
+    storage.set_person_kind(person_id, &kind).map_err(|e| e.to_string())?;
+    for id in meetings {
+        speakers_changed(&app, id);
+    }
+    Ok(())
+}
+
+/// Mark a person as the local user; `None` clears the mark (D3). Setting a new
+/// one clears the previous one in the same transaction.
+#[tauri::command]
+#[specta::specta]
+pub fn set_listen_person_self(
+    app: AppHandle,
+    storage: State<'_, Arc<StorageManager>>,
+    person_id: Option<i64>,
+) -> Result<(), String> {
+    let meetings = match person_id {
+        Some(id) => storage.speaker_meetings(id).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    storage.set_person_self(person_id).map_err(|e| e.to_string())?;
+    for id in meetings {
+        speakers_changed(&app, id);
+    }
+    Ok(())
+}
+
 // Capture process discovery (FR-1).
 
 /// Picker scope (FR8): Meeting lists only the conferencing apps a provider

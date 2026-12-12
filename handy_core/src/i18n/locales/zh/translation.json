@@ -963,7 +963,8 @@
         "noCandidates": "参会名单里没有符合的人。",
         "existing": "已有的人",
         "existingPlaceholder": "选择一个人",
-        "coverage": "开麦 {{percent}}%"
+        "coverage": "开麦 {{percent}}%",
+        "shared": "共用账号"
       }
     },
     "speakers": {
@@ -983,7 +984,14 @@
       "deleteConfirmBody": "删除“{{name}}”？其发言记录将归入未知发言人。",
       "deleteConfirmAction": "删除",
       "cancel": "取消",
-      "loadError": "加载发言人列表失败。"
+      "loadError": "加载发言人列表失败。",
+      "sharedBadge": "共用账号",
+      "markShared": "标为共用账号",
+      "unmarkShared": "取消共用账号",
+      "selfBadge": "这是我",
+      "markSelf": "设为本人",
+      "unmarkSelf": "取消本人",
+      "markError": "更新发言人失败。"
     },
     "mcp": {
       "title": "Claude Desktop",

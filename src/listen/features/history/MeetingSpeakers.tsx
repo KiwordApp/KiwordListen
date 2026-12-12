@@ -291,6 +291,11 @@ export function MeetingSpeakers({
                               percent: Math.round(candidate.coverage * 100),
                             })}
                           </span>
+                          {candidate.shared && (
+                            <span className="ml-2 rounded-kw-full border border-kw-border px-2 text-xs opacity-80">
+                              {t("listen.history.speakers.shared")}
+                            </span>
+                          )}
                         </KiwordButton>
                       </li>
                     ))}
