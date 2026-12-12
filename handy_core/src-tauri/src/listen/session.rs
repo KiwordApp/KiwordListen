@@ -46,6 +46,7 @@ use super::voice::identity::{
 };
 use super::voice::window::{LINE_PRE_MARGIN_MS, LINE_POST_MARGIN_MS};
 
+mod auto_names;
 mod voice_rows;
 use voice_rows::{CollectorRetry, VoiceRows};
 
@@ -74,6 +75,15 @@ const SPEAKER_EVENT_CHANNEL_CAPACITY: usize = 64;
 /// How often the live talker label is re-evaluated between UIA events: the
 /// far-end side of the voice changes without any event.
 const LIVE_LABEL_TICK: Duration = Duration::from_millis(250);
+
+/// How often the collector re-scores the unnamed voice clusters against the UIA mic state.
+const AUTO_NAME_TICK: Duration = Duration::from_secs(10);
+
+/// Live scoring starts once this much audio has been heard. With only one or two voices known,
+/// a shared room account looks like a unique name and would be bound just to be revoked when
+/// the next voice appears. Bindings are backfilled, so waiting costs nothing in the stored
+/// transcript, and the final pass at stop does not wait.
+const AUTO_NAME_WARMUP_MS: u64 = 180_000;
 
 /// Sustained non-speech that closes an open segment (natural turn-taking
 /// pause). Tuned down from 800 ms so caption latency stays below a few
@@ -1285,6 +1295,9 @@ impl SessionManager {
                  stays in progress and stop can be retried"
             );
         }
+        // Last look at the UIA mic state: a cluster that crossed the naming thresholds in the
+        // final seconds still gets its name before the meeting closes.
+        auto_names::run(&self.storage, None, meeting_id, &events, (ended_at - started_at).max(0) as u64);
         self.storage.complete_meeting(meeting_id, ended_at)?;
 
         // Mark the slot Done; the `stop` shell broadcasts the state and
@@ -1880,6 +1893,10 @@ fn spawn_collector(
         let mut voice = VoiceRows::new(Arc::clone(&storage), meeting_id, started_at, app.clone());
         let on = identity.is_some() && attribution_mode == SpeakerAttributionMode::On;
         let mut tick = tokio::time::interval(LIVE_LABEL_TICK);
+        let mut naming_tick = tokio::time::interval(AUTO_NAME_TICK);
+        // Newest segment end seen (session-relative): where open mic spans are cut when
+        // the clusters are scored against the UIA mic state.
+        let mut newest_end_ms = 0u64;
         loop {
             let event = tokio::select! {
                 next = pipeline_rx.recv() => match next { Some(event) => event, None => break },
@@ -1889,9 +1906,17 @@ fn spawn_collector(
                     }
                     continue;
                 }
+                _ = naming_tick.tick(), if on => {
+                    if newest_end_ms >= AUTO_NAME_WARMUP_MS {
+                        let events = speaker_events.lock().await.clone();
+                        auto_names::run(&storage, app.as_ref(), meeting_id, &events, newest_end_ms);
+                    }
+                    continue;
+                }
             };
             match event {
                 PipelineEvent::Transcript(segment) => {
+                    newest_end_ms = newest_end_ms.max(segment.end_ms);
                     if let Some(segment) = sink.accept(segment) {
                         // Attribution uses the speaker events received so
                         // far; a stop-time retry rebuilds with the final

@@ -20,8 +20,11 @@ use specta::Type;
 use tauri::AppHandle;
 
 mod clusters;
+mod naming;
 pub use clusters::MeetingSpeaker;
 pub(crate) use clusters::Cluster;
+pub(crate) use naming::MicSpanRow;
+pub use naming::SpeakerCandidate;
 
 /// Fallback speaker row ensured at startup (P4).
 pub const UNKNOWN_SPEAKER: &str = "Unknown Speaker";
@@ -193,7 +196,6 @@ impl StorageManager {
     /// Open (or create) the database at an explicit path; tests use this
     /// against a tempdir.
     pub fn open_at(db_path: &Path) -> Result<Self> {
-        let existing = db_path.is_file();
         let mut conn = Connection::open(db_path)
             .with_context(|| format!("open listen db at {}", db_path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -202,23 +204,6 @@ impl StorageManager {
         // SQLite defaults foreign keys to off; cascades rely on them.
         // Must be set before migrations so FK clauses apply (FR-1).
         conn.pragma_update(None, "foreign_keys", true)?;
-        if existing {
-            let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if version < 3 {
-                // VACUUM INTO includes committed WAL pages. Publish the snapshot only
-                // after SQLite finishes, so a failed backup can be retried on startup.
-                let backup = db_path.with_added_extension("pre-v3");
-                if !backup.exists() {
-                    let staging = backup.with_added_extension(format!("{}.tmp", std::process::id()));
-                    let result = conn.execute("VACUUM INTO ?1", [staging.to_str().context("backup path")?]);
-                    if let Err(error) = result {
-                        let _ = std::fs::remove_file(&staging);
-                        return Err(error).context("back up listen db before v3 migration");
-                    }
-                    std::fs::rename(staging, backup).context("publish pre-v3 listen db backup")?;
-                }
-            }
-        }
         migrations().to_latest(&mut conn).context("migrate listen db")?;
         let unknown_speaker_id = ensure_unknown_speaker(&conn)?;
         Ok(Self {
@@ -238,6 +223,10 @@ impl StorageManager {
     /// FR-4) onto the speakers table.
     pub fn ensure_speaker(&self, name: &str) -> Result<i64> {
         let conn = self.lock_conn();
+        // A UIA name that now belongs to a renamed or merged person finds them again.
+        if let Some(id) = naming::person_by_name_or_alias(&conn, name)? {
+            return Ok(id);
+        }
         conn.execute(
             "INSERT INTO speakers (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
             [name],
@@ -553,8 +542,18 @@ impl StorageManager {
                 rusqlite::params![name, id], |r| r.get::<_, i64>(0)).optional()? {
                 anyhow::bail!("name already belongs to speaker {other}; merge the two people instead");
             }
-            let updated = tx.execute("UPDATE speakers SET name=?1 WHERE id=?2", rusqlite::params![name, id])?;
-            anyhow::ensure!(updated == 1, "speaker {id} not found");
+            if let Some(other) = tx.query_row("SELECT speaker_id FROM speaker_aliases WHERE alias=?1 AND speaker_id<>?2",
+                rusqlite::params![name, id], |r| r.get::<_, i64>(0)).optional()? {
+                anyhow::bail!("name is already an alias of speaker {other}; merge the two people instead");
+            }
+            let old: String = tx
+                .query_row("SELECT name FROM speakers WHERE id=?1", [id], |r| r.get(0))
+                .with_context(|| format!("speaker {id} not found"))?;
+            tx.execute("UPDATE speakers SET name=?1 WHERE id=?2", rusqlite::params![name, id])?;
+            // The new name may have been one of this person's aliases; it is the name now.
+            tx.execute("DELETE FROM speaker_aliases WHERE speaker_id=?1 AND alias=?2", rusqlite::params![id, name])?;
+            // The old name stays resolvable: a later meeting that shows it lands on the same person.
+            naming::record_alias(tx, id, &old, "manual")?;
             Ok(())
         })
     }
@@ -572,7 +571,10 @@ impl StorageManager {
             speaker_label=(SELECT 'Speaker ' || c.display_index FROM meeting_speakers c
                 WHERE c.meeting_id=s.meeting_id AND c.cluster_key=s.cluster_key)
             WHERE speaker_id=?1 AND cluster_key IS NOT NULL", [id])?;
-        tx.execute("UPDATE meeting_speakers SET speaker_id=NULL, name_source=NULL WHERE speaker_id=?1", [id])?;
+        // A deleted person must not come back through the automatic naming, so the cluster
+        // stays unknown but locked.
+        tx.execute("UPDATE meeting_speakers SET speaker_id=NULL, name_source='manual', bound_score=NULL
+            WHERE speaker_id=?1", [id])?;
         tx.execute(
             "UPDATE segments SET speaker_id = ?1 WHERE speaker_id = ?2",
             rusqlite::params![self.unknown_speaker_id, id],
@@ -634,6 +636,8 @@ fn migrations() -> Migrations<'static> {
         // v1 -> v2: Granola alignment (see GRANOLA_ALIGNMENT_SQL).
         M::up(GRANOLA_ALIGNMENT_SQL),
         M::up(include_str!("speaker_clusters.sql")),
+        // v3 -> v4: automatic naming evidence, aliases, more binding sources.
+        M::up(include_str!("speaker_naming.sql")),
     ])
 }
 
@@ -949,7 +953,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let entities: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'entities'",
@@ -1028,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn populated_v2_upgrade_preserves_history_and_wal_in_pre_v3_backup() {
+    fn populated_v2_upgrade_preserves_history() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("listen.db");
         let old = Connection::open(&path).unwrap();
@@ -1041,17 +1045,10 @@ mod tests {
         insert_segment(&old, meeting, old.last_insert_rowid(), "archived transcript");
 
         let mgr = StorageManager::open_at(&path).unwrap();
-        let backup = Connection::open(dir.path().join("listen.db.pre-v3")).unwrap();
-        assert_eq!(backup.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 2);
-        assert_eq!(fts_count(&backup, "archived"), 1);
-        assert!(backup.prepare("SELECT cluster_key FROM segments").is_err());
         let row = mgr.get_meeting(meeting).unwrap().unwrap().segments.remove(0);
         assert_eq!(row.speaker_name.as_deref(), Some("Ada"));
         assert_eq!(row.text, "archived transcript");
         assert_eq!(mgr.search_meetings("archived").unwrap()[0].id, meeting);
-        mgr.rename_speaker(old.last_insert_rowid(), "Ada Lovelace").unwrap();
-        drop(StorageManager::open_at(&path).unwrap());
-        assert_eq!(backup.query_row("SELECT name FROM speakers", [], |r| r.get::<_, String>(0)).unwrap(), "Ada");
     }
 
     #[test]
@@ -1071,8 +1068,8 @@ mod tests {
         add(b, "s0", 1);
         assert_eq!(names(a), ["Speaker 1", "Speaker 2"]);
         let ada = mgr.ensure_speaker("Ada").unwrap();
-        mgr.rename_meeting_speaker(a, "s0", "Ada").unwrap();
-        mgr.rename_meeting_speaker(b, "s0", "Ada").unwrap();
+        mgr.rename_meeting_speaker(a, "s0", "Ada", None).unwrap();
+        mgr.rename_meeting_speaker(b, "s0", "Ada", None).unwrap();
         mgr.rename_speaker(ada, "Ada Lovelace").unwrap();
         assert_eq!(mgr.meeting_speaker(a, "s0").unwrap().name_source.as_deref(), Some("manual"));
         assert_eq!(names(a), ["Ada Lovelace", "Speaker 2"]);
@@ -1080,7 +1077,7 @@ mod tests {
 
         mgr.conn().execute_batch("CREATE TRIGGER reject_update BEFORE UPDATE ON segments
             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
-        assert!(mgr.rename_meeting_speaker(a, "s1", "Rolled back").is_err());
+        assert!(mgr.rename_meeting_speaker(a, "s1", "Rolled back", None).is_err());
         assert!(mgr.merge_meeting_speakers(a, "s1", "s0").is_err());
         assert!(!mgr.list_speakers().unwrap().iter().any(|(_, name)| name == "Rolled back"));
         assert_eq!(mgr.list_meeting_speakers(a).unwrap().len(), 2);

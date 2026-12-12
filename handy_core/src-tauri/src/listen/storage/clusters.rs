@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 use specta::Type;
 
-use super::{SegmentInput, StorageManager};
+use super::{naming, SegmentInput, StorageManager};
 
 #[derive(Debug, Serialize, Type)]
 pub struct MeetingSpeaker {
@@ -11,13 +11,18 @@ pub struct MeetingSpeaker {
     pub side: String,
     pub display_index: i64,
     pub speaker_id: Option<i64>,
+    /// `manual` once a person confirmed or chose the name, `uia` while it is only an
+    /// automatic guess, `None` while the cluster is still unknown. A `manual` cluster
+    /// without a person is one the user explicitly set back to unknown.
     pub name_source: Option<String>,
     pub display_name: String,
+    /// Open-mic coverage behind an automatic name; diagnostic only.
+    pub bound_score: Option<f64>,
 }
 
 // Redirects always point directly to a survivor, including after chained merges.
 const LOOKUP: &str = "SELECT c.cluster_key, c.side, c.display_index, c.speaker_id,
-    c.name_source, COALESCE(p.name, 'Speaker ' || c.display_index)
+    c.name_source, COALESCE(p.name, 'Speaker ' || c.display_index), c.bound_score
     FROM meeting_speakers original
     JOIN meeting_speakers c ON c.meeting_id = original.meeting_id
       AND c.cluster_key = COALESCE(original.merged_into, original.cluster_key)
@@ -27,6 +32,7 @@ fn speaker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSpeaker> {
     Ok(MeetingSpeaker {
         cluster_key: row.get(0)?, side: row.get(1)?, display_index: row.get(2)?,
         speaker_id: row.get(3)?, name_source: row.get(4)?, display_name: row.get(5)?,
+        bound_score: row.get(6)?,
     })
 }
 
@@ -45,6 +51,24 @@ impl Cluster {
             VALUES (?1, ?2, 'far', ?3) ON CONFLICT(meeting_id, cluster_key) DO NOTHING",
             params![meeting, key, index as i64])?;
         Self::lookup(conn, meeting, key)
+    }
+
+    /// Point a cluster at a person and relabel every row it already wrote.
+    pub(crate) fn bind(
+        conn: &Connection, meeting: i64, key: &str, person: i64, source: &str, score: Option<f64>,
+    ) -> Result<()> {
+        conn.execute("UPDATE meeting_speakers SET speaker_id=?3, name_source=?4, bound_score=?5
+            WHERE meeting_id=?1 AND cluster_key=?2", params![meeting, key, person, source, score])?;
+        sync_binding(conn, meeting, key)
+    }
+
+    /// Take a cluster's person away. `lock` records that a user did it, so the
+    /// automatic naming leaves the cluster unknown from then on.
+    pub(crate) fn unbind(conn: &Connection, meeting: i64, key: &str, lock: bool) -> Result<()> {
+        conn.execute("UPDATE meeting_speakers SET speaker_id=NULL, bound_score=NULL,
+            name_source=?3 WHERE meeting_id=?1 AND cluster_key=?2",
+            params![meeting, key, lock.then_some("manual")])?;
+        sync_binding(conn, meeting, key)
     }
 
     pub(crate) fn write_segment(
@@ -93,16 +117,42 @@ impl StorageManager {
         Cluster::lookup(&self.lock_conn(), meeting, key)
     }
 
-    pub fn rename_meeting_speaker(&self, meeting: i64, key: &str, name: &str) -> Result<()> {
+    /// Name a cluster after a person: an existing one when `name` is their name or alias,
+    /// a new one otherwise. `uia_name` is the roster name the user picked as the
+    /// candidate; when the person is called something else it becomes an alias, so the
+    /// next meeting that shows that roster name lands on the same person.
+    pub fn rename_meeting_speaker(
+        &self, meeting: i64, key: &str, name: &str, uia_name: Option<&str>,
+    ) -> Result<()> {
         let name = name.trim();
         ensure!(!name.is_empty() && name != super::UNKNOWN_SPEAKER, "choose a person's name");
         self.transaction(|tx| {
             let cluster = Cluster::lookup(tx, meeting, key)?;
-            tx.execute("INSERT INTO speakers(name) VALUES (?1) ON CONFLICT(name) DO NOTHING", [name])?;
-            tx.execute("UPDATE meeting_speakers SET speaker_id=(SELECT id FROM speakers WHERE name=?3),
-                name_source='manual' WHERE meeting_id=?1 AND cluster_key=?2",
-                params![meeting, cluster.cluster_key, name])?;
-            sync_binding(tx, meeting, &cluster.cluster_key)
+            let person = naming::person_for_name(tx, name)?;
+            Cluster::bind(tx, meeting, &cluster.cluster_key, person, "manual", None)?;
+            if let Some(uia) = uia_name {
+                naming::record_alias(tx, person, uia, "uia")?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Accept an automatic name as it is; the automatic naming never touches it again.
+    pub fn confirm_meeting_speaker(&self, meeting: i64, key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            let cluster = Cluster::lookup(tx, meeting, key)?;
+            ensure!(cluster.speaker_id.is_some(), "{} has no name to confirm", cluster.display_name);
+            tx.execute("UPDATE meeting_speakers SET name_source='manual', bound_score=NULL
+                WHERE meeting_id=?1 AND cluster_key=?2", params![meeting, cluster.cluster_key])?;
+            Ok(())
+        })
+    }
+
+    /// Set a cluster back to "Speaker N" and keep the automatic naming away from it.
+    pub fn clear_meeting_speaker(&self, meeting: i64, key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            let cluster = Cluster::lookup(tx, meeting, key)?;
+            Cluster::unbind(tx, meeting, &cluster.cluster_key, true)
         })
     }
 
@@ -136,9 +186,15 @@ impl StorageManager {
             "choose two different people");
         self.transaction(|tx| {
             tx.query_row("SELECT id FROM speakers WHERE id=?1", [into], |_| Ok(()))?;
+            let from_name: String = tx
+                .query_row("SELECT name FROM speakers WHERE id=?1", [from], |r| r.get(0))
+                .with_context(|| format!("speaker {from} not found"))?;
             tx.execute("UPDATE segments SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
             tx.execute("UPDATE meeting_speakers SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
+            tx.execute("UPDATE speaker_aliases SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
             ensure!(tx.execute("DELETE FROM speakers WHERE id=?1", [from])? == 1, "speaker {from} not found");
+            // The merged name keeps resolving: a later meeting that shows it lands on the survivor.
+            naming::record_alias(tx, into, &from_name, "manual")?;
             Ok(())
         })
     }
@@ -158,14 +214,18 @@ fn merge_keys(conn: &Connection, meeting: i64, from: &str, into: &str) -> Result
     if from.cluster_key == into.cluster_key {
         return Ok(());
     }
-    if into.speaker_id.is_none() && from.speaker_id.is_some() {
-        conn.execute("UPDATE meeting_speakers SET speaker_id=?3, name_source=?4
+    // The survivor keeps its own person, except that a person's choice beats a guess.
+    let takes_over = from.speaker_id.is_some()
+        && (into.speaker_id.is_none()
+            || (into.name_source.as_deref() == Some("uia") && from.name_source.as_deref() == Some("manual")));
+    if takes_over {
+        conn.execute("UPDATE meeting_speakers SET speaker_id=?3, name_source=?4, bound_score=?5
             WHERE meeting_id=?1 AND cluster_key=?2",
-            params![meeting, into.cluster_key, from.speaker_id, from.name_source])?;
+            params![meeting, into.cluster_key, from.speaker_id, from.name_source, from.bound_score])?;
     }
     let keys = params![meeting, from.cluster_key, into.cluster_key];
-    conn.execute("UPDATE meeting_speakers SET merged_into=?3, speaker_id=NULL, name_source=NULL
-        WHERE meeting_id=?1 AND (cluster_key=?2 OR merged_into=?2)", keys)?;
+    conn.execute("UPDATE meeting_speakers SET merged_into=?3, speaker_id=NULL, name_source=NULL,
+        bound_score=NULL WHERE meeting_id=?1 AND (cluster_key=?2 OR merged_into=?2)", keys)?;
     conn.execute("UPDATE segments SET cluster_key=?3 WHERE meeting_id=?1 AND cluster_key=?2", keys)?;
     sync_binding(conn, meeting, &into.cluster_key)
 }
