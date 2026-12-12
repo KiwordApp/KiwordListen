@@ -992,9 +992,46 @@ async listenListMeetingSpeakers(meetingId: number) : Promise<Result<MeetingSpeak
     else return { status: "error", error: e  as any };
 }
 },
-async listenRenameMeetingSpeaker(meetingId: number, clusterKey: string, name: string) : Promise<Result<null, string>> {
+/**
+ * Roster names whose mic was open while the cluster spoke, best fit first.
+ */
+async listenListSpeakerCandidates(meetingId: number, clusterKey: string) : Promise<Result<SpeakerCandidate[], string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("listen_rename_meeting_speaker", { meetingId, clusterKey, name }) };
+    return { status: "ok", data: await TAURI_INVOKE("listen_list_speaker_candidates", { meetingId, clusterKey }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * `uia_name` is the roster name picked as the candidate; it becomes an alias of the
+ * person when they are called something else.
+ */
+async listenRenameMeetingSpeaker(meetingId: number, clusterKey: string, name: string, uiaName: string | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_rename_meeting_speaker", { meetingId, clusterKey, name, uiaName }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Accept an automatic name; the automatic naming never changes it afterwards.
+ */
+async listenConfirmMeetingSpeaker(meetingId: number, clusterKey: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_confirm_meeting_speaker", { meetingId, clusterKey }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Set a cluster back to "Speaker N" and keep the automatic naming away from it.
+ */
+async listenClearMeetingSpeaker(meetingId: number, clusterKey: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_clear_meeting_speaker", { meetingId, clusterKey }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1705,7 +1742,17 @@ export type MeetingDetectedEvent = { provider_id: string; process_id: number; me
  * meeting shape for two consecutive polls, or the process exited).
  */
 export type MeetingEndedEvent = { provider_id: string; process_id: number; meeting_title: string }
-export type MeetingSpeaker = { cluster_key: string; side: string; display_index: number; speaker_id: number | null; name_source: string | null; display_name: string }
+export type MeetingSpeaker = { cluster_key: string; side: string; display_index: number; speaker_id: number | null; 
+/**
+ * `manual` once a person confirmed or chose the name, `uia` while it is only an
+ * automatic guess, `None` while the cluster is still unknown. A `manual` cluster
+ * without a person is one the user explicitly set back to unknown.
+ */
+name_source: string | null; display_name: string; 
+/**
+ * Open-mic coverage behind an automatic name; diagnostic only.
+ */
+bound_score: number | null }
 /**
  * List/search row for the History module (FR-11): one finished session.
  */
@@ -1821,6 +1868,18 @@ export type SoundTheme = "marimba" | "pop" | "custom"
  * full speaker-attribution behaviour. The first version ships `shadow`.
  */
 export type SpeakerAttributionMode = "off" | "shadow" | "on"
+/**
+ * A roster name that fits a cluster, offered when the user names it.
+ */
+export type SpeakerCandidate = { name: string; 
+/**
+ * Share of the cluster's speech during which this name's mic was open.
+ */
+coverage: number; 
+/**
+ * The person this name already belongs to (by name or alias), if any.
+ */
+speaker_id: number | null }
 /**
  * One stored segment as rendered in the detail view: display name resolved
  * through the speakers table. `speaker_label` only carries historical
