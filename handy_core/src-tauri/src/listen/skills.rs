@@ -1,5 +1,9 @@
-use listen_skill_management::{clients, managed::Managed, release::ReleaseStore};
+use listen_skill_management::{
+    clients, local_links::LocalLinks, managed::Managed, package::Package,
+    records::{Availability, Records}, release::ReleaseStore, Catalog, Skill,
+};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
@@ -121,6 +125,10 @@ pub struct SkillRegistration {
     claude_code_intact: bool,
     codex_linked: bool,
     claude_code_linked: bool,
+    codex_update: bool,
+    claude_code_update: bool,
+    codex_resettable: bool,
+    claude_code_resettable: bool,
 }
 
 /// Pure mapping from the two install roots' records and integrity sets to the
@@ -128,10 +136,12 @@ pub struct SkillRegistration {
 /// it can be unit-tested without an AppHandle.
 fn registration(
     id: &str,
-    codex: &listen_skill_management::records::Records,
+    codex: &Records,
     codex_intact: &[String],
-    claude_code: &listen_skill_management::records::Records,
+    claude_code: &Records,
     claude_code_intact: &[String],
+    codex_update: bool,
+    claude_code_update: bool,
 ) -> SkillRegistration {
     SkillRegistration {
         codex: codex.codex.contains_key(id),
@@ -141,6 +151,10 @@ fn registration(
         claude_code_intact: claude_code_intact.iter().any(|s| s == id),
         codex_linked: false,
         claude_code_linked: false,
+        codex_update,
+        claude_code_update,
+        codex_resettable: false,
+        claude_code_resettable: false,
     }
 }
 #[tauri::command]
@@ -192,59 +206,182 @@ pub async fn read_listen_skill_prompt(
     let skill = skill.ok_or("Skill version unavailable")?;
     release.package(&skill).await?.skill_markdown()
 }
+struct InstalledTarget {
+    agent: &'static str,
+    store: Managed,
+    records: Records,
+    intact: Vec<String>,
+    link_ids: BTreeSet<String>,
+    legacy_changed: BTreeSet<String>,
+    shared_changed_and_linked: BTreeSet<String>,
+}
+
+impl InstalledTarget {
+    fn reset_kinds(&self, id: &str) -> Vec<&'static str> {
+        reset_kinds(
+            self.agent,
+            self.legacy_changed.contains(id),
+            self.shared_changed_and_linked.contains(id),
+        )
+    }
+}
+
+struct Installed {
+    codex: InstalledTarget,
+    claude_code: InstalledTarget,
+    shared: Managed,
+    links: LocalLinks,
+}
+
+fn reset_kinds(agent: &'static str, legacy_changed: bool, shared_changed_and_linked: bool) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
+    if legacy_changed {
+        kinds.push(agent);
+    }
+    if shared_changed_and_linked {
+        kinds.push("shared");
+    }
+    kinds
+}
+
+impl Installed {
+    fn target(&self, agent: &str) -> Result<&InstalledTarget, String> {
+        match agent {
+            "codex" => Ok(&self.codex),
+            "claude-code" => Ok(&self.claude_code),
+            _ => Err("unknown client".into()),
+        }
+    }
+
+    fn update_targets(&self, catalog: &Catalog) -> UpdateTargets {
+        update_targets(
+            catalog,
+            &self.codex.records,
+            &self.codex.intact,
+            &self.claude_code.records,
+            &self.claude_code.intact,
+        )
+    }
+}
+
+fn load_installed(app: &AppHandle) -> Result<Installed, String> {
+    load_installed_for(app, None)
+}
+
+// During a per-skill transaction, only hash files belonging to the planned id.
+fn load_installed_for(app: &AppHandle, only_id: Option<&str>) -> Result<Installed, String> {
+    let m = store(app)?;
+    m.recover()?;
+    let cc = claude_code_store(app)?;
+    cc.recover()?;
+    let links = local_links(app)?;
+    m.recover_migration(&links)?;
+    cc.recover_migration(&links)?;
+    let shared = shared_store(app)?;
+    shared.recover()?;
+    let mut shared_records = shared.records()?;
+    if let Some(id) = only_id {
+        shared_records.codex.retain(|key, _| key == id);
+    }
+    let shared_changed: BTreeSet<_> = shared_records.codex.iter()
+        .filter(|(_, r)| !shared.intact(r))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let load_target = |store: Managed, agent: &'static str| -> Result<InstalledTarget, String> {
+        let mut records = store.records()?;
+        if let Some(id) = only_id {
+            records.codex.retain(|key, _| key == id);
+        }
+        let legacy_ids: BTreeSet<_> = records.codex.keys().cloned().collect();
+        let link_ids: BTreeSet<_> = links.ids(agent)?.into_iter()
+            .filter(|key| only_id.is_none_or(|id| key == id))
+            .collect();
+        for id in &link_ids {
+            if let Some(r) = shared_records.codex.get(id) {
+                records.codex.entry(id.clone()).or_insert_with(|| r.clone());
+            }
+        }
+        let mut legacy_changed = BTreeSet::new();
+        let mut intact = Vec::new();
+        for (id, r) in &records.codex {
+            if store.intact(r) {
+                intact.push(r.skill.id.clone());
+                continue;
+            }
+            let shared_intact = if legacy_ids.contains(id) {
+                legacy_changed.insert(id.clone());
+                // A legacy record takes precedence in the merged view.
+                links.intact(id, agent) && shared.intact(r)
+            } else {
+                !shared_changed.contains(id) && links.intact(id, agent)
+            };
+            if shared_intact {
+                intact.push(r.skill.id.clone());
+            }
+        }
+        let shared_changed_and_linked = link_ids.intersection(&shared_changed).cloned().collect();
+        Ok(InstalledTarget {
+            agent, store, records, intact, link_ids, legacy_changed, shared_changed_and_linked,
+        })
+    };
+    let codex = load_target(m, "codex")?;
+    let claude_code = load_target(cc, "claude-code")?;
+    Ok(Installed { codex, claude_code, shared, links })
+}
+
+#[derive(Default)]
+struct UpdateTargets {
+    codex: Vec<String>,
+    claude_code: Vec<String>,
+}
+
+impl UpdateTargets {
+    fn into_plan(self) -> BTreeMap<String, Vec<&'static str>> {
+        let mut plan = BTreeMap::<_, Vec<_>>::new();
+        for (agent, ids) in [("codex", self.codex), ("claude-code", self.claude_code)] {
+            for id in ids {
+                plan.entry(id).or_default().push(agent);
+            }
+        }
+        plan
+    }
+}
+
+fn update_targets(
+    catalog: &Catalog,
+    codex: &Records,
+    codex_intact: &[String],
+    claude_code: &Records,
+    claude_code_intact: &[String],
+) -> UpdateTargets {
+    let available = |records: &Records, intact: &[String]| {
+        let mut ids: Vec<_> = records.codex.values()
+            .filter(|r| {
+                matches!(r.availability(catalog, false, intact.contains(&r.skill.id)), Availability::Update)
+            })
+            .map(|r| r.skill.id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    };
+    UpdateTargets {
+        codex: available(codex, codex_intact),
+        claude_code: available(claude_code, claude_code_intact),
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn listen_skill_snapshot(app: AppHandle) -> Result<SkillSnapshot, String> {
     let _guard = ACCESS.lock().await;
-    let m = store(&app)?;
-    m.recover()?;
-    let cc = claude_code_store(&app)?;
-    cc.recover()?;
-    let links = local_links(&app)?;
-    m.recover_migration(&links)?;
-    cc.recover_migration(&links)?;
-    let mut records = m.records()?;
-    let mut cc_records = cc.records()?;
-    let shared = shared_store(&app)?;
-    shared.recover()?;
-    let shared_records = shared.records()?;
+    let installed = load_installed(&app)?;
+    let records = &installed.codex.records;
+    let cc_records = &installed.claude_code.records;
+    let links = &installed.links;
     let custom_skills = custom_store(&app)?.list()?;
-    for (client, destination) in [("codex", &mut records.codex), ("claude-code", &mut cc_records.codex)] {
-        for id in links.ids(client)? {
-            if let Some(r) = shared_records.codex.get(&id) {
-                destination.entry(id).or_insert_with(|| r.clone());
-            }
-        }
-    }
-    let intact = records
-        .codex
-        .values()
-        .filter(|r| m.intact(r) || (shared.intact(r) && links.intact(&r.skill.id, "codex")))
-        .map(|r| r.skill.id.clone())
-        .collect::<Vec<_>>();
-    let claude_code_intact = cc_records
-        .codex
-        .values()
-        .filter(|r| cc.intact(r) || (shared.intact(r) && links.intact(&r.skill.id, "claude-code")))
-        .map(|r| r.skill.id.clone())
-        .collect::<Vec<_>>();
-    let cache = releases(&m)?.cached();
-    let updates = cache
-        .as_ref()
-        .map(|c| {
-            records
-                .codex
-                .values()
-                .filter(|r| {
-                    matches!(
-                        r.availability(&c.catalog, false, intact.contains(&r.skill.id)),
-                        listen_skill_management::records::Availability::Update
-                    )
-                })
-                .map(|r| r.skill.id.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let cache = releases(&installed.codex.store)?.cached();
+    let targets = cache.as_ref().map(|c| installed.update_targets(&c.catalog)).unwrap_or_default();
     let new_zips = cache
         .as_ref()
         .map(|c| {
@@ -267,15 +404,20 @@ pub async fn listen_skill_snapshot(app: AppHandle) -> Result<SkillSnapshot, Stri
     ids.extend(custom_skills.keys().cloned());
     ids.sort();
     ids.dedup();
-    let codex_link_ids = links.ids("codex")?;
-    let claude_link_ids = links.ids("claude-code")?;
+    let codex_link_ids = &installed.codex.link_ids;
+    let claude_link_ids = &installed.claude_code.link_ids;
     let registrations = ids
         .into_iter()
         .map(|id| {
             (
                 id.clone(),
                 {
-                    let mut state = registration(&id, &records, &intact, &cc_records, &claude_code_intact);
+                    let mut state = registration(
+                        &id, records, &installed.codex.intact, cc_records, &installed.claude_code.intact,
+                        targets.codex.contains(&id), targets.claude_code.contains(&id),
+                    );
+                    state.codex_resettable = !installed.codex.reset_kinds(&id).is_empty();
+                    state.claude_code_resettable = !installed.claude_code.reset_kinds(&id).is_empty();
                     state.codex_linked = links.intact(&id, "codex");
                     state.claude_code_linked = links.intact(&id, "claude-code");
                     if custom_skills.contains_key(&id) {
@@ -289,14 +431,15 @@ pub async fn listen_skill_snapshot(app: AppHandle) -> Result<SkillSnapshot, Stri
             )
         })
         .collect();
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
     Ok(SkillSnapshot {
         cache,
-        records,
-        intact,
-        updates,
+        records: installed.codex.records,
+        intact: installed.codex.intact,
+        updates: targets.into_plan().into_keys().collect(),
         new_zips,
         registrations,
-        clients: clients::detect(),
+        clients: clients::detect(&home),
         mcp: ["codex", "claude"]
             .into_iter()
             .map(|a| (a.to_owned(), mcp_status(&app, a).to_owned()))
@@ -323,6 +466,28 @@ pub async fn save_listen_custom_skill(app: AppHandle, skill: listen_skill_manage
 pub async fn refresh_listen_skills(app: AppHandle) -> Result<(), String> {
     releases(&store(&app)?)?.refresh().await.map(|_| ())
 }
+
+fn gate_allows(action: &str, clients: &clients::Clients) -> bool {
+    match action {
+        "install-claude-code" => true,
+        "install" => clients.codex_cli || clients.codex_desktop,
+        "export" => clients.claude_desktop,
+        _ => false,
+    }
+}
+
+fn apply_package(app: &AppHandle, m: &Managed, skill: &Skill, package: &Package, agent: &str) -> Result<(), String> {
+    let shared = shared_store(app)?;
+    shared.recover()?;
+    shared.change(skill, Some(package))?;
+    let links = local_links(app)?;
+    if m.records()?.codex.contains_key(&skill.id) {
+        m.migrate(&skill.id, agent, &links)
+    } else {
+        links.register(&skill.id, agent)
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn manage_listen_skill(app: AppHandle, id: String, action: String) -> Result<(), String> {
@@ -353,12 +518,11 @@ pub async fn manage_listen_skill(app: AppHandle, id: String, action: String) -> 
         };
         return local_links(&app)?.register(&id, client);
     }
-    let client = clients::detect();
-    match action.as_str() {
-        "install" if client.codex_cli || client.codex_desktop => {}
-        "install-claude-code" if client.claude_code => {}
-        "export" if client.claude_desktop => {}
-        _ => return Err("client unavailable".into()),
+    if action != "install-claude-code" {
+        let home = app.path().home_dir().map_err(|e| e.to_string())?;
+        if !gate_allows(&action, &clients::detect(&home)) {
+            return Err("client unavailable".into());
+        }
     }
     let release = releases(&store(&app)?)?;
     let skill = release
@@ -377,16 +541,121 @@ pub async fn manage_listen_skill(app: AppHandle, id: String, action: String) -> 
     if action == "export" {
         m.export(&skill, &package).map(|_| ())
     } else {
-        let shared = shared_store(&app)?;
-        shared.recover()?;
-        shared.change(&skill, Some(&package))?;
-        let links = local_links(&app)?;
-        if m.records()?.codex.contains_key(&id) {
-            m.migrate(&id, agent, &links)
-        } else {
-            links.register(&id, agent)
+        apply_package(&app, &m, &skill, &package, agent)
+    }
+}
+
+/// A skill that could not be updated on every planned target.
+#[derive(Debug, Default, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateFailure {
+    pub id: String,
+    pub message: String,
+}
+
+/// Results of updating the installed official skills.
+#[derive(Debug, Default, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateReport {
+    pub updated: Vec<String>,
+    pub failed: Vec<UpdateFailure>,
+}
+
+async fn update_one(app: &AppHandle, id: &str, planned: &[&str]) -> Result<bool, String> {
+    let _guard = ACCESS.lock().await;
+    let release = releases(&store(app)?)?;
+    let Some(cache) = release.cached() else { return Ok(false) };
+    let installed = load_installed_for(app, Some(id))?;
+    let mut agents = installed.update_targets(&cache.catalog)
+        .into_plan()
+        .remove(id)
+        .unwrap_or_default();
+    agents.retain(|agent| planned.contains(agent));
+    if agents.is_empty() {
+        return Ok(false);
+    }
+    let skill = cache.catalog.skills.into_iter().find(|s| s.id == id).ok_or("skill unavailable")?;
+    let package = release.package(&skill).await?;
+    for agent in agents {
+        let m = &installed.target(agent)?.store;
+        m.recover()?;
+        m.recover_migration(&installed.links)?;
+        apply_package(app, m, &skill, &package, agent)?;
+    }
+    Ok(true)
+}
+
+/// Updates each eligible skill in a separate transaction using the cached catalog.
+#[tauri::command]
+#[specta::specta]
+pub async fn update_listen_skills(app: AppHandle) -> Result<UpdateReport, String> {
+    let mut report = UpdateReport::default();
+    let plan = {
+        let _guard = ACCESS.lock().await;
+        let Some(cache) = releases(&store(&app)?)?.cached() else { return Ok(report) };
+        load_installed(&app)?.update_targets(&cache.catalog).into_plan()
+    };
+    for (id, agents) in plan {
+        match update_one(&app, &id, &agents).await {
+            Ok(true) => report.updated.push(id),
+            Ok(false) => {}
+            Err(message) => report.failed.push(UpdateFailure { id, message }),
         }
     }
+    Ok(report)
+}
+
+/// Paths of modified skill copies preserved during a reset.
+#[derive(Debug, Default, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetReport {
+    pub backups: Vec<String>,
+}
+
+/// Reinstalls an official skill after backing up its modified copies.
+#[tauri::command]
+#[specta::specta]
+pub async fn reset_listen_skill(app: AppHandle, id: String, agent: String) -> Result<ResetReport, String> {
+    let _guard = ACCESS.lock().await;
+    if !matches!(agent.as_str(), "codex" | "claude-code") {
+        return Err("unknown client".into());
+    }
+    if custom_store(&app)?.list()?.contains_key(&id) {
+        return Err("custom skills cannot be reset".into());
+    }
+    let installed = load_installed(&app)?;
+    let release = releases(&installed.codex.store)?;
+    let skill = release.cached()
+        .and_then(|c| c.catalog.skills.into_iter().find(|s| s.id == id))
+        .ok_or("skill unavailable")?;
+    if !skill.agents.contains(&agent) {
+        return Err("unsupported agent".into());
+    }
+    let target = installed.target(&agent)?;
+    let kinds = target.reset_kinds(&id);
+    if kinds.is_empty() {
+        return Err("nothing to reset".into());
+    }
+    let package = release.package(&skill).await?;
+    let backup_dir = installed.codex.store.data.join("backups");
+    let mut backups = Vec::new();
+    let result = (|| {
+        for kind in kinds {
+            let m = if kind == "shared" { &installed.shared } else { &target.store };
+            if let Some(path) = m.quarantine(&id, &backup_dir, kind)? {
+                backups.push(path.display().to_string());
+            }
+        }
+        apply_package(&app, &target.store, &skill, &package, &agent)
+    })();
+    result.map_err(|error| {
+        if backups.is_empty() {
+            error
+        } else {
+            format!("{error}; your previous files were moved to: {}", backups.join(", "))
+        }
+    })?;
+    Ok(ResetReport { backups })
 }
 
 #[tauri::command]
@@ -466,7 +735,7 @@ pub async fn open_listen_skill_agent(app: AppHandle, agent: String) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use listen_skill_management::{Skill, records::Record};
+    use listen_skill_management::records::Record;
 
     fn record(id: &str) -> Record {
         Record {
@@ -498,7 +767,7 @@ mod tests {
             .insert("recap".into(), record("recap"));
         let claude_code = listen_skill_management::records::Records::default();
         assert_eq!(
-            registration("recap", &codex, &["recap".into()], &claude_code, &[]),
+            registration("recap", &codex, &["recap".into()], &claude_code, &[], true, false),
             SkillRegistration {
                 codex: true,
                 codex_intact: true,
@@ -507,6 +776,10 @@ mod tests {
                 claude_code_intact: false,
                 codex_linked: false,
                 claude_code_linked: false,
+                codex_update: true,
+                claude_code_update: false,
+                codex_resettable: false,
+                claude_code_resettable: false,
             }
         );
     }
@@ -517,13 +790,118 @@ mod tests {
         let mut claude_code = listen_skill_management::records::Records::default();
         claude_code.codex.insert("recap".into(), record("recap"));
         // Registered for Claude Code but modified on disk (not intact).
-        let reg = registration("recap", &codex, &[], &claude_code, &[]);
+        let reg = registration("recap", &codex, &[], &claude_code, &[], false, false);
         assert!(reg.claude_code);
         assert!(!reg.claude_code_intact);
         assert!(!reg.codex);
         assert!(!reg.claude_export);
+        assert!(!reg.codex_update && !reg.claude_code_update);
         // Unregistered ids report false everywhere.
-        let none = registration("other", &codex, &[], &claude_code, &["recap".into()]);
+        let none = registration("other", &codex, &[], &claude_code, &["recap".into()], false, false);
         assert!(!none.codex && !none.claude_code && !none.claude_export);
+    }
+
+    fn catalog(versions: &[(&str, &str)]) -> Catalog {
+        Catalog {
+            schema_version: 1,
+            categories: Vec::new(),
+            skills: versions.iter().map(|&(id, version)| {
+                let mut skill = record(id).skill;
+                skill.version = version.into();
+                skill.agents.push("claude-code".into());
+                skill
+            }).collect(),
+        }
+    }
+
+    fn installs(ids: &[&str]) -> Records {
+        let mut records = Records::default();
+        for &id in ids {
+            records.codex.insert(id.into(), record(id));
+        }
+        records
+    }
+
+    #[test]
+    fn update_targets_reports_claude_code_only_installs() {
+        let targets = update_targets(
+            &catalog(&[("recap", "2.0.0")]), &Records::default(), &[],
+            &installs(&["recap"]), &["recap".into()],
+        );
+        assert!(targets.codex.is_empty());
+        assert_eq!(targets.claude_code, ["recap"]);
+    }
+
+    #[test]
+    fn update_targets_reports_both_targets_for_a_shared_copy() {
+        let records = installs(&["recap"]);
+        let intact = ["recap".into()];
+        let targets = update_targets(
+            &catalog(&[("recap", "2.0.0")]), &records, &intact, &records, &intact,
+        );
+        assert_eq!(targets.codex, ["recap"]);
+        assert_eq!(targets.claude_code, ["recap"]);
+        let plan = targets.into_plan();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan["recap"], ["codex", "claude-code"]);
+    }
+
+    #[test]
+    fn update_targets_skips_changed_and_removed_skills() {
+        let records = installs(&["changed", "removed", "current"]);
+        let intact = ["removed".into(), "current".into()];
+        let targets = update_targets(
+            &catalog(&[("changed", "2.0.0"), ("current", "1.0.0")]),
+            &records, &intact, &records, &intact,
+        );
+        assert!(targets.codex.is_empty() && targets.claude_code.is_empty());
+    }
+
+    #[test]
+    fn gate_allows_keeps_codex_and_export_strict_but_not_claude_code() {
+        let mut clients = clients::Clients {
+            codex_cli: false, codex_desktop: false, claude_desktop: false, claude_code: false,
+        };
+        assert!(gate_allows("install-claude-code", &clients));
+        for action in ["install", "export", "unknown"] {
+            assert!(!gate_allows(action, &clients));
+        }
+        clients.codex_cli = true;
+        assert!(gate_allows("install", &clients));
+        assert!(!gate_allows("export", &clients));
+        clients.codex_cli = false;
+        clients.codex_desktop = true;
+        assert!(gate_allows("install", &clients));
+        clients.claude_desktop = true;
+        assert!(gate_allows("export", &clients));
+    }
+
+    #[test]
+    fn reports_and_registration_serialize_command_fields() {
+        let report = UpdateReport {
+            updated: vec!["recap".into()],
+            failed: vec![UpdateFailure { id: "notes".into(), message: "download failed".into() }],
+        };
+        assert_eq!(serde_json::to_value(&report).unwrap(), serde_json::json!({
+            "updated": ["recap"], "failed": [{"id": "notes", "message": "download failed"}]
+        }));
+        let reset = ResetReport { backups: vec!["backup".into()] };
+        assert_eq!(serde_json::to_value(&reset).unwrap(), serde_json::json!({"backups": ["backup"]}));
+        let records = Records::default();
+        let reg = registration("recap", &records, &[], &records, &[], false, false);
+        let value = serde_json::to_value(&reg).unwrap();
+        for key in ["codexUpdate", "claudeCodeUpdate", "codexResettable", "claudeCodeResettable"] {
+            assert_eq!(value.get(key).and_then(Value::as_bool), Some(false));
+        }
+    }
+
+    #[test]
+    fn reset_kinds_selects_changed_copies_for_each_agent() {
+        for agent in ["codex", "claude-code"] {
+            assert_eq!(reset_kinds(agent, true, false), [agent]);
+            assert_eq!(reset_kinds(agent, false, true), ["shared"]);
+            assert_eq!(reset_kinds(agent, true, true), [agent, "shared"]);
+            assert!(reset_kinds(agent, false, false).is_empty());
+        }
     }
 }

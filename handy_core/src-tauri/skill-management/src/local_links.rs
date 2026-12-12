@@ -18,6 +18,51 @@ pub struct LocalLinks {
     pub targets: BTreeMap<String, PathBuf>,
 }
 
+type LinkFn<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
+
+fn create_dir_link_with(
+    primary: LinkFn<'_>,
+    fallback: Option<LinkFn<'_>>,
+    target: &Path,
+    link: &Path,
+) -> Result<(), String> {
+    let Err(first) = primary(target, link) else {
+        return Ok(());
+    };
+    let Some(fallback) = fallback else {
+        return Err(format!("could not create skill link: {first}"));
+    };
+    fallback(target, link).map_err(|second| {
+        if fs::symlink_metadata(link).is_ok() {
+            let _ = fs::remove_dir(link);
+        }
+        format!("could not create skill link: {first}; junction fallback also failed: {second}. Turn on Developer Mode (Windows Settings > System > For developers) or run Kiword Listen as administrator, then try again.")
+    })
+}
+
+#[cfg(windows)]
+fn same_path(a: &Path, b: &Path) -> bool {
+    fn normalized(path: &Path) -> Vec<u8> {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let mut result: Vec<_> = bytes
+            .strip_prefix(br"\\?\")
+            .unwrap_or(bytes)
+            .iter()
+            .map(|&byte| if byte == b'/' { b'\\' } else { byte })
+            .collect();
+        while result.last() == Some(&b'\\') {
+            result.pop();
+        }
+        result
+    }
+    normalized(a).eq_ignore_ascii_case(&normalized(b))
+}
+
+#[cfg(not(windows))]
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
 impl LocalLinks {
     pub fn ids(&self, client: &str) -> Result<Vec<String>, String> {
         if !self.targets.contains_key(client) {
@@ -56,7 +101,7 @@ impl LocalLinks {
         let Ok(actual) = fs::read_link(link) else {
             return false;
         };
-        actual == target
+        same_path(&actual, target)
     }
 
     pub fn intact(&self, id: &str, client: &str) -> bool {
@@ -70,6 +115,24 @@ impl LocalLinks {
     }
 
     pub fn register(&self, id: &str, client: &str) -> Result<(), String> {
+        #[cfg(windows)]
+        let primary: LinkFn<'_> = &|target, link| std::os::windows::fs::symlink_dir(target, link);
+        #[cfg(unix)]
+        let primary: LinkFn<'_> = &|target, link| std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let fallback: Option<LinkFn<'_>> = Some(&|target, link| junction::create(target, link));
+        #[cfg(not(windows))]
+        let fallback = None;
+        self.register_with(id, client, primary, fallback)
+    }
+
+    fn register_with(
+        &self,
+        id: &str,
+        client: &str,
+        primary: LinkFn<'_>,
+        fallback: Option<LinkFn<'_>>,
+    ) -> Result<(), String> {
         let (link, target) = self.paths(id, client)?;
         if !target.is_absolute() || !target.is_dir() {
             return Err("shared skill unavailable".into());
@@ -96,11 +159,7 @@ impl LocalLinks {
                 return Err("client skill directory is not a regular directory".into());
             }
         }
-        #[cfg(windows)]
-        let result = std::os::windows::fs::symlink_dir(&target, &link);
-        #[cfg(unix)]
-        let result = std::os::unix::fs::symlink(&target, &link);
-        result.map_err(|e| format!("could not create skill link: {e}"))?;
+        create_dir_link_with(primary, fallback, &target, &link)?;
         records
             .links
             .entry(id.into())
@@ -150,6 +209,156 @@ impl LocalLinks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn link_fixture(root: &Path) -> LocalLinks {
+        let shared = root.join("shared");
+        fs::create_dir_all(shared.join("sample")).unwrap();
+        fs::write(shared.join("sample/SKILL.md"), "shared content").unwrap();
+        LocalLinks {
+            shared,
+            state: root.join("state/links.json"),
+            targets: BTreeMap::from([("codex".into(), root.join("codex"))]),
+        }
+    }
+
+    #[test]
+    fn fallback_link_is_used_when_the_primary_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let links = link_fixture(temp.path());
+        #[cfg(windows)]
+        let fallback = |target: &Path, link: &Path| junction::create(target, link);
+        #[cfg(unix)]
+        let fallback = |target: &Path, link: &Path| std::os::unix::fs::symlink(target, link);
+        links
+            .register_with(
+                "sample",
+                "codex",
+                &|_, _| Err(io::Error::other("denied")),
+                Some(&fallback),
+            )
+            .unwrap();
+        assert!(links.intact("sample", "codex"));
+        assert_eq!(
+            fs::read(temp.path().join("codex/sample/SKILL.md")).unwrap(),
+            b"shared content"
+        );
+    }
+
+    #[test]
+    fn both_link_attempts_failing_leaves_nothing_behind() {
+        let temp = tempfile::tempdir().unwrap();
+        let links = link_fixture(temp.path());
+        let error = links
+            .register_with(
+                "sample",
+                "codex",
+                &|_, _| Err(io::Error::other("primary denied")),
+                Some(&|_, _| Err(io::Error::other("fallback denied"))),
+            )
+            .unwrap_err();
+        assert!(error.contains("primary denied") && error.contains("fallback denied"));
+        assert!(error.contains("Developer Mode"));
+        assert_eq!(
+            fs::symlink_metadata(temp.path().join("codex/sample"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!links.records().unwrap().links.contains_key("sample"));
+        assert_eq!(
+            fs::read(links.shared.join("sample/SKILL.md")).unwrap(),
+            b"shared content"
+        );
+    }
+
+    #[test]
+    fn a_failed_fallback_does_not_leave_an_empty_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let links = link_fixture(temp.path());
+        let fallback = |_: &Path, link: &Path| {
+            fs::create_dir(link)?;
+            Err(io::Error::other("incomplete fallback"))
+        };
+        let error = links
+            .register_with(
+                "sample",
+                "codex",
+                &|_, _| Err(io::Error::other("denied")),
+                Some(&fallback),
+            )
+            .unwrap_err();
+        assert!(error.contains("incomplete fallback"));
+        assert_eq!(
+            fs::symlink_metadata(temp.path().join("codex/sample"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_path_ignores_verbatim_prefix_and_case_on_windows() {
+        let plain = Path::new(r"C:\Users\x\Skills\a");
+        assert!(same_path(plain, Path::new(r"\\?\c:\users\x\skills\a\")));
+        assert!(same_path(plain, Path::new("c:/Users/x/Skills/a/")));
+        assert!(!same_path(plain, Path::new(r"C:\Users\x\Skills\b")));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn same_path_compares_paths_exactly() {
+        assert!(same_path(Path::new("skills/a"), Path::new("skills/a")));
+        assert!(!same_path(Path::new("skills/a"), Path::new("Skills/a")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_is_verified_and_removed_only_while_it_points_to_the_shared_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let links = link_fixture(temp.path());
+        let register = || {
+            links.register_with(
+                "sample",
+                "codex",
+                &|_, _| Err(io::Error::from_raw_os_error(1314)),
+                Some(&|target, link| junction::create(target, link)),
+            )
+        };
+        let (link, target) = links.paths("sample", "codex").unwrap();
+        register().unwrap();
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(links.intact("sample", "codex"));
+        assert_eq!(
+            fs::read(link.join("SKILL.md")).unwrap(),
+            fs::read(target.join("SKILL.md")).unwrap()
+        );
+        links.unregister("sample", "codex").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            fs::read(target.join("SKILL.md")).unwrap(),
+            b"shared content"
+        );
+
+        register().unwrap();
+        fs::remove_dir(&link).unwrap();
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        junction::create(&other, &link).unwrap();
+        assert!(!links.intact("sample", "codex"));
+        assert!(links.unregister("sample", "codex").is_err());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
     #[test]
     fn links_are_per_client_and_removal_preserves_shared_skill() {
         let temp = tempfile::tempdir().unwrap();
