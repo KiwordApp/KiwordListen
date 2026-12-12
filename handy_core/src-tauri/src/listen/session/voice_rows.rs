@@ -359,7 +359,7 @@ mod tests {
     fn renaming_a_cluster_applies_to_existing_and_later_rows() {
         let mut f = fixture();
         f.accept(0, 3000, "before", Some(label(&[(0, 3000, "s0", 1)])));
-        f.storage.rename_meeting_speaker(f.meeting, "s0", "Ada").unwrap();
+        f.storage.rename_meeting_speaker(f.meeting, "s0", "Ada", None).unwrap();
         assert_eq!(f.persisted(), [row("Ada", "before")]);
         f.accept(10000, 12000, "after", Some(label(&[(10000, 12000, "s0", 1)])));
         assert_eq!(f.persisted(), [row("Ada", "before"), row("Ada", "after")]);

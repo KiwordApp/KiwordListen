@@ -11,7 +11,9 @@ use crate::adapters::meeting_detection::win_monitor::MeetingDetectedEvent;
 use super::processes::{ensure_process_eligible, list_capture_processes, CaptureProcess};
 use super::session::{SessionManager, SessionMode};
 use super::status_overlay::ListenSessionStateEvent;
-use super::storage::{MeetingDetail, MeetingSpeaker, MeetingSummary, StorageManager, SummarySection};
+use super::storage::{
+    MeetingDetail, MeetingSpeaker, MeetingSummary, SpeakerCandidate, StorageManager, SummarySection,
+};
 use crate::settings::SpeakerAttributionMode;
 
 #[derive(Clone, Debug, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
@@ -31,13 +33,48 @@ pub fn listen_list_meeting_speakers(
     storage.list_meeting_speakers(meeting_id).map_err(|e| e.to_string())
 }
 
+/// Roster names whose mic was open while the cluster spoke, best fit first.
+#[tauri::command]
+#[specta::specta]
+pub fn listen_list_speaker_candidates(
+    storage: State<'_, Arc<StorageManager>>, meeting_id: i64, cluster_key: String,
+) -> Result<Vec<SpeakerCandidate>, String> {
+    storage.speaker_candidates(meeting_id, &cluster_key).map_err(|e| e.to_string())
+}
+
+/// `uia_name` is the roster name picked as the candidate; it becomes an alias of the
+/// person when they are called something else.
 #[tauri::command]
 #[specta::specta]
 pub fn listen_rename_meeting_speaker(
     app: AppHandle, storage: State<'_, Arc<StorageManager>>,
-    meeting_id: i64, cluster_key: String, name: String,
+    meeting_id: i64, cluster_key: String, name: String, uia_name: Option<String>,
 ) -> Result<(), String> {
-    storage.rename_meeting_speaker(meeting_id, &cluster_key, &name).map_err(|e| e.to_string())?;
+    storage
+        .rename_meeting_speaker(meeting_id, &cluster_key, &name, uia_name.as_deref())
+        .map_err(|e| e.to_string())?;
+    speakers_changed(&app, meeting_id);
+    Ok(())
+}
+
+/// Accept an automatic name; the automatic naming never changes it afterwards.
+#[tauri::command]
+#[specta::specta]
+pub fn listen_confirm_meeting_speaker(
+    app: AppHandle, storage: State<'_, Arc<StorageManager>>, meeting_id: i64, cluster_key: String,
+) -> Result<(), String> {
+    storage.confirm_meeting_speaker(meeting_id, &cluster_key).map_err(|e| e.to_string())?;
+    speakers_changed(&app, meeting_id);
+    Ok(())
+}
+
+/// Set a cluster back to "Speaker N" and keep the automatic naming away from it.
+#[tauri::command]
+#[specta::specta]
+pub fn listen_clear_meeting_speaker(
+    app: AppHandle, storage: State<'_, Arc<StorageManager>>, meeting_id: i64, cluster_key: String,
+) -> Result<(), String> {
+    storage.clear_meeting_speaker(meeting_id, &cluster_key).map_err(|e| e.to_string())?;
     speakers_changed(&app, meeting_id);
     Ok(())
 }

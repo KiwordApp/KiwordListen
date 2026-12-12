@@ -88,6 +88,11 @@ impl SpeakerTimeline {
         self.self_name.as_deref()
     }
 
+    /// Every name's speaking spans (a span is a stretch with the mic open).
+    pub(crate) fn spans(&self) -> impl Iterator<Item = (&str, &[(u64, u64)])> {
+        self.spans.iter().map(|(name, spans)| (name.as_str(), spans.as_slice()))
+    }
+
     /// Total duration of `name`'s speaking spans inside `[start, end]`.
     pub fn overlap_ms(&self, name: &str, start: u64, end: u64) -> u64 {
         self.spans.get(name).map_or(0, |spans| {
