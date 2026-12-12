@@ -261,6 +261,39 @@ export function MeetingModule({
     };
   }, [activeState]);
 
+  // A speaker's name changes while recording: the app names a voice cluster from the
+  // Teams mic state, or the user renames one in History. The rows are already rewritten
+  // in storage; swap the name on the lines the list holds instead of leaving each with
+  // the label it was first shown under. Lines keep their place; only `speaker` changes.
+  const meetingIdRef = useRef<number | null>(null);
+  meetingIdRef.current = meetingId;
+  useEffect(() => {
+    const unlisten = events.listenSpeakersChangedEvent.listen((event) => {
+      if (event.payload.meeting_id !== meetingIdRef.current) return;
+      void (async () => {
+        const detail = await commands.getListenMeeting(event.payload.meeting_id);
+        if (detail.status !== "ok" || detail.data === null) return;
+        const names = new Map(
+          detail.data.segments.map((seg) => [
+            seg.start_ms,
+            seg.speaker_label ?? seg.speaker_name ?? "",
+          ]),
+        );
+        setTranscripts((prev) =>
+          prev.map((line) => {
+            const name = names.get(line.start_ms);
+            return name === undefined || name === (line.speaker ?? "")
+              ? line
+              : { ...line, speaker: name };
+          }),
+        );
+      })();
+    });
+    return () => {
+      void unlisten.then((unlistenFn) => unlistenFn());
+    };
+  }, []);
+
   // Streaming caption stream (`StreamCaptionEvent`) is active when the user
   // picked a streaming-capable model. It pushes tentative lines and then
   // finalises them; lines are keyed by `line_id` so rewrites happen in place

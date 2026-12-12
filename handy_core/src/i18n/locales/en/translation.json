@@ -942,7 +942,17 @@
         "mergeLabel": "Merge into",
         "mergeBody": "All lines by {{name}} move to the chosen speaker. This cannot be undone.",
         "mergeAction": "Merge",
-        "error": "Could not update the speaker"
+        "error": "Could not update the speaker",
+        "auto": "Auto-identified",
+        "autoHint": "Named automatically from the Teams microphone state. Confirm it or change it.",
+        "confirm": "Confirm this name",
+        "clear": "Set to unknown",
+        "candidates": "From the meeting roster",
+        "candidatesHint": "These people had a microphone open while this speaker talked.",
+        "noCandidates": "No name on the roster fits this speaker.",
+        "existing": "People you already have",
+        "existingPlaceholder": "Pick a person",
+        "coverage": "mic open {{percent}}%"
       }
     },
     "speakers": {

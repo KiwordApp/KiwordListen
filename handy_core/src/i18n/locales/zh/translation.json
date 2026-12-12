@@ -939,7 +939,17 @@
         "mergeLabel": "合并到",
         "mergeBody": "{{name}} 的所有发言会并入所选发言人，此操作无法撤销。",
         "mergeAction": "合并",
-        "error": "无法更新发言人"
+        "error": "无法更新发言人",
+        "auto": "自动识别",
+        "autoHint": "根据 Teams 麦克风状态自动命名，请确认或更正。",
+        "confirm": "确认这个名字",
+        "clear": "设为未知",
+        "candidates": "来自参会名单",
+        "candidatesHint": "该发言人说话时，这些人开着麦克风。",
+        "noCandidates": "参会名单里没有符合的人。",
+        "existing": "已有的人",
+        "existingPlaceholder": "选择一个人",
+        "coverage": "开麦 {{percent}}%"
       }
     },
     "speakers": {
