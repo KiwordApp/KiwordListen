@@ -1144,6 +1144,28 @@ async manageListenSkill(id: string, action: string) : Promise<Result<null, strin
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Updates each eligible skill in a separate transaction using the cached catalog.
+ */
+async updateListenSkills() : Promise<Result<UpdateReport, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_listen_skills") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Reinstalls an official skill after backing up its modified copies.
+ */
+async resetListenSkill(id: string, agent: string) : Promise<Result<ResetReport, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("reset_listen_skill", { id, agent }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async openListenSkillAgent(agent: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("open_listen_skill_agent", { agent }) };
@@ -1358,6 +1380,7 @@ meetingDetectedEvent: MeetingDetectedEvent,
 meetingEndedEvent: MeetingEndedEvent,
 streamCaptionEvent: StreamCaptionEvent,
 streamPhaseEvent: StreamPhaseEvent,
+streamStallEvent: StreamStallEvent,
 streamTextEvent: StreamTextEvent
 }>({
 historyUpdatePayload: "history-update-payload",
@@ -1373,6 +1396,7 @@ meetingDetectedEvent: "meeting-detected-event",
 meetingEndedEvent: "meeting-ended-event",
 streamCaptionEvent: "stream-caption-event",
 streamPhaseEvent: "stream-phase-event",
+streamStallEvent: "stream-stall-event",
 streamTextEvent: "stream-text-event"
 })
 
@@ -1824,6 +1848,10 @@ export type PermissionAccess = "allowed" | "denied" | "unknown"
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean }
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
 export type Records = { codex: Partial<{ [key in string]: SkillRecord }>; claude_exports: Partial<{ [key in string]: SkillRecord }> }
+/**
+ * Paths of modified skill copies preserved during a reset.
+ */
+export type ResetReport = { backups: string[] }
 export type SecretMap = Partial<{ [key in string]: string }>
 export type SecureInputStatus = { 
 /**
@@ -1883,7 +1911,7 @@ export type SkillRecord = { skill: Skill; location: string; files: Partial<{ [ke
 /**
  * Registration state of one skill across the three agent targets.
  */
-export type SkillRegistration = { codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; codexLinked: boolean; claudeCodeLinked: boolean }
+export type SkillRegistration = { codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; codexLinked: boolean; claudeCodeLinked: boolean; codexUpdate: boolean; claudeCodeUpdate: boolean; codexResettable: boolean; claudeCodeResettable: boolean }
 export type SkillSnapshot = { cache: Cache | null; records: Records; intact: string[]; updates: string[]; newZips: string[]; registrations: Partial<{ [key in string]: SkillRegistration }>; clients: Clients; mcp: Partial<{ [key in string]: string }>; customSkills: CustomSkill[] }
 export type SoundTheme = "marimba" | "pop" | "custom"
 /**
@@ -1973,6 +2001,13 @@ export type StreamPhaseEvent = { phase: StreamPhase;
  */
 kind?: StreamWorkKind | null }
 /**
+ * Emitted while the live stream's audio feed is quiet. `true` means no audio
+ * has reached the stream worker for a while; it repeats on every further
+ * timeout so a webview that mounts mid-stall catches up. `false` follows once
+ * audio flows again or the stream ends.
+ */
+export type StreamStallEvent = { stalled: boolean }
+/**
  * Live transcription snapshot emitted to the overlay during a streaming run.
  * `committed` is the append-only, flicker-free prefix; `tentative` is the
  * volatile suffix the model may still rewrite.
@@ -1994,6 +2029,14 @@ export type SummarySection = { title: string; content: string }
 export type Theme = "system" | "light" | "dark"
 export type TranscribeAcceleratorSetting = "auto" | "cpu" | "gpu"
 export type TypingTool = "auto" | "wtype" | "kwtype" | "dotool" | "ydotool" | "xdotool"
+/**
+ * A skill that could not be updated on every planned target.
+ */
+export type UpdateFailure = { id: string; message: string }
+/**
+ * Results of updating the installed official skills.
+ */
+export type UpdateReport = { updated: string[]; failed: UpdateFailure[] }
 export type VadBackend = "silero" | "earshot"
 export type WindowsMicrophonePermissionStatus = { supported: boolean; overall_access: PermissionAccess; device_access: PermissionAccess; app_access: PermissionAccess; desktop_app_access: PermissionAccess }
 

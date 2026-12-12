@@ -103,6 +103,9 @@ export function MeetingModule({
   // (ListenLoopbackSilentEvent, e.g. Teams), so the other participants are
   // not being transcribed; kept for the rest of the session.
   const [loopbackSilent, setLoopbackSilent] = useState(false);
+  // The live stream lost its audio feed (StreamStallEvent, e.g. a headset
+  // disconnected); cleared when audio resumes and when the session ends.
+  const [audioStalled, setAudioStalled] = useState(false);
   // Active meeting id, revealed by the first transcript event or by
   // rehydration; null until then. State (not a ref) so the record panels
   // re-render and start fetching their own slices once the id exists.
@@ -170,6 +173,7 @@ export function MeetingModule({
       if (event.payload.state === "idle" || event.payload.state === "done") {
         activeSpeakerRef.current = null;
         setLoopbackSilent(false);
+        setAudioStalled(false);
       }
 
       setSession(event.payload);
@@ -365,6 +369,16 @@ export function MeetingModule({
   useEffect(() => {
     const unlisten = events.listenLoopbackSilentEvent.listen(() => {
       setLoopbackSilent(true);
+    });
+    return () => {
+      void unlisten.then((unlistenFn) => unlistenFn());
+    };
+  }, []);
+
+  // The live stream stopped receiving audio (device lost, capture died).
+  useEffect(() => {
+    const unlisten = events.streamStallEvent.listen((event) => {
+      setAudioStalled(event.payload.stalled);
     });
     return () => {
       void unlisten.then((unlistenFn) => unlistenFn());
@@ -668,6 +682,19 @@ export function MeetingModule({
                 }}
               />
             </div>
+            {audioStalled && (
+              <div
+                role="alert"
+                className="mt-3 rounded-kw-md bg-kw-warning/10 p-3"
+              >
+                <p className="text-xs font-medium text-kw-warning">
+                  {t("listen.meeting.audioStalledTitle")}
+                </p>
+                <p className="mt-1 text-xs text-kw-text-secondary">
+                  {t("listen.meeting.audioStalledHint")}
+                </p>
+              </div>
+            )}
             {loopbackSilent && (
               <div
                 role="status"

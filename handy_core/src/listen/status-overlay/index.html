@@ -180,6 +180,12 @@
         background: var(--kw-color-info);
         animation: kw-status-pulse 0.8s ease-in-out infinite;
       }
+      /* Audio feed lost (StreamStallEvent): amber, fast pulse. Declared last
+         so it wins over the state colour of the dot it is combined with. */
+      .status-dot.stalled {
+        background: var(--kw-color-warning);
+        animation: kw-status-pulse 0.8s ease-in-out infinite;
+      }
       @keyframes kw-status-pulse {
         50% {
           opacity: 0.35;

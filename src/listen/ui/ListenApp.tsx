@@ -1,5 +1,6 @@
 import { SkillLibrary } from "@listen/features/skills/SkillLibrary";
-import { warmSkillCatalog } from "@listen/features/skills/skillCatalogStore";
+import { SkillsNavBadge } from "@listen/features/skills/SkillsNavBadge";
+import { checkSkillCatalog, warmSkillCatalog } from "@listen/features/skills/skillCatalogStore";
 import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -100,7 +101,11 @@ function KiwordSettingsNav({
 
 export function ListenApp({ renderSettingsContent }: ListenAppProps) {
   const { t } = useTranslation();
-  useEffect(() => { void warmSkillCatalog(); }, []);
+  useEffect(() => {
+    void warmSkillCatalog();
+    const timer = window.setInterval(() => void checkSkillCatalog(), 30 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [active, setActive] = useState<ListenModule>("meeting");
   const [settingsSection, setSettingsSection] =
     useState<SidebarSection>("general");
@@ -127,6 +132,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
           >
             <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
             {t(labelKey)}
+            {id === "skills" && <SkillsNavBadge />}
           </KiwordButton>
         ))}
       </nav>
