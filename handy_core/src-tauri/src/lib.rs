@@ -791,6 +791,8 @@ pub fn run(cli_args: CliArgs) {
             listen::commands::create_listen_speaker,
             listen::commands::rename_listen_speaker,
             listen::commands::delete_listen_speaker,
+            listen::commands::set_listen_person_kind,
+            listen::commands::set_listen_person_self,
             listen::skills::read_listen_skill_prompt,
             listen::skills::listen_skill_snapshot,
             listen::skills::save_listen_custom_skill,

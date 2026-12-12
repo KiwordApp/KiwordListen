@@ -12,11 +12,14 @@ use specta::Type;
 
 use super::storage::StorageManager;
 
-/// One directory entry as seen by the UI.
+/// One directory entry as seen by the UI. `kind` is 'person' or 'shared' (a
+/// meeting-room account behind several people); `is_self` marks the local user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 pub struct ContactEntry {
     pub id: i64,
     pub name: String,
+    pub kind: String,
+    pub is_self: bool,
 }
 
 /// Read/write surface for the speaker directory (FR-12). `delete` must fall
@@ -45,7 +48,7 @@ impl ContactProvider for LocalContactProvider {
             .storage
             .list_speakers()?
             .into_iter()
-            .map(|(id, name)| ContactEntry { id, name })
+            .map(|p| ContactEntry { id: p.id, name: p.name, kind: p.kind, is_self: p.is_self })
             .collect())
     }
 
