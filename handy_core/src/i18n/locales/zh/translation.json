@@ -7,7 +7,8 @@
     "model": "模型",
     "quit": "退出",
     "cancel": "取消",
-    "secureInputWarning": "⚠ 快捷键被 Secure Input 阻止"
+    "secureInputWarning": "⚠ 快捷键被 Secure Input 阻止",
+    "audioStalled": "⚠ 音频中断"
   },
   "sidebar": {
     "general": "通用",
@@ -827,7 +828,9 @@
       "dismiss": "忽略",
       "micRecording": "会议发言中：正在收录麦克风，点击暂停",
       "micSuspended": "麦克风已暂停录制，点击恢复",
-      "micAutoSuspended": "检测到会议已静音，麦克风已暂停录制，点击恢复"
+      "micAutoSuspended": "检测到会议已静音，麦克风已暂停录制，点击恢复",
+      "audioStalled": "音频中断",
+      "audioStalledHint": "没有音频进入识别。音频恢复后会自动继续；长时间没有恢复，请先暂停再继续。"
     },
     "app": {
       "nav": {
@@ -897,7 +900,9 @@
       "transcriptErrorTitle": "部分音频转写失败。",
       "transcriptErrorHint": "录音仍在继续；该部分可能不会出现在已保存的记录中。",
       "loopbackSilentTitle": "无法采集该应用的通话声音",
-      "loopbackSilentHint": "Windows 不允许按应用采集通话类音频（例如 Teams 会议），其他参会人的发言不会被转写；你的麦克风仍在正常转写。"
+      "loopbackSilentHint": "Windows 不允许按应用采集通话类音频（例如 Teams 会议），其他参会人的发言不会被转写；你的麦克风仍在正常转写。",
+      "audioStalledTitle": "音频中断，识别暂停等待中",
+      "audioStalledHint": "已有几秒没有音频进入识别，例如耳机断开或输出设备被切换。音频恢复后会自动继续；一直没有恢复，请先暂停再继续。"
     },
     "record": {
       "tabs": {

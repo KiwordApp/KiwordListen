@@ -819,6 +819,7 @@ pub fn run(cli_args: CliArgs) {
             managers::transcription::StreamTextEvent,
             managers::transcription::StreamCaptionEvent,
             managers::transcription::StreamPhaseEvent,
+            managers::transcription::StreamStallEvent,
             listen::status_overlay::ListenSessionStateEvent,
             listen::session::ListenTranscriptEvent,
             listen::session::ListenTranscriptFailed,

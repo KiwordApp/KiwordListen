@@ -1297,6 +1297,7 @@ meetingDetectedEvent: MeetingDetectedEvent,
 meetingEndedEvent: MeetingEndedEvent,
 streamCaptionEvent: StreamCaptionEvent,
 streamPhaseEvent: StreamPhaseEvent,
+streamStallEvent: StreamStallEvent,
 streamTextEvent: StreamTextEvent
 }>({
 historyUpdatePayload: "history-update-payload",
@@ -1312,6 +1313,7 @@ meetingDetectedEvent: "meeting-detected-event",
 meetingEndedEvent: "meeting-ended-event",
 streamCaptionEvent: "stream-caption-event",
 streamPhaseEvent: "stream-phase-event",
+streamStallEvent: "stream-stall-event",
 streamTextEvent: "stream-text-event"
 })
 
@@ -1884,6 +1886,13 @@ export type StreamPhaseEvent = { phase: StreamPhase;
  * Present only when `phase` is `Working`.
  */
 kind?: StreamWorkKind | null }
+/**
+ * Emitted while the live stream's audio feed is quiet. `true` means no audio
+ * has reached the stream worker for a while; it repeats on every further
+ * timeout so a webview that mounts mid-stall catches up. `false` follows once
+ * audio flows again or the stream ends.
+ */
+export type StreamStallEvent = { stalled: boolean }
 /**
  * Live transcription snapshot emitted to the overlay during a streaming run.
  * `committed` is the append-only, flicker-free prefix; `tentative` is the

@@ -57,6 +57,7 @@ impl TrayIconState {
 struct MenuInputs {
     busy: bool,
     warning: bool,
+    audio_stalled: bool,
     model_loaded: bool,
     selected_model: String,
     /// `(id, name)` of downloaded models, sorted by name.
@@ -75,6 +76,8 @@ struct TrayDesired {
 struct TrayInner {
     /// Intent set by [`set_tray_state`].
     icon_state: TrayIconState,
+    /// Intent set by [`set_audio_stalled`]: the live stream lost its audio.
+    audio_stalled: bool,
     /// Latest computed snapshot, waiting to be (or just) applied.
     desired: Option<TrayDesired>,
     /// Icon the native tray currently shows. Only updated when `set_icon`
@@ -102,6 +105,7 @@ impl TrayState {
     pub fn new() -> Self {
         Self(Mutex::new(TrayInner {
             icon_state: TrayIconState::Idle,
+            audio_stalled: false,
             desired: None,
             applied_icon: None,
             applied_menu: None,
@@ -214,9 +218,34 @@ pub fn get_icon_path(theme: AppTheme, state: TrayIconState, warning: bool) -> &'
     }
 }
 
+/// Icon shown while the live stream is not receiving audio: the idle icon with
+/// an amber warning badge. Like `warning`, it only replaces the idle icon so an
+/// in-flight recording stays recognizable.
+fn stalled_icon_path(theme: AppTheme) -> &'static str {
+    match theme {
+        AppTheme::Dark => "resources/tray_idle_stalled.png",
+        AppTheme::Light => "resources/tray_idle_stalled_dark.png",
+        // The pink hand already ships with a warning badge.
+        AppTheme::Colored => "resources/handy_warning.png",
+    }
+}
+
 /// Sets the recording state shown by the tray (icon + Cancel/model menu).
 pub fn set_tray_state(app: &AppHandle, state: TrayIconState) {
     sync_tray_with(app, |inner| inner.icon_state = state);
+}
+
+/// Shows or clears the audio-interrupted badge (icon, menu line and tooltip).
+/// The live stream repeats `true` every few seconds while a stall lasts, so an
+/// unchanged value returns without touching the tray.
+pub fn set_audio_stalled(app: &AppHandle, stalled: bool) {
+    let Some(state) = app.try_state::<TrayState>() else {
+        return;
+    };
+    if state.lock().audio_stalled == stalled {
+        return;
+    }
+    sync_tray_with(app, |inner| inner.audio_stalled = stalled);
 }
 
 /// Re-syncs the tray after something other than the recording state changed
@@ -249,11 +278,11 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
 
     // Record intent and claim a sequence number in one critical section, so
     // sequence order == the order in which state changes were requested.
-    let (seq, icon_state) = {
+    let (seq, icon_state, audio_stalled) = {
         let mut inner = state.lock();
         update(&mut inner);
         inner.next_seq += 1;
-        (inner.next_seq, inner.icon_state)
+        (inner.next_seq, inner.icon_state, inner.audio_stalled)
     };
 
     // Tray not built yet (early secure-input monitor callbacks). The intent
@@ -262,7 +291,7 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
         return;
     }
 
-    let desired = compute_desired(app, icon_state);
+    let desired = compute_desired(app, icon_state, audio_stalled);
 
     // Decode the icon off the main thread, once per path, outside the lock.
     let needs_icon = !state.lock().icons.contains_key(desired.icon_path);
@@ -309,7 +338,7 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
     }
 }
 
-fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
+fn compute_desired(app: &AppHandle, icon_state: TrayIconState, audio_stalled: bool) -> TrayDesired {
     let settings = settings::get_settings(app);
     let theme = get_current_theme(app);
     let warning = crate::secure_input::tray_warning_active(app);
@@ -324,11 +353,18 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
         .collect();
     downloaded_models.sort_by(|a, b| a.1.cmp(&b.1));
 
+    let icon_path = if audio_stalled && icon_state == TrayIconState::Idle {
+        stalled_icon_path(theme)
+    } else {
+        get_icon_path(theme, icon_state, warning)
+    };
+
     TrayDesired {
-        icon_path: get_icon_path(theme, icon_state, warning),
+        icon_path,
         menu: MenuInputs {
             busy: icon_state.is_busy(),
             warning,
+            audio_stalled,
             model_loaded,
             selected_model: settings.selected_model,
             downloaded_models,
@@ -479,6 +515,26 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
         None
     };
 
+    // Audio-interrupted entry: informational (disabled), slotted in below the
+    // version line like the Secure Input entry. Locales without the string fall
+    // back to English.
+    let audio_stalled_item = if inputs.audio_stalled {
+        let label = if strings.audio_stalled.is_empty() {
+            get_tray_translations(Some("en".to_string())).audio_stalled
+        } else {
+            strings.audio_stalled.clone()
+        };
+        Some(MenuItem::with_id(
+            app,
+            "audio_stalled",
+            &label,
+            false,
+            None::<&str>,
+        )?)
+    } else {
+        None
+    };
+
     // Platform-specific accelerators
     #[cfg(target_os = "macos")]
     let (settings_accelerator, quit_accelerator) = (Some("Cmd+,"), Some("Cmd+Q"));
@@ -590,6 +646,11 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
         menu.insert(&separator()?, 3)?;
         tooltip = format!("{} — {}", tooltip, warning_item.text().unwrap_or_default());
     }
+    if let Some(item) = audio_stalled_item {
+        menu.insert(&item, 2)?;
+        menu.insert(&separator()?, 3)?;
+        tooltip = format!("{} — {}", tooltip, item.text().unwrap_or_default());
+    }
 
     Ok((menu, tooltip))
 }
@@ -661,7 +722,10 @@ pub fn copy_last_transcript(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{last_transcript_text, load_tray_icon, MenuInputs, TrayDesired, TrayIconState};
+    use super::{
+        last_transcript_text, load_tray_icon, stalled_icon_path, AppTheme, MenuInputs, TrayDesired,
+        TrayIconState,
+    };
     use crate::managers::history::HistoryEntry;
 
     fn build_entry(transcription: &str, post_processed: Option<&str>) -> HistoryEntry {
@@ -682,6 +746,7 @@ mod tests {
         MenuInputs {
             busy,
             warning: false,
+            audio_stalled: false,
             model_loaded: true,
             selected_model: "small".to_string(),
             downloaded_models: vec![("small".to_string(), "Small".to_string())],
@@ -733,5 +798,27 @@ mod tests {
     #[test]
     fn idle_and_busy_menus_differ() {
         assert_ne!(inputs(false), inputs(true));
+    }
+
+    #[test]
+    fn audio_stalled_changes_the_menu_inputs() {
+        let stalled = MenuInputs {
+            audio_stalled: true,
+            ..inputs(false)
+        };
+        assert_ne!(inputs(false), stalled);
+    }
+
+    #[test]
+    fn stalled_icons_exist_and_decode_for_every_theme() {
+        for theme in [AppTheme::Dark, AppTheme::Light, AppTheme::Colored] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(stalled_icon_path(theme.clone()));
+            assert!(
+                load_tray_icon(Ok(path.clone())).is_ok(),
+                "{theme:?}: {} should be a decodable icon",
+                path.display()
+            );
+        }
     }
 }
