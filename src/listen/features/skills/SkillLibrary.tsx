@@ -1,6 +1,6 @@
 import { ArrowLeft, ChevronRight, RefreshCw, Search } from "lucide-react";
 import "./skills.css";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 import { useTranslation } from "react-i18next";
@@ -8,7 +8,8 @@ import { KiwordButton } from "../../ui/components/KiwordButton";
 import { Modal } from "../../ui/components/Modal";
 import { McpSettingsModule } from "../mcp-settings/McpSettingsModule";
 
-import type { Skill, SkillRecord } from "@/bindings";
+import type { McpStatusSnapshot, Skill, SkillRecord } from "@/bindings";
+import { claudeCodeMcpLabel } from "./mcpStatus";
 import { OfficialPrompt } from "./SkillPrompts";
 type Agent = "codex" | "claude" | "claude-code";
 import {
@@ -17,6 +18,10 @@ import {
   useSkillCatalog,
   warmSkillCatalog,
 } from "./skillCatalogStore";
+type UpdateReport = { updated: string[]; failed: { id: string; message: string }[] };
+type ResetReport = { backups: string[] };
+type McpLabel = ReturnType<typeof claudeCodeMcpLabel>;
+
 export function SkillLibrary({
   recording,
 }: {
@@ -35,6 +40,13 @@ export function SkillLibrary({
   const [target, setTarget] = useState<Agent>();
   const [confirmed, confirm] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resetReport, setResetReport] = useState<ResetReport>();
+  const [updateReport, setUpdateReport] = useState<UpdateReport>();
+  const viewRevision = useRef(0);
+  const [ccMcp, setCcMcp] = useState<McpLabel>();
+  const [probeRevision, setProbeRevision] = useState(0);
+  const probe = useRef<{ revision: number; result: Promise<McpLabel> }>();
   const [settings, setSettings] = useState(false);
   const [copied, setCopied] = useState(false);
   const [all, setAll] = useState(false);
@@ -83,7 +95,7 @@ export function SkillLibrary({
     a === "codex"
       ? data?.clients.codex_cli || data?.clients.codex_desktop
       : a === "claude-code"
-        ? data?.clients.claude_code
+        ? true
         : data?.clients.claude_desktop;
   const agents =
     current?.agents.filter(
@@ -92,17 +104,47 @@ export function SkillLibrary({
         !!available(a),
     ) ?? [];
   const agent = target && agents.includes(target) ? target : agents[0];
+  const needsProbe = agent === "claude-code" && !!current?.mcp.length && !settings;
+  useEffect(() => {
+    if (!needsProbe || ccMcp !== undefined) return;
+    if (probe.current?.revision !== probeRevision) {
+      // An explicit recheck waits for any earlier request to finish.
+      const result = Promise.resolve(probe.current?.result)
+        .then(() => invoke<McpStatusSnapshot>("get_mcp_status"))
+        .then((s) => claudeCodeMcpLabel(s.claudeCode, s.claudeDesktop))
+        .catch(() => "unknown" as const);
+      probe.current = { revision: probeRevision, result };
+    }
+    let active = true;
+    void probe.current.result.then((value) => {
+      if (active) setCcMcp(value);
+    });
+    return () => { active = false; };
+  }, [needsProbe, ccMcp, probeRevision]);
+  function recheckMcp() {
+    setCcMcp(undefined);
+    setProbeRevision((revision) => revision + 1);
+  }
   const custom = customSkills.find((s) => s.id === selected);
   const installed = custom ? !!data?.registrations?.[selected]?.codexIntact : data?.intact.includes(selected);
   const exported = data?.records.claude_exports[selected];
-  // Per-target registration view from the snapshot drives the claude-code
-  // install/uninstall actions (registered-but-changed folders reinstall
-  // instead of uninstalling, mirroring the Codex "changed" handling).
-  const reg = data?.registrations?.[selected] as ({ codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; codexLinked?: boolean; claudeCodeLinked?: boolean }) | undefined;
+  const reg = data?.registrations?.[selected] as ({
+    codex: boolean; codexIntact: boolean; codexLinked?: boolean;
+    claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; claudeCodeLinked?: boolean;
+    codexUpdate?: boolean; claudeCodeUpdate?: boolean;
+    codexResettable?: boolean; claudeCodeResettable?: boolean;
+  }) | undefined;
   const ccRegistered = !!reg?.claudeCode;
   const ccInstalled = !!reg?.claudeCodeIntact;
   const catalogued = !!custom || listed.some((s) => s.id === selected);
+  const canReset = catalogued && !custom &&
+    ((agent === "codex" && reg?.codexResettable) ||
+      (agent === "claude-code" && reg?.claudeCodeResettable));
   function select(id: string) {
+    viewRevision.current++;
+    setResetting(false);
+    setResetReport(undefined);
+    setUpdateReport(undefined);
     setSelected(id);
     setTarget(undefined);
     confirm(false);
@@ -186,7 +228,18 @@ export function SkillLibrary({
                 {new Date(data.cache.checked * 1000).toLocaleDateString()}
               </time>
             )}
-            {btn("refresh", () => void refreshSkills(), !!busy || refreshing)}
+            {btn("refresh", () => {
+              setUpdateReport(undefined);
+              void refreshSkills();
+            }, !!busy || refreshing)}
+            {(data?.updates.length ?? 0) > 0 && btn("updateAll", () => {
+              setUpdateReport(undefined);
+              const revision = viewRevision.current;
+              void run("update-all", async () => {
+                const report = await invoke<UpdateReport>("update_listen_skills");
+                if (revision === viewRevision.current) setUpdateReport(report);
+              });
+            }, !!busy || refreshing)}
           </div>
         )}
       </header>
@@ -208,12 +261,13 @@ export function SkillLibrary({
         <>
           {btn("back", () => {
             setSettings(false);
+            recheckMcp();
             void load().catch((e) => setError(String(e)));
           })}
-          {agent === "claude" ? (
-            <McpSettingsModule />
-          ) : (
+          {agent === "codex" ? (
             <p>{label("codexMcp")}</p>
+          ) : (
+            <McpSettingsModule />
           )}
         </>
       ) : editing ? (
@@ -257,6 +311,9 @@ export function SkillLibrary({
                   disabled={!available(a)}
                   onChange={() => {
                     setTarget(a);
+                    viewRevision.current++;
+                    setResetting(false);
+                    setResetReport(undefined);
                     confirm(false);
                     setRemoving(false);
                     setCopied(false);
@@ -265,7 +322,13 @@ export function SkillLibrary({
                 {a} {!available(a) && label("unavailable")}
               </label>
             ))}
-          {btn("detect", () => void run("detect", load), !!busy)}
+          {agent === "claude-code" && !data?.clients.claude_code && (
+            <p role="status">{label("claudeCodeNotDetected")}</p>
+          )}
+          {btn("detect", () => {
+            recheckMcp();
+            void run("detect", load);
+          }, !!busy)}
           {agent !== "claude" && (
             <p>{label(agent === "codex" ? "codexSkillGuide" : "claudeCodeSkillGuide")}</p>
           )}
@@ -273,7 +336,7 @@ export function SkillLibrary({
           {agent === "claude-code" && <p>{label(ccInstalled ? "installed" : ccRegistered ? "changed" : "notInstalled")}</p>}
           {current.mcp.length > 0 && (
             <p>
-              {label(data?.mcp[agent ?? "codex"] ?? "unknown")} {label("mcp")}{" "}
+              {label(agent === "claude-code" ? ccMcp ?? "unknown" : data?.mcp[agent ?? "codex"] ?? "unknown")} {label("mcp")}{" "}
               {btn("settings", () => setSettings(true))}
             </p>
           )}
@@ -285,7 +348,7 @@ export function SkillLibrary({
           {!catalogued && <p>{label("removed")}</p>}
           {agent === "codex" &&
             catalogued &&
-            (!installed || data?.updates.includes(selected)) &&
+            ((!installed && !reg?.codexResettable) || (installed && reg?.codexUpdate)) &&
             btn(
               installed ? "update" : recording ? "installContinue" : "install",
               () => void action("install"),
@@ -297,7 +360,7 @@ export function SkillLibrary({
             btn(
               "uninstall",
               () => void action("uninstall"),
-              !!busy || !installed,
+              !!busy || !(installed || reg?.codexLinked),
             )}
           {agent === "claude" && (
             <>
@@ -323,9 +386,9 @@ export function SkillLibrary({
               {/* Claude Code discovers ~/.claude/skills live, so no guide or
                   restart step is needed after an install. */}
               {catalogued &&
-                !ccInstalled &&
+                ((!ccInstalled && !reg?.claudeCodeResettable) || (ccInstalled && reg?.claudeCodeUpdate)) &&
                 btn(
-                  ccRegistered ? "update" : recording ? "installContinue" : "install",
+                  ccInstalled || ccRegistered ? "update" : recording ? "installContinue" : "install",
                   () => void action("install-claude-code"),
                   !!busy,
                 )}
@@ -333,11 +396,17 @@ export function SkillLibrary({
                 btn(
                   "uninstall",
                   () => void action("uninstall-claude-code"),
-                  !!busy || !ccInstalled,
+                  !!busy || !(ccInstalled || reg?.claudeCodeLinked),
                 )}
               {catalogued && ccInstalled && reg?.claudeCodeLinked === false &&
                 btn("migrateSkill", () => void action("install-claude-code"), !!busy)}
             </>
+          )}
+          {canReset && btn("reset", () => setResetting(true), !!busy)}
+          {resetReport && (
+            <p role="status">{resetReport.backups.length
+              ? t("listen.skills.resetDone", { paths: resetReport.backups.join(", ") })
+              : label("resetDoneNoBackup")}</p>
           )}
           {recording &&
             (agent === "codex"
@@ -364,6 +433,29 @@ export function SkillLibrary({
               </>
             )}
           {!custom && <OfficialPrompt key={current.sha256} skill={current} />}
+          <Modal
+            isOpen={resetting && !!canReset}
+            label={label("reset")}
+            onClose={() => setResetting(false)}
+            className="w-96 max-w-[90vw] p-5"
+          >
+            <h4 className="font-kw-display pr-6 text-sm font-semibold text-kw-text-primary">
+              {label("reset")}
+            </h4>
+            <p className="mt-2 text-xs text-kw-text-secondary">{label("resetWarning")}</p>
+            <div className="mt-4 flex justify-end gap-2">
+              {btn("cancel", () => setResetting(false))}
+              {btn("reset", () => {
+                setResetting(false);
+                setResetReport(undefined);
+                const revision = viewRevision.current;
+                void run("reset", async () => {
+                  const report = await invoke<ResetReport>("reset_listen_skill", { id: selected, agent });
+                  if (revision === viewRevision.current) setResetReport(report);
+                });
+              }, !!busy)}
+            </div>
+          </Modal>
           {/* Removing an export deletes the ZIP and its record, so it is an
               explicit user decision (spec: Claude export deregistration). */}
           <Modal
@@ -407,6 +499,14 @@ export function SkillLibrary({
                 {btn("mine", () => setMine(true))}
                 {btn("newCustom", () => { select(""); setCustomId(""); setCustomDescription(""); setCustomBody(""); setEditing(true); })}
               </nav>
+            </>
+          )}
+          {updateReport && (
+            <>
+              <p role="status">{t("listen.skills.updateAllDone", { count: updateReport.updated.length })}</p>
+              {updateReport.failed.map(({ id, message }) => (
+                <p key={id} role="alert">{t("listen.skills.updateAllFailed", { id, message })}</p>
+              ))}
             </>
           )}
           <div className="skill-filters flex flex-wrap gap-3">

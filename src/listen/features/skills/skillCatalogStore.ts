@@ -50,8 +50,15 @@ export function refreshSkills() {
   return refresh;
 }
 
-// The backend owns the durable cache. Keep a view of it across navigation,
-// and check stale data once per app session (manual refresh always works).
+const catalogMaxAge = 6 * 3600_000;
+
+export async function checkSkillCatalog() {
+  const checked = state.snapshot?.cache?.checked;
+  if (!checked || Date.now() - checked * 1000 >= catalogMaxAge)
+    await refreshSkills();
+}
+
+// Load the durable snapshot once per session before checking its age.
 let startup: Promise<void> | undefined;
 export function warmSkillCatalog() {
   return (startup ??= (async () => {
@@ -60,8 +67,6 @@ export function warmSkillCatalog() {
     } catch {
       // A refresh can also recover a missing local snapshot.
     }
-    const checked = state.snapshot?.cache?.checked;
-    if (!checked || Date.now() - checked * 1000 >= 6 * 3600_000)
-      await refreshSkills();
+    await checkSkillCatalog();
   })());
 }
