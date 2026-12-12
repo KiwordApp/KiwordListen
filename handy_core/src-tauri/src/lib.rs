@@ -793,6 +793,8 @@ pub fn run(cli_args: CliArgs) {
             listen::skills::save_listen_custom_skill,
             listen::skills::refresh_listen_skills,
             listen::skills::manage_listen_skill,
+            listen::skills::update_listen_skills,
+            listen::skills::reset_listen_skill,
             listen::skills::open_listen_skill_agent,
             listen::claude_connect::connect_listen_claude_desktop,
             listen::claude_connect::disconnect_listen_claude_desktop,

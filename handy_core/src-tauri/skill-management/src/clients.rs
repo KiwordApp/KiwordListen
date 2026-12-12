@@ -9,8 +9,10 @@ pub struct Clients {
     pub codex_cli: bool,
     pub codex_desktop: bool,
     pub claude_desktop: bool,
-    /// Claude Code CLI (`claude` on PATH), the registration channel for the
-    /// user-scope MCP entry and the `~/.claude/skills` install target.
+    /// Claude Code is present if the CLI is on PATH, the `~/.claude` directory
+    /// or native CLI installation exists, or Claude Desktop is detected.
+    /// Its Code tab reads the same `~/.claude/skills`. This field does not
+    /// guarantee that the `claude` CLI is on PATH.
     pub claude_code: bool,
 }
 
@@ -23,7 +25,8 @@ pub fn claude_code_skills_dir(profile: &Path) -> PathBuf {
     profile.join(".claude").join("skills")
 }
 
-pub fn detect() -> Clients {
+/// Detects supported clients using the environment and the supplied home directory.
+pub fn detect(home: &Path) -> Clients {
     let paths = env::var_os("PATH")
         .map(|p| env::split_paths(&p).collect())
         .unwrap_or_default();
@@ -35,9 +38,9 @@ pub fn detect() -> Clients {
                 .join("AnthropicClaude/claude.exe")
                 .is_file()
         });
-    inspect(paths, codex, claude)
+    inspect(paths, home, codex, claude)
 }
-fn inspect(paths: Vec<PathBuf>, codex: bool, claude: bool) -> Clients {
+fn inspect(paths: Vec<PathBuf>, home: &Path, codex: bool, claude_desktop: bool) -> Clients {
     let cli_names: &[&str] = if cfg!(windows) {
         &["codex.exe", "codex.cmd"]
     } else {
@@ -53,11 +56,16 @@ fn inspect(paths: Vec<PathBuf>, codex: bool, claude: bool) -> Clients {
             .iter()
             .any(|p| names.iter().any(|n| p.join(n).is_file()))
     };
+    let native_install = home.join(".local").join("bin")
+        .join(if cfg!(windows) { "claude.exe" } else { "claude" });
     Clients {
         codex_cli: on_path(cli_names),
         codex_desktop: codex,
-        claude_desktop: claude,
-        claude_code: on_path(claude_names),
+        claude_desktop,
+        claude_code: on_path(claude_names)
+            || home.join(".claude").is_dir()
+            || native_install.is_file()
+            || claude_desktop,
     }
 }
 
@@ -99,11 +107,12 @@ mod tests {
     #[test]
     fn independent_client_checks_and_redetection() {
         let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
         let paths = vec![temp.path().to_owned()];
-        let missing = inspect(paths.clone(), false, false);
+        let missing = inspect(paths.clone(), home.path(), false, false);
         assert!(!missing.codex_cli);
         assert!(!missing.claude_code);
-        let desktop = inspect(paths.clone(), true, false);
+        let desktop = inspect(paths.clone(), home.path(), true, false);
         assert!(desktop.codex_desktop && !desktop.codex_cli);
         assert!(!desktop.claude_code && !desktop.claude_desktop);
         std::fs::write(
@@ -112,7 +121,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let cli = inspect(paths.clone(), false, false);
+        let cli = inspect(paths.clone(), home.path(), false, false);
         assert!(cli.codex_cli && !cli.codex_desktop);
         // Claude Code CLI presence is detected independently of the Codex
         // CLI and of Claude Desktop.
@@ -122,7 +131,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let found = inspect(paths, false, false);
+        let found = inspect(paths, home.path(), false, false);
         assert!(found.codex_cli && found.claude_code && !found.claude_desktop);
         assert_eq!(
             skills_dir(temp.path()),
@@ -132,5 +141,39 @@ mod tests {
             claude_code_skills_dir(temp.path()),
             temp.path().join(".claude").join("skills")
         );
+    }
+
+    #[test]
+    fn claude_code_is_detected_from_any_source() {
+        use std::fs;
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let detected = |desktop| inspect(vec![bin.path().to_owned()], home.path(), false, desktop).claude_code;
+        assert!(!detected(false));
+        assert!(detected(true));
+
+        let config = home.path().join(".claude");
+        fs::write(&config, []).unwrap();
+        assert!(!detected(false));
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        assert!(detected(false));
+        fs::remove_dir(&config).unwrap();
+
+        let native_bin = home.path().join(".local").join("bin");
+        fs::create_dir_all(&native_bin).unwrap();
+        let native = native_bin.join(if cfg!(windows) { "claude.exe" } else { "claude" });
+        fs::write(&native, []).unwrap();
+        assert!(detected(false));
+        fs::remove_file(native).unwrap();
+
+        let names: &[&str] = if cfg!(windows) { &["claude.cmd", "claude.exe"] } else { &["claude"] };
+        for name in names {
+            let cli = bin.path().join(name);
+            fs::write(&cli, []).unwrap();
+            assert!(detected(false));
+            fs::remove_file(cli).unwrap();
+        }
+        assert!(!detected(false));
     }
 }

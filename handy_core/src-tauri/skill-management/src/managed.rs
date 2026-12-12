@@ -11,6 +11,7 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -37,6 +38,15 @@ fn ordinary(p: &Path) -> Result<fs::Metadata, String> {
     }
     Ok(m)
 }
+fn ignored_junk(name: &str, is_dir: bool) -> bool {
+    if is_dir {
+        return name.eq_ignore_ascii_case("__pycache__");
+    }
+    name.eq_ignore_ascii_case(".DS_Store")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+        || name.starts_with("._")
+}
 fn matches(root: &Path, record: &Record) -> Result<bool, String> {
     fn visit(
         root: &Path,
@@ -56,10 +66,18 @@ fn matches(root: &Path, record: &Record) -> Result<bool, String> {
                 .ok_or("invalid path")?
                 .replace('\\', "/");
             let meta = ordinary(&path)?;
+            let name = path.file_name().and_then(|n| n.to_str()).ok_or("invalid path")?;
+            let has_expected_children = || {
+                let prefix = format!("{key}/");
+                expected.keys().any(|k| k.starts_with(&prefix))
+            };
+            if (meta.is_file() || meta.is_dir()) && ignored_junk(name, meta.is_dir())
+                && !expected.contains_key(&key) && !has_expected_children()
+            {
+                continue;
+            }
             if meta.is_dir() {
-                if !expected.keys().any(|k| k.starts_with(&format!("{key}/")))
-                    || !visit(root, &path, expected, seen)?
-                {
+                if !has_expected_children() || !visit(root, &path, expected, seen)? {
                     return Ok(false);
                 }
             } else {
@@ -211,6 +229,52 @@ impl Managed {
     pub fn intact(&self, record: &Record) -> bool {
         identifier(&record.skill.id)
             && matches(&self.root.join(&record.skill.id), record).unwrap_or(false)
+    }
+    /// Moves a modified managed skill to backups and clears its record.
+    /// Returns the backup path, or `None` if the skill was already removed.
+    pub fn quarantine(&self, id: &str, backups: &Path, kind: &str) -> Result<Option<PathBuf>, String> {
+        if !identifier(id) {
+            return Err("invalid skill identifier".into());
+        }
+        if !matches!(kind, "shared" | "codex" | "claude-code") {
+            return Err("invalid backup kind".into());
+        }
+        self.recover()?;
+        if !ordinary(&self.root)?.is_dir() {
+            return Err("managed root is not a directory".into());
+        }
+        let mut records = self.records()?;
+        let record = records.codex.get(id).ok_or("unmanaged skill")?;
+        let target = self.root.join(id);
+        let moved = if present(&target)? {
+            ordinary(&target)?;
+            if matches(&target, record)? {
+                return Err("nothing to reset".into());
+            }
+            let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_err(err)?.as_secs();
+            fs::create_dir_all(backups).map_err(err)?;
+            let name = format!("{id}-{seconds}-{kind}");
+            let mut dest = backups.join(&name);
+            let mut suffix = 0u64;
+            while present(&dest)? {
+                suffix += 1;
+                dest = backups.join(format!("{name}-{suffix}"));
+            }
+            fs::rename(&target, &dest).map_err(err)?;
+            Some(dest)
+        } else {
+            None
+        };
+        records.codex.remove(id);
+        if let Err(error) = save(&self.data.join("records.json"), &records) {
+            if let Some(dest) = &moved {
+                if let Err(rollback) = fs::rename(dest, &target) {
+                    return Err(format!("{error}; could not restore backup at {}: {rollback}", dest.display()));
+                }
+            }
+            return Err(error);
+        }
+        Ok(moved)
     }
     // Callers serialize all transactions, including recovery, for this store.
     pub fn change(&self, skill: &Skill, package: Option<&Package>) -> Result<(), String> {
@@ -448,6 +512,155 @@ mod tests {
         m.change(&skill, None).unwrap();
         assert!(!target.exists());
     }
+    #[test]
+    fn junk_files_do_not_change_integrity_and_are_cleaned_on_update() {
+        let (_t, m, mut skill, mut pkg) = fixture();
+        pkg.files.insert("scripts/run.py".into(), b"pass".to_vec());
+        m.change(&skill, Some(&pkg)).unwrap();
+        let target = m.root.join(&skill.id);
+        let junk = ["Thumbs.db", "desktop.ini", ".DS_Store", "._x", "__pycache__/a.pyc", "scripts/__pycache__/a.pyc"];
+        for file in junk {
+            let path = target.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"junk").unwrap();
+        }
+        assert!(m.intact(&m.records().unwrap().codex[&skill.id]));
+        skill.version = "2.0.0".into();
+        pkg.files.insert("SKILL.md".into(), b"updated".to_vec());
+        m.change(&skill, Some(&pkg)).unwrap();
+        assert_eq!(fs::read(target.join("SKILL.md")).unwrap(), b"updated");
+        for file in junk {
+            assert!(!target.join(file).exists());
+        }
+        assert!(fs::read_dir(&m.root).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with(".kiword-")
+        }));
+        fs::write(target.join("THUMBS.DB"), b"junk").unwrap();
+        m.change(&skill, None).unwrap();
+        assert_eq!(fs::read_dir(&m.root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn non_junk_extra_and_manifest_named_files_still_count_as_changes() {
+        let (_t, m, skill, mut pkg) = fixture();
+        pkg.files.insert("desktop.ini".into(), b"official".to_vec());
+        pkg.files.insert("__pycache__/tracked".into(), b"tracked".to_vec());
+        m.change(&skill, Some(&pkg)).unwrap();
+        let target = m.root.join(&skill.id);
+        let record = &m.records().unwrap().codex[&skill.id];
+        assert!(m.intact(record));
+        fs::write(target.join("notes.txt"), b"user").unwrap();
+        assert!(!m.intact(record));
+        fs::remove_file(target.join("notes.txt")).unwrap();
+        assert!(m.intact(record));
+        fs::write(target.join("desktop.ini"), b"changed").unwrap();
+        assert!(!m.intact(record));
+        fs::write(target.join("desktop.ini"), b"official").unwrap();
+        fs::remove_file(target.join("__pycache__/tracked")).unwrap();
+        assert!(!m.intact(record));
+    }
+
+    #[test]
+    fn quarantine_refuses_an_intact_skill() {
+        let (t, m, skill, pkg) = fixture();
+        m.change(&skill, Some(&pkg)).unwrap();
+        let records = m.data.join("records.json");
+        let before = fs::read(&records).unwrap();
+        let backups = t.path().join("backups");
+        assert_eq!(m.quarantine(&skill.id, &backups, "shared").unwrap_err(), "nothing to reset");
+        assert_eq!(fs::read(records).unwrap(), before);
+        assert_eq!(fs::read(m.root.join(&skill.id).join("SKILL.md")).unwrap(), b"old");
+        assert!(!backups.exists());
+    }
+
+    #[test]
+    fn quarantine_preserves_modified_contents_and_removes_the_record() {
+        let (t, m, skill, pkg) = fixture();
+        m.change(&skill, Some(&pkg)).unwrap();
+        let target = m.root.join(&skill.id);
+        fs::write(target.join("SKILL.md"), b"user edit").unwrap();
+        fs::create_dir(target.join("personal")).unwrap();
+        fs::write(target.join("personal/notes"), b"notes").unwrap();
+        let backups = t.path().join("backups");
+        let dest = m.quarantine(&skill.id, &backups, "shared").unwrap().unwrap();
+        assert_eq!(dest.parent(), Some(backups.as_path()));
+        let name = dest.file_name().unwrap().to_str().unwrap();
+        let prefix = format!("{}-", skill.id);
+        let seconds = name.strip_prefix(prefix.as_str()).unwrap().strip_suffix("-shared").unwrap();
+        assert!(seconds.parse::<u64>().is_ok());
+        assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), b"user edit");
+        assert_eq!(fs::read(dest.join("personal/notes")).unwrap(), b"notes");
+        assert!(!target.exists());
+        assert!(!m.records().unwrap().codex.contains_key(&skill.id));
+    }
+
+    #[test]
+    fn quarantine_clears_a_record_for_a_missing_directory() {
+        let (t, m, skill, pkg) = fixture();
+        m.change(&skill, Some(&pkg)).unwrap();
+        fs::remove_dir_all(m.root.join(&skill.id)).unwrap();
+        let backups = t.path().join("backups");
+        assert_eq!(m.quarantine(&skill.id, &backups, "codex").unwrap(), None);
+        assert!(!m.records().unwrap().codex.contains_key(&skill.id));
+        assert!(!backups.exists());
+    }
+
+    #[test]
+    fn quarantine_refuses_an_unmanaged_directory() {
+        let (t, m, skill, _pkg) = fixture();
+        let target = m.root.join(&skill.id);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("notes"), b"personal").unwrap();
+        let backups = t.path().join("backups");
+        assert_eq!(m.quarantine(&skill.id, &backups, "shared").unwrap_err(), "unmanaged skill");
+        assert_eq!(fs::read(target.join("notes")).unwrap(), b"personal");
+        assert!(!backups.exists());
+        assert!(!m.data.join("records.json").exists());
+    }
+
+    #[test]
+    fn quarantine_rejects_invalid_identifiers_and_kinds() {
+        let (t, m, skill, _pkg) = fixture();
+        let backups = t.path().join("backups");
+        assert_eq!(m.quarantine("../other", &backups, "shared").unwrap_err(), "invalid skill identifier");
+        assert_eq!(m.quarantine(&skill.id, &backups, "other").unwrap_err(), "invalid backup kind");
+        assert!(!backups.exists());
+    }
+
+    #[test]
+    fn quarantine_keeps_the_directory_and_record_when_backups_is_a_file() {
+        let (t, m, skill, pkg) = fixture();
+        m.change(&skill, Some(&pkg)).unwrap();
+        let file = m.root.join(&skill.id).join("SKILL.md");
+        fs::write(&file, b"user edit").unwrap();
+        let records = m.data.join("records.json");
+        let before = fs::read(&records).unwrap();
+        let backups = t.path().join("backups");
+        fs::write(&backups, b"occupied").unwrap();
+        assert!(m.quarantine(&skill.id, &backups, "claude-code").is_err());
+        assert_eq!(fs::read(records).unwrap(), before);
+        assert_eq!(fs::read(file).unwrap(), b"user edit");
+        assert_eq!(fs::read(backups).unwrap(), b"occupied");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_refuses_a_symbolic_link_target() {
+        let (t, m, skill, pkg) = fixture();
+        m.change(&skill, Some(&pkg)).unwrap();
+        let target = m.root.join(&skill.id);
+        let other = t.path().join("other");
+        fs::rename(&target, &other).unwrap();
+        fs::write(other.join("SKILL.md"), b"personal").unwrap();
+        std::os::unix::fs::symlink(&other, &target).unwrap();
+        let backups = t.path().join("backups");
+        assert_eq!(m.quarantine(&skill.id, &backups, "shared").unwrap_err(), "unexpected symbolic link");
+        assert!(fs::symlink_metadata(target).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(other.join("SKILL.md")).unwrap(), b"personal");
+        assert!(m.records().unwrap().codex.contains_key(&skill.id));
+        assert!(!backups.exists());
+    }
+
     #[test]
     fn remove_export_deletes_zip_and_record_and_tolerates_missing_zip() {
         let (_t, m, skill, mut pkg) = fixture();
