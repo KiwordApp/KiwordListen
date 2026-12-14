@@ -1104,6 +1104,29 @@ async setListenPersonSelf(personId: number | null) : Promise<Result<null, string
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Attach a hand-entered email to a person (D4). Emails are manual only: the
+ * meeting pipeline never writes them.
+ */
+async addListenPersonEmail(personId: number, email: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("add_listen_person_email", { personId, email }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Remove one of a person's emails (D4).
+ */
+async removeListenPersonEmail(personId: number, email: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remove_listen_person_email", { personId, email }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async readListenSkillPrompt(id: string, version: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("read_listen_skill_prompt", { id, version }) };
@@ -1630,16 +1653,19 @@ killed: boolean;
 launched: boolean }
 export type Clients = { codex_cli: boolean; codex_desktop: boolean; claude_desktop: boolean; 
 /**
- * Claude Code CLI (`claude` on PATH), the registration channel for the
- * user-scope MCP entry and the `~/.claude/skills` install target.
+ * Claude Code is present if the CLI is on PATH, the `~/.claude` directory
+ * or native CLI installation exists, or Claude Desktop is detected.
+ * Its Code tab reads the same `~/.claude/skills`. This field does not
+ * guarantee that the `claude` CLI is on PATH.
  */
 claude_code: boolean }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 /**
  * One directory entry as seen by the UI. `kind` is 'person' or 'shared' (a
- * meeting-room account behind several people); `is_self` marks the local user.
+ * meeting-room account behind several people); `is_self` marks the local user;
+ * `emails` are the addresses the user typed by hand (D4).
  */
-export type ContactEntry = { id: number; name: string; kind: string; is_self: boolean }
+export type ContactEntry = { id: number; name: string; kind: string; is_self: boolean; emails: string[] }
 export type CustomSkill = { id: string; description: string; body: string }
 export type CustomSounds = { start: boolean; stop: boolean }
 export type EngineType = 

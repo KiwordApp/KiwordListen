@@ -991,7 +991,14 @@
       "selfBadge": "这是我",
       "markSelf": "设为本人",
       "unmarkSelf": "取消本人",
-      "markError": "更新发言人失败。"
+      "markError": "更新发言人失败。",
+      "addEmail": "添加邮箱",
+      "emailTitle": "添加邮箱",
+      "emailLabel": "邮箱",
+      "emailPlaceholder": "name@example.com",
+      "emailAction": "添加",
+      "removeEmail": "删除邮箱",
+      "emailError": "更新邮箱失败。"
     },
     "mcp": {
       "title": "Claude Desktop",

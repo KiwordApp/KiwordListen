@@ -994,7 +994,14 @@
       "selfBadge": "This is me",
       "markSelf": "This is me",
       "unmarkSelf": "Not me",
-      "markError": "Failed to update the speaker."
+      "markError": "Failed to update the speaker.",
+      "addEmail": "Add email",
+      "emailTitle": "Add email",
+      "emailLabel": "Email",
+      "emailPlaceholder": "name@example.com",
+      "emailAction": "Add",
+      "removeEmail": "Remove email",
+      "emailError": "Failed to update the email."
     },
     "mcp": {
       "title": "Claude Desktop",

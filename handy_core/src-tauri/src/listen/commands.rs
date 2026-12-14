@@ -258,6 +258,41 @@ pub fn set_listen_person_self(
     Ok(())
 }
 
+/// Attach a hand-entered email to a person (D4). Emails are manual only: the
+/// meeting pipeline never writes them.
+#[tauri::command]
+#[specta::specta]
+pub fn add_listen_person_email(
+    app: AppHandle,
+    storage: State<'_, Arc<StorageManager>>,
+    provider: State<'_, Arc<dyn ContactProvider>>,
+    person_id: i64,
+    email: String,
+) -> Result<(), String> {
+    provider.add_email(person_id, &email).map_err(|e| e.to_string())?;
+    for id in storage.speaker_meetings(person_id).map_err(|e| e.to_string())? {
+        speakers_changed(&app, id);
+    }
+    Ok(())
+}
+
+/// Remove one of a person's emails (D4).
+#[tauri::command]
+#[specta::specta]
+pub fn remove_listen_person_email(
+    app: AppHandle,
+    storage: State<'_, Arc<StorageManager>>,
+    provider: State<'_, Arc<dyn ContactProvider>>,
+    person_id: i64,
+    email: String,
+) -> Result<(), String> {
+    provider.remove_email(person_id, &email).map_err(|e| e.to_string())?;
+    for id in storage.speaker_meetings(person_id).map_err(|e| e.to_string())? {
+        speakers_changed(&app, id);
+    }
+    Ok(())
+}
+
 // Capture process discovery (FR-1).
 
 /// Picker scope (FR8): Meeting lists only the conferencing apps a provider

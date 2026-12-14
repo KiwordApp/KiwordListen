@@ -70,6 +70,15 @@ pub enum MeetingStatusFilter {
     All,
 }
 
+/// A person reference for filtering: a numeric id or a string that resolves via
+/// the person's name or one of its identifiers (a name variant or an email).
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum PersonRef {
+    Id(i64),
+    Name(String),
+}
+
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ListMeetingsRequest {
     /// Inclusive lower bound on started_at as "YYYY-MM-DD" (local midnight).
@@ -83,6 +92,9 @@ pub struct ListMeetingsRequest {
     pub mode: Option<String>,
     /// Only meetings filed in this folder.
     pub folder_id: Option<i64>,
+    /// Only meetings this person took part in (id, or a name/email that resolves
+    /// to exactly one person). Silently present attendees count too.
+    pub person: Option<PersonRef>,
     /// Page size, clamped to 1..=100; defaults to 10.
     pub limit: Option<i64>,
     /// Zero-based row offset.
@@ -209,7 +221,7 @@ impl ListenServer {
         if !has_view {
             conn.execute_batch("CREATE TEMP VIEW resolved_listen_segments AS
                 SELECT s.*, p.name AS speaker_name, s.speaker_label AS legacy_label
-                FROM segments s LEFT JOIN speakers p ON p.id=s.speaker_id").map_err(query_err)?;
+                FROM segments s LEFT JOIN people p ON p.id=s.speaker_id").map_err(query_err)?;
         }
         Ok(conn)
     }
@@ -274,7 +286,7 @@ impl ListenServer {
                     .prepare(
                         // Fall back to the segment's inline label when no
                         // identified speaker row exists, then to Unknown.
-                        ATTENDEES_SQL,
+                        HEARD_SPEAKERS_SQL,
                     )
                     .map_err(query_err)?;
                 let names = stmt
@@ -298,13 +310,15 @@ impl ListenServer {
     #[tool(
         description = "List kiword Listen meetings, newest first, with segment counts and a \
                        hasSummary flag. Filter by date range, lifecycle status (completed/live/\
-                       all), exact mode or folder; paginate with limit (default 10, max 100) \
-                       and offset. Dictation rows are excluded unless mode='dictation'."
+                       all), exact mode, folder, or participant (person = id, name or email); \
+                       paginate with limit (default 10, max 100) and offset. Dictation rows are \
+                       excluded unless mode='dictation'."
     )]
     fn list_meetings(
         &self,
         Parameters(req): Parameters<ListMeetingsRequest>,
     ) -> Result<CallToolResult, McpError> {
+        let conn = self.open_db()?;
         // "YYYY-MM-DD" is parsed via chrono; end_date includes its whole day.
         let start_ms = req.start_date.as_deref().map(parse_date_to_ms).transpose()?;
         let end_exclusive_ms = req
@@ -339,6 +353,16 @@ impl ListenServer {
             clauses.push(format!("m.folder_id = ?{}", params.len() + 1));
             params.push(SqlValue::Integer(folder));
         }
+        if let Some(person) = &req.person {
+            // A meeting counts when the person has a participation record, even if silent.
+            let person_id = resolve_person(&conn, person)?;
+            clauses.push(format!(
+                "EXISTS(SELECT 1 FROM meeting_participants mp \
+                 WHERE mp.meeting_id = m.id AND mp.person_id = ?{})",
+                params.len() + 1
+            ));
+            params.push(SqlValue::Integer(person_id));
+        }
         let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, 100);
         let offset = req.offset.unwrap_or(0).max(0);
         let limit_idx = params.len() + 1;
@@ -359,7 +383,6 @@ impl ListenServer {
             clauses.join(" AND "),
         );
 
-        let conn = self.open_db()?;
         let mut stmt = conn.prepare(&sql).map_err(query_err)?;
         let meetings = stmt
             .query_map(params_from_iter(params.iter()), meeting_row)
@@ -508,10 +531,12 @@ impl ListenServer {
 
     #[tool(
         description = "Get the full overview of one kiword Listen meeting by id: title, mode, \
-                       start/end times, attendee names, the user scratchpad, the AI-enhanced \
-                       summary (as titled sections), AI action items and the segment count. \
-                       Returns an explicit error for unknown ids. The raw transcript is NOT \
-                       included; use get_transcript_segment for speech slices."
+                       start/end times, attendee identities (personId, current display name, \
+                       spoke, and person/shared kind, including silently present attendees), the \
+                       user scratchpad, the AI-enhanced summary (as titled sections), AI action \
+                       items and the segment count. Returns an explicit error for unknown ids. \
+                       The raw transcript is NOT included; use get_transcript_segment for \
+                       speech slices."
     )]
     fn get_meeting_overview(
         &self,
@@ -531,20 +556,16 @@ impl ListenServer {
                 other => query_err(other),
             })?;
 
-        let attendees: Vec<String> = {
-            let mut stmt = conn
-                .prepare(
-                    ATTENDEES_SQL,
-                )
-                .map_err(query_err)?;
+        let attendees: Vec<serde_json::Value> = {
+            let mut stmt = conn.prepare(PARTICIPANTS_SQL).map_err(query_err)?;
             // Bind to a local first: a tail expression's temporaries live
             // until the end of the block, which would outlive `stmt`.
-            let names: Vec<String> = stmt
-                .query_map(rusqlite::params![req.meeting_id], |row| row.get(0))
+            let rows: Vec<serde_json::Value> = stmt
+                .query_map(rusqlite::params![req.meeting_id], attendee_row)
                 .map_err(query_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(query_err)?;
-            names
+            rows
         };
 
         let scratchpad: Option<String> = conn
@@ -902,8 +923,14 @@ fn meeting_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
     }))
 }
 
-const ATTENDEES_SQL: &str = "SELECT DISTINCT COALESCE(speaker_name, legacy_label, 'Unknown Speaker')
+/// Speakers actually heard in a meeting, resolved through the segment view.
+const HEARD_SPEAKERS_SQL: &str = "SELECT DISTINCT COALESCE(speaker_name, legacy_label, 'Unknown Speaker')
     FROM resolved_listen_segments WHERE meeting_id=?1 ORDER BY 1 COLLATE NOCASE";
+
+/// Everyone recorded as a participant, silently present attendees included.
+const PARTICIPANTS_SQL: &str = "SELECT p.id, p.name, mp.spoke, p.kind \
+    FROM meeting_participants mp JOIN people p ON p.id = mp.person_id \
+    WHERE mp.meeting_id = ?1 ORDER BY p.name COLLATE NOCASE";
 
 /// Segments of the meeting in progress: its whole current timeline, capped.
 const SQL_ACTIVE_SEGMENTS: &str = "SELECT s.start_ms, s.end_ms, \
@@ -941,6 +968,66 @@ fn find_active_meeting(conn: &Connection) -> Result<Option<i64>, rusqlite::Error
         rusqlite::Error::QueryReturnedNoRows => Ok(None),
         other => Err(other),
     })
+}
+
+/// Resolve a person reference to exactly one `people.id`: a numeric id is taken
+/// as-is, a string is matched case-insensitively against the person's current
+/// name and any of its identifiers (a name variant or an email). Zero matches,
+/// or several, are a client error that lists the candidates, never a silent
+/// empty result (listen-person-queries).
+fn resolve_person(conn: &Connection, person: &PersonRef) -> Result<i64, McpError> {
+    let needle = match person {
+        PersonRef::Id(id) => return Ok(*id),
+        PersonRef::Name(name) => name.trim(),
+    };
+    if needle.is_empty() {
+        return Err(McpError::invalid_params("person is empty", None));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name FROM people WHERE name = ?1 COLLATE NOCASE \
+             UNION \
+             SELECT p.id, p.name FROM people p \
+             JOIN person_identifiers i ON i.person_id = p.id \
+             WHERE i.value = ?1 COLLATE NOCASE",
+        )
+        .map_err(query_err)?;
+    let mut candidates: Vec<(i64, String)> = stmt
+        .query_map([needle], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(query_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(query_err)?;
+    candidates.sort();
+    candidates.dedup();
+    match candidates.as_slice() {
+        [] => Err(McpError::invalid_params(
+            format!("no person matches '{needle}'"),
+            None,
+        )),
+        [(id, _)] => Ok(*id),
+        many => {
+            let listed = many
+                .iter()
+                .map(|(id, name)| format!("{name} (#{id})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(McpError::invalid_params(
+                format!("'{needle}' matches several people: {listed}"),
+                None,
+            ))
+        }
+    }
+}
+
+/// Map one participant row to its JSON shape: who they are, whether they spoke,
+/// and whether they are a real person or a shared account.
+fn attendee_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "personId": row.get::<_, i64>(0)?,
+        "name": row.get::<_, String>(1)?,
+        "spoke": row.get::<_, i64>(2)? != 0,
+        "kind": row.get::<_, String>(3)?,
+    }))
 }
 
 /// Map one transcript row to the JSON shape exposed to MCP consumers.
@@ -1008,8 +1095,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Minimal Listen schema mirror (v2, same shape as handy_core storage:
-    /// baseline tables + Granola alignment columns + FTS5 + sync triggers).
+    /// Minimal Listen schema mirror: the same objects handy_core builds from
+    /// its baseline (`people` instead of `speakers`, identifiers, participants,
+    /// voice clusters, the resolved segment view, FTS5 + sync triggers).
     const SCHEMA_SQL: &str = "
         CREATE TABLE entities (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1030,23 +1118,27 @@ mod tests {
             calendar_event_id TEXT,
             folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL
         );
-        CREATE TABLE speakers (
+        CREATE TABLE people (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL UNIQUE,
-            source TEXT NOT NULL DEFAULT 'local',
-            google_contact_id TEXT
+            kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'shared')),
+            is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1))
         );
+        CREATE UNIQUE INDEX idx_people_self ON people(is_self) WHERE is_self = 1;
         CREATE TABLE segments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
-            speaker_id INTEGER REFERENCES speakers(id),
+            speaker_id INTEGER REFERENCES people(id),
             speaker_label TEXT,
             start_ms INTEGER NOT NULL,
             end_ms INTEGER NOT NULL,
             text TEXT NOT NULL,
             chapter_title TEXT,
-            is_overlapping BOOLEAN NOT NULL DEFAULT 0
+            is_overlapping BOOLEAN NOT NULL DEFAULT 0,
+            cluster_key TEXT
         );
+        CREATE INDEX idx_segments_cluster ON segments(meeting_id, cluster_key);
+        CREATE INDEX idx_segments_speaker ON segments(speaker_id);
         CREATE VIRTUAL TABLE segments_fts USING fts5(text, content='segments', content_rowid='id');
         CREATE TRIGGER segments_fts_insert AFTER INSERT ON segments BEGIN
             INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
@@ -1058,6 +1150,62 @@ mod tests {
             INSERT INTO segments_fts(segments_fts, rowid, text) VALUES ('delete', old.id, old.text);
             INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
         END;
+        CREATE TABLE meeting_speakers (
+            meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+            cluster_key TEXT NOT NULL,
+            side TEXT NOT NULL CHECK (side IN ('near', 'far')),
+            display_index INTEGER NOT NULL CHECK (display_index > 0),
+            speaker_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+            name_source TEXT CHECK (name_source IN ('manual', 'uia', 'profile', 'retro')),
+            bound_score REAL,
+            merged_into TEXT,
+            PRIMARY KEY (meeting_id, cluster_key),
+            UNIQUE (meeting_id, display_index),
+            FOREIGN KEY (meeting_id, merged_into) REFERENCES meeting_speakers(meeting_id, cluster_key)
+        );
+        CREATE INDEX idx_meeting_speakers_person ON meeting_speakers(speaker_id);
+        CREATE VIEW resolved_listen_segments AS
+        SELECT s.id, s.meeting_id, s.start_ms, s.end_ms, s.text, s.chapter_title, s.is_overlapping,
+               CASE WHEN c.cluster_key IS NULL THEN u.name
+                    ELSE COALESCE(p.name, 'Speaker ' || c.display_index) END AS speaker_name,
+               CASE WHEN c.cluster_key IS NULL THEN s.speaker_label END AS legacy_label
+        FROM segments s
+        LEFT JOIN meeting_speakers c ON c.meeting_id = s.meeting_id AND c.cluster_key = s.cluster_key
+        LEFT JOIN people p ON p.id = c.speaker_id
+        LEFT JOIN people u ON u.id = s.speaker_id;
+        CREATE TABLE person_identifiers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK (kind IN ('name', 'email', 'phone', 'wechat', 'google_contact')),
+            value TEXT NOT NULL COLLATE NOCASE,
+            source TEXT NOT NULL CHECK (source IN ('manual', 'uia', 'google', 'calendar')),
+            first_seen INTEGER NOT NULL,
+            UNIQUE (kind, value),
+            CHECK (kind <> 'email' OR (instr(value, '@') > 1 AND instr(value, '@') < length(value)))
+        );
+        CREATE INDEX idx_person_identifiers_person ON person_identifiers(person_id);
+        CREATE TABLE public_mail_domains (domain TEXT PRIMARY KEY);
+        INSERT OR IGNORE INTO public_mail_domains (domain) VALUES
+            ('gmail.com'), ('googlemail.com'), ('outlook.com'), ('hotmail.com'), ('live.com'), ('msn.com'),
+            ('yahoo.com'), ('icloud.com'), ('me.com'), ('proton.me'), ('protonmail.com'), ('qq.com'),
+            ('foxmail.com'), ('163.com'), ('126.com'), ('yeah.net'), ('sina.com'), ('sohu.com'),
+            ('139.com'), ('aliyun.com');
+        CREATE VIEW person_companies AS
+        SELECT i.person_id, lower(substr(i.value, instr(i.value, '@') + 1)) AS domain
+        FROM person_identifiers i
+        WHERE i.kind = 'email'
+          AND lower(substr(i.value, instr(i.value, '@') + 1)) NOT IN (SELECT domain FROM public_mail_domains);
+        CREATE TABLE meeting_participants (
+            meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+            person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+            role TEXT CHECK (role IN ('organizer', 'attendee')),
+            spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
+            source TEXT NOT NULL CHECK (source IN ('roster', 'voice', 'calendar', 'manual')),
+            first_seen_ms INTEGER,
+            last_seen_ms INTEGER,
+            PRIMARY KEY (meeting_id, person_id)
+        );
+        CREATE INDEX idx_meeting_participants_person ON meeting_participants(person_id);
     ";
 
     /// Unique temp db path per call so tests never share state.
@@ -1075,8 +1223,6 @@ mod tests {
         let path = temp_db_path(tag);
         let conn = Connection::open(&path).expect("create temp db");
         conn.execute_batch(SCHEMA_SQL).expect("apply schema");
-        conn.execute_batch(include_str!("../../handy_core/src-tauri/src/listen/speaker_clusters.sql"))
-            .expect("apply speaker migration");
         seed(&conn);
         path
     }
@@ -1120,8 +1266,8 @@ mod tests {
         .expect("update meeting column");
     }
 
-    fn speaker_id(conn: &Connection, name: &str) -> i64 {
-        conn.execute("INSERT INTO speakers (name) VALUES (?1)", [name]).expect("insert speaker");
+    fn person_id(conn: &Connection, name: &str) -> i64 {
+        conn.execute("INSERT INTO people (name) VALUES (?1)", [name]).expect("insert person");
         conn.last_insert_rowid()
     }
 
@@ -1309,7 +1455,7 @@ mod tests {
         // Persisted segments populate the roster with label and speaker
         // fallbacks intact (Unknown Speaker handling).
         insert_segment(&conn, active, now - 50_000, now - 40_000, "hello", Some("Alice"), None);
-        let bob = speaker_id(&conn, "Bob");
+        let bob = person_id(&conn, "Bob");
         insert_segment(&conn, active, now - 30_000, now - 20_000, "hi", None, Some(bob));
         insert_segment(&conn, active, now - 15_000, now - 10_000, "...", None, None);
         let value = participants_json(&server);
@@ -1411,7 +1557,7 @@ mod tests {
         // Default: dictations excluded, newest first, summary flags correct.
         let value = list_json(&server, ListMeetingsRequest {
             start_date: None, end_date: None, status: None, mode: None,
-            folder_id: None, limit: None, offset: None,
+            folder_id: None, person: None, limit: None, offset: None,
         });
         let meetings = value["meetings"].as_array().expect("meetings array");
         assert_eq!(meetings.len(), 3);
@@ -1427,7 +1573,7 @@ mod tests {
         let value = list_json(&server, ListMeetingsRequest {
             start_date: None, end_date: None,
             status: Some(MeetingStatusFilter::Completed), mode: None,
-            folder_id: None, limit: None, offset: None,
+            folder_id: None, person: None, limit: None, offset: None,
         });
         let meetings = value["meetings"].as_array().expect("meetings array");
         assert_eq!(meetings.len(), 2);
@@ -1435,7 +1581,7 @@ mod tests {
         // limit/offset pagination.
         let value = list_json(&server, ListMeetingsRequest {
             start_date: None, end_date: None, status: None, mode: None,
-            folder_id: None, limit: Some(1), offset: Some(1),
+            folder_id: None, person: None, limit: Some(1), offset: Some(1),
         });
         let meetings = value["meetings"].as_array().expect("meetings array");
         assert_eq!(meetings.len(), 1);
@@ -1445,7 +1591,7 @@ mod tests {
         let value = list_json(&server, ListMeetingsRequest {
             start_date: None, end_date: None, status: None,
             mode: Some("dictation".into()),
-            folder_id: None, limit: None, offset: None,
+            folder_id: None, person: None, limit: None, offset: None,
         });
         let meetings = value["meetings"].as_array().expect("meetings array");
         assert_eq!(meetings.len(), 1);
@@ -1458,7 +1604,7 @@ mod tests {
         let value = list_json(&server, ListMeetingsRequest {
             start_date: Some(date_str),
             end_date: None, status: None, mode: None,
-            folder_id: None, limit: None, offset: None,
+            folder_id: None, person: None, limit: None, offset: None,
         });
         let meetings = value["meetings"].as_array().expect("meetings array");
         let started = [now - 7_200_000, now - 3_600_000, now - 600_000];
@@ -1475,10 +1621,104 @@ mod tests {
             .list_meetings(Parameters(ListMeetingsRequest {
                 start_date: Some("07/2026".into()),
                 end_date: None, status: None, mode: None,
-                folder_id: None, limit: None, offset: None,
+                folder_id: None, person: None, limit: None, offset: None,
             }))
             .expect_err("malformed date must fail");
         assert!(format!("{err}").contains("invalid date"));
+    }
+
+    #[test]
+    fn list_meetings_filters_by_person_including_silent_attendees() {
+        let now = now_ms();
+        let path = seeded_db("list-person", |conn| {
+            let alice = person_id(conn, "Alice");
+            let bob = person_id(conn, "Bob");
+            conn.execute(
+                "INSERT INTO person_identifiers (person_id, kind, value, source, first_seen) \
+                 VALUES (?1, 'email', 'alice@corp.com', 'manual', 1)",
+                [alice],
+            )
+            .unwrap();
+
+            // Alice spoke; Bob was only ever in the room, silently.
+            let both = insert_meeting_titled(conn, "meeting", "Both", now - 3_600_000, Some(now - 1_800_000));
+            for (person, spoke) in [(alice, 1), (bob, 0)] {
+                conn.execute(
+                    "INSERT INTO meeting_participants (meeting_id, person_id, spoke, source) \
+                     VALUES (?1, ?2, ?3, 'roster')",
+                    rusqlite::params![both, person, spoke],
+                )
+                .unwrap();
+            }
+            // Alice alone, and no speech at all: still her meeting.
+            let silent = insert_meeting_titled(conn, "meeting", "Silent", now - 2_000_000, Some(now - 1_000_000));
+            conn.execute(
+                "INSERT INTO meeting_participants (meeting_id, person_id, spoke, source) \
+                 VALUES (?1, ?2, 0, 'roster')",
+                rusqlite::params![silent, alice],
+            )
+            .unwrap();
+            // Bob alone, so Alice must not see it.
+            let bob_only = insert_meeting_titled(conn, "meeting", "Bob only", now - 900_000, Some(now - 600_000));
+            conn.execute(
+                "INSERT INTO meeting_participants (meeting_id, person_id, spoke, source) \
+                 VALUES (?1, ?2, 1, 'roster')",
+                rusqlite::params![bob_only, bob],
+            )
+            .unwrap();
+        });
+        let server = ListenServer::new(path);
+
+        let titles = |person: PersonRef| {
+            let value = list_json(&server, ListMeetingsRequest {
+                start_date: None, end_date: None, status: None, mode: None,
+                folder_id: None, person: Some(person), limit: None, offset: None,
+            });
+            value["meetings"].as_array().expect("meetings array").iter()
+                .map(|m| m["title"].as_str().expect("title").to_owned()).collect::<Vec<_>>()
+        };
+
+        // Newest first, and the all-silent meeting is included (spec scenario).
+        assert_eq!(titles(PersonRef::Name("alice".into())), ["Silent", "Both"]);
+        // The same person resolves through an email identifier, case-insensitively.
+        assert_eq!(titles(PersonRef::Name("ALICE@corp.com".into())), ["Silent", "Both"]);
+        // A numeric id is used as-is (Bob is in both his own meeting and "Both").
+        assert_eq!(titles(PersonRef::Id(2)), ["Bob only", "Both"]);
+    }
+
+    #[test]
+    fn list_meetings_person_resolution_errors_name_the_candidates() {
+        let path = seeded_db("list-person-errors", |conn| {
+            // "Al" is both a person's current name and an old name kept as an
+            // identifier of someone else, so a lookup is ambiguous.
+            person_id(conn, "Al");
+            let alice = person_id(conn, "Alice");
+            conn.execute(
+                "INSERT INTO person_identifiers (person_id, kind, value, source, first_seen) \
+                 VALUES (?1, 'name', 'Al', 'manual', 1)",
+                [alice],
+            )
+            .unwrap();
+        });
+        let server = ListenServer::new(path);
+
+        let err = server
+            .list_meetings(Parameters(ListMeetingsRequest {
+                start_date: None, end_date: None, status: None, mode: None,
+                folder_id: None, person: Some(PersonRef::Name("Al".into())), limit: None, offset: None,
+            }))
+            .expect_err("ambiguous person must fail");
+        let message = format!("{err}");
+        assert!(message.contains("several people"), "{message}");
+        assert!(message.contains("Al (#1)") && message.contains("Alice (#2)"), "{message}");
+
+        let err = server
+            .list_meetings(Parameters(ListMeetingsRequest {
+                start_date: None, end_date: None, status: None, mode: None,
+                folder_id: None, person: Some(PersonRef::Name("Nobody".into())), limit: None, offset: None,
+            }))
+            .expect_err("unknown person must fail");
+        assert!(format!("{err}").contains("no person matches"), "{err}");
     }
 
     #[test]
@@ -1603,10 +1843,22 @@ mod tests {
         let now = now_ms();
         let path = seeded_db("overview", |conn| {
             let id = insert_meeting_titled(conn, "meeting", "Review", now - 3_600_000, Some(now - 1_800_000));
-            let alice = speaker_id(conn, "Alice");
+            let alice = person_id(conn, "Alice");
             insert_segment(conn, id, now - 3_500_000, now - 3_490_000, "secret words", Some("Alice"), None);
             insert_segment(conn, id, now - 3_400_000, now - 3_390_000, "more", None, Some(alice));
             insert_segment(conn, id, now - 3_300_000, now - 3_290_000, "unlabeled", None, None);
+            // Participation drives `attendees`: Alice spoke, the room account
+            // stayed silent but is still present, and it is a shared account.
+            let room = person_id(conn, "Meeting Room");
+            conn.execute("UPDATE people SET kind = 'shared' WHERE id = ?1", [room]).unwrap();
+            for (person, spoke) in [(alice, 1), (room, 0)] {
+                conn.execute(
+                    "INSERT INTO meeting_participants (meeting_id, person_id, spoke, source) \
+                     VALUES (?1, ?2, ?3, 'roster')",
+                    rusqlite::params![id, person, spoke],
+                )
+                .unwrap();
+            }
             set_meeting_text(conn, "user_scratchpad", id, Some("my own notes"));
             set_meeting_text(
                 conn,
@@ -1628,9 +1880,14 @@ mod tests {
         assert_eq!(value["title"], serde_json::json!("Review"));
         assert_eq!(value["startedAt"], serde_json::json!(now - 3_600_000));
         assert_eq!(value["endedAt"], serde_json::json!(now - 1_800_000));
+        // Attendees come from the participation table with identity: who they
+        // are, whether they spoke, and whether they are a shared account.
         assert_eq!(
             value["attendees"],
-            serde_json::json!(["Alice", "Unknown Speaker"])
+            serde_json::json!([
+                {"personId": 1, "name": "Alice", "spoke": true, "kind": "person"},
+                {"personId": 2, "name": "Meeting Room", "spoke": false, "kind": "shared"},
+            ])
         );
         assert_eq!(value["userScratchpad"], serde_json::json!("my own notes"));
         let summary = value["enhancedSummary"].as_array().expect("summary sections");
@@ -1734,8 +1991,8 @@ mod tests {
         let path = seeded_db("voice-clusters", |conn| {
             let done = insert_meeting_titled(conn, "meeting", "Standup", now - 3_600_000, Some(now - 1_800_000));
             let live = insert_meeting_titled(conn, "meeting", "Live", now - 600_000, None);
-            let ada = speaker_id(conn, "Ada");
-            let kevin = speaker_id(conn, "Kevin");
+            let ada = person_id(conn, "Ada");
+            let kevin = person_id(conn, "Kevin");
             // s0 is bound to a person, s1 is anonymous and s2 was merged into s1.
             for (meeting, key, index, person, merged_into) in [
                 (done, "s0", 1, Some(ada), None),
@@ -1785,11 +2042,13 @@ mod tests {
             assert_eq!(value["segments"].as_array().expect("segments array").len(), expected, "{filter}");
         }
 
+        // The overview reads the participation table, not the voice clusters,
+        // so this seed (which records no participants) reports none.
+        assert_eq!(overview_json(&server, 1)["attendees"], serde_json::json!([]));
         let attendees = serde_json::json!(["Ada", "Bob", "Kevin", "Speaker 2"]);
-        assert_eq!(overview_json(&server, 1)["attendees"], attendees);
         let listed = list_json(&server, ListMeetingsRequest {
             start_date: None, end_date: None, status: None, mode: None,
-            folder_id: None, limit: None, offset: None,
+            folder_id: None, person: None, limit: None, offset: None,
         });
         assert_eq!(listed["meetings"][0]["attendees"], serde_json::json!(["Speaker 1"]));
         assert_eq!(listed["meetings"][1]["attendees"], attendees);
