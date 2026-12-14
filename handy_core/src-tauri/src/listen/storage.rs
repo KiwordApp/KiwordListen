@@ -14,7 +14,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use log::warn;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
-use rusqlite_migration::{Migrations, M};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::AppHandle;
@@ -29,34 +28,59 @@ pub use naming::SpeakerCandidate;
 /// Fallback speaker row ensured at startup (P4).
 pub const UNKNOWN_SPEAKER: &str = "Unknown Speaker";
 
-/// v0 -> v1 baseline: the pre-migration schema verbatim, idempotent so
-/// legacy databases (tables exist, user_version = 0) and fresh databases
-/// converge on the same path.
+/// The one schema `listen.db` is built from (D2/D10). Development builds do
+/// not migrate: fresh and existing databases take the same path here, there
+/// is no `user_version` and no upgrade script. Every object is created with
+/// `IF NOT EXISTS` so opening an existing database is a no-op.
 const BASELINE_SCHEMA_SQL: &str = r#"
+-- folders (projects) only; the person/company entity types are legacy.
+CREATE TABLE IF NOT EXISTS entities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('folder', 'person', 'company')),
+    name TEXT NOT NULL,
+    metadata TEXT,
+    UNIQUE (entity_type, name)
+);
+
 CREATE TABLE IF NOT EXISTS meetings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     mode TEXT NOT NULL,
     title TEXT NOT NULL,
     started_at INTEGER NOT NULL,
-    ended_at INTEGER
+    ended_at INTEGER,
+    user_scratchpad TEXT,
+    enhanced_summary TEXT,
+    action_items TEXT,
+    calendar_event_id TEXT,
+    folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL
 );
-CREATE TABLE IF NOT EXISTS speakers (
+
+-- people: one row per real person. `kind` tells a real person from a shared
+-- account (a meeting-room device or a dial-in line whose mic is open behind
+-- several people); `is_self` marks the local user, at most one row.
+CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
-    source TEXT NOT NULL DEFAULT 'local',
-    google_contact_id TEXT
+    kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'shared')),
+    is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1))
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_people_self ON people(is_self) WHERE is_self = 1;
+
 CREATE TABLE IF NOT EXISTS segments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
-    speaker_id INTEGER REFERENCES speakers(id),
+    speaker_id INTEGER REFERENCES people(id),
     speaker_label TEXT,
     start_ms INTEGER NOT NULL,
     end_ms INTEGER NOT NULL,
     text TEXT NOT NULL,
     chapter_title TEXT,
-    is_overlapping BOOLEAN NOT NULL DEFAULT 0
+    is_overlapping BOOLEAN NOT NULL DEFAULT 0,
+    cluster_key TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_segments_cluster ON segments(meeting_id, cluster_key);
+CREATE INDEX IF NOT EXISTS idx_segments_speaker ON segments(speaker_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
     text, content='segments', content_rowid='id'
 );
@@ -72,25 +96,55 @@ CREATE TRIGGER IF NOT EXISTS segments_fts_update AFTER UPDATE OF text ON segment
     VALUES ('delete', old.id, old.text);
     INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
 END;
-"#;
 
-/// v1 -> v2 Granola alignment: entity table plus the new meeting columns
-/// (design "Schema changes"). `entities` is created first so `folder_id`
-/// can reference it; ADD COLUMN with REFERENCES requires a NULL default,
-/// which legacy rows pick up automatically.
-const GRANOLA_ALIGNMENT_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS entities (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    entity_type TEXT NOT NULL CHECK (entity_type IN ('folder', 'person', 'company')),
-    name TEXT NOT NULL,
-    metadata TEXT,
-    UNIQUE (entity_type, name)
+-- meeting_speakers: in-meeting voice clusters (a "speaker" role, not a person).
+CREATE TABLE IF NOT EXISTS meeting_speakers (
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    cluster_key TEXT NOT NULL,
+    side TEXT NOT NULL CHECK (side IN ('near', 'far')),
+    display_index INTEGER NOT NULL CHECK (display_index > 0),
+    speaker_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    name_source TEXT CHECK (name_source IN ('manual', 'uia', 'profile', 'retro')),
+    bound_score REAL,
+    merged_into TEXT,
+    PRIMARY KEY (meeting_id, cluster_key),
+    UNIQUE (meeting_id, display_index),
+    FOREIGN KEY (meeting_id, merged_into) REFERENCES meeting_speakers(meeting_id, cluster_key)
 );
-ALTER TABLE meetings ADD COLUMN user_scratchpad TEXT;
-ALTER TABLE meetings ADD COLUMN enhanced_summary TEXT;
-ALTER TABLE meetings ADD COLUMN action_items TEXT;
-ALTER TABLE meetings ADD COLUMN calendar_event_id TEXT;
-ALTER TABLE meetings ADD COLUMN folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_meeting_speakers_person ON meeting_speakers(speaker_id);
+
+CREATE VIEW IF NOT EXISTS resolved_listen_segments AS
+SELECT s.id, s.meeting_id, s.start_ms, s.end_ms, s.text, s.chapter_title, s.is_overlapping,
+       CASE WHEN c.cluster_key IS NULL THEN u.name
+            ELSE COALESCE(p.name, 'Speaker ' || c.display_index) END AS speaker_name,
+       CASE WHEN c.cluster_key IS NULL THEN s.speaker_label END AS legacy_label
+FROM segments s
+LEFT JOIN meeting_speakers c ON c.meeting_id = s.meeting_id AND c.cluster_key = s.cluster_key
+LEFT JOIN people p ON p.id = c.speaker_id
+LEFT JOIN people u ON u.id = s.speaker_id;
+
+-- meeting_mic_spans: who had an open microphone and when, so the naming
+-- candidates of a finished meeting can be recomputed from the database alone.
+CREATE TABLE IF NOT EXISTS meeting_mic_spans (
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    is_self INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_mic_spans_meeting ON meeting_mic_spans(meeting_id);
+
+-- speaker_aliases: UIA names that now belong to a person (the person was
+-- renamed, or the user mapped a UIA name to them), so the next meeting that
+-- shows the old UIA name still lands on the same person.
+CREATE TABLE IF NOT EXISTS speaker_aliases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    speaker_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    alias TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    source TEXT NOT NULL CHECK (source IN ('manual', 'uia')),
+    first_seen INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_speaker_aliases_person ON speaker_aliases(speaker_id);
 "#;
 
 /// One segment to persist with a finished session; speaker attribution is
@@ -206,15 +260,17 @@ impl StorageManager {
     /// Open (or create) the database at an explicit path; tests use this
     /// against a tempdir.
     pub fn open_at(db_path: &Path) -> Result<Self> {
-        let mut conn = Connection::open(db_path)
+        let conn = Connection::open(db_path)
             .with_context(|| format!("open listen db at {}", db_path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // Concurrent readers (MCP server) must not fail mid-write (P5).
         conn.busy_timeout(Duration::from_millis(5000))?;
         // SQLite defaults foreign keys to off; cascades rely on them.
-        // Must be set before migrations so FK clauses apply (FR-1).
+        // Must be set before the schema so FK clauses apply (FR-1).
         conn.pragma_update(None, "foreign_keys", true)?;
-        migrations().to_latest(&mut conn).context("migrate listen db")?;
+        // One baseline schema for every database (D2/D10): a fresh file and an
+        // existing one take the same path and there is no versioned migration.
+        conn.execute_batch(BASELINE_SCHEMA_SQL).context("initialize listen db")?;
         let unknown_speaker_id = ensure_unknown_speaker(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -686,23 +742,6 @@ fn parse_json_column<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Versioned schema migrations for `listen.db` (FR-1), tracked through
-/// SQLite's `user_version` pragma. M1 is the idempotent legacy baseline;
-/// M2 aligns the schema with the Granola data model.
-fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![
-        // v0 -> v1: legacy baseline (see BASELINE_SCHEMA_SQL).
-        M::up(BASELINE_SCHEMA_SQL),
-        // v1 -> v2: Granola alignment (see GRANOLA_ALIGNMENT_SQL).
-        M::up(GRANOLA_ALIGNMENT_SQL),
-        M::up(include_str!("speaker_clusters.sql")),
-        // v3 -> v4: automatic naming evidence, aliases, more binding sources.
-        M::up(include_str!("speaker_naming.sql")),
-        // v4 -> v5: speakers renamed to people, plus kind and is_self (see people_table.sql).
-        M::up(include_str!("people_table.sql")),
-    ])
-}
-
 fn ensure_unknown_speaker(conn: &Connection) -> Result<i64> {
     conn.execute(
         "INSERT INTO people (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
@@ -1049,17 +1088,13 @@ mod tests {
         assert_eq!(segments, 0, "cancel must leave no orphaned segments");
     }
 
-    /// Fresh installs migrate straight to the latest version with the
-    /// Granola alignment in place (FR-1/FR-2/FR-3).
+    /// A fresh database is built straight from the baseline (D2/D10): the
+    /// Granola columns are in place and there is no `user_version` to track.
     #[test]
     fn fresh_database_reaches_latest_schema() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
         let conn = mgr.conn();
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 5);
         let entities: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'entities'",
@@ -1086,16 +1121,14 @@ mod tests {
         }
     }
 
-    /// A legacy database created by pre-migration builds (tables exist,
-    /// user_version stays 0) migrates without losing any historical row
-    /// (FR-1 AC).
+    /// Reopening an existing populated database is a no-op on its objects: the
+    /// history survives a second open (D2/D10, no versioned migration).
     #[test]
-    fn legacy_v0_database_migrates_without_data_loss() {
+    fn existing_database_opens_without_rebuilding() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("listen.db");
         let meeting_id = {
-            let mut conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            let conn = Connection::open(&path).unwrap();
             conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
             conn.execute(
                 "INSERT INTO meetings (mode, title, started_at, ended_at)
@@ -1104,19 +1137,15 @@ mod tests {
             )
             .unwrap();
             let meeting_id = conn.last_insert_rowid();
-            conn.execute("INSERT INTO speakers (name) VALUES ('Alice')", [])
+            conn.execute("INSERT INTO people (name) VALUES ('Alice')", [])
                 .unwrap();
-            let speaker_id = conn.last_insert_rowid();
+            let person_id = conn.last_insert_rowid();
             conn.execute(
                 "INSERT INTO segments (meeting_id, speaker_id, start_ms, end_ms, text)
                  VALUES (?1, ?2, 5, 9, 'legacy words')",
-                rusqlite::params![meeting_id, speaker_id],
+                rusqlite::params![meeting_id, person_id],
             )
             .unwrap();
-            let version: i32 = conn
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .unwrap();
-            assert_eq!(version, 0, "pre-migration builds never set user_version");
             meeting_id
         };
 
@@ -1127,34 +1156,15 @@ mod tests {
         assert_eq!(detail.ended_at, Some(222));
         assert_eq!(detail.segments.len(), 1);
         assert_eq!(detail.segments[0].text, "legacy words");
-        // New Granola columns are NULL for legacy rows (FR-2 AC).
+        assert_eq!(detail.segments[0].speaker_name.as_deref(), Some("Alice"));
+        // New Granola columns are NULL for rows written before they existed (FR-2 AC).
         assert_eq!(detail.user_scratchpad, None);
         assert_eq!(detail.enhanced_summary, None);
         assert_eq!(detail.action_items, None);
         assert_eq!(detail.calendar_event_id, None);
         assert_eq!(detail.folder_id, None);
-        // And history search still works after the migration.
+        // And history search still works after reopening.
         assert_eq!(mgr.search_meetings("legacy words").unwrap().len(), 1);
-    }
-
-    #[test]
-    fn populated_v2_upgrade_preserves_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("listen.db");
-        let old = Connection::open(&path).unwrap();
-        old.pragma_update(None, "journal_mode", "WAL").unwrap();
-        old.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-        old.execute_batch(GRANOLA_ALIGNMENT_SQL).unwrap();
-        old.pragma_update(None, "user_version", 2).unwrap();
-        let meeting = insert_meeting(&old, "meeting");
-        old.execute("INSERT INTO speakers(name) VALUES ('Ada')", []).unwrap();
-        insert_segment(&old, meeting, old.last_insert_rowid(), "archived transcript");
-
-        let mgr = StorageManager::open_at(&path).unwrap();
-        let row = mgr.get_meeting(meeting).unwrap().unwrap().segments.remove(0);
-        assert_eq!(row.speaker_name.as_deref(), Some("Ada"));
-        assert_eq!(row.text, "archived transcript");
-        assert_eq!(mgr.search_meetings("archived").unwrap()[0].id, meeting);
     }
 
     #[test]
@@ -1205,27 +1215,6 @@ mod tests {
         mgr.merge_speakers(ada, grace).unwrap();
         assert_eq!(names(a), ["Grace", "Grace", "Grace"]);
         assert_eq!(names(b), ["Grace"]);
-    }
-
-    /// A corrupted schema state (here: duplicate column the M2 ALTER would
-    /// create) must surface as an explicit error, never silently rebuild
-    /// the database file (FR-1).
-    #[test]
-    fn failed_migration_surfaces_an_explicit_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("listen.db");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE meetings (id INTEGER PRIMARY KEY, user_scratchpad TEXT);
-                 PRAGMA user_version = 1;",
-            )
-            .unwrap();
-        }
-        assert!(
-            StorageManager::open_at(&path).is_err(),
-            "migration failure must propagate, not rebuild the file"
-        );
     }
 
     /// Scratchpad set/clear via the storage method, with unknown ids an
