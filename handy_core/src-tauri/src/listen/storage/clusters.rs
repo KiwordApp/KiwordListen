@@ -192,6 +192,9 @@ impl StorageManager {
             tx.execute("UPDATE segments SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
             tx.execute("UPDATE meeting_speakers SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
             tx.execute("UPDATE person_identifiers SET person_id=?2 WHERE person_id=?1", params![from, into])?;
+            // Participation moves too, so a meeting the folded person only sat in silently
+            // still lists the survivor. A meeting both were in keeps one row (OR IGNORE).
+            tx.execute("UPDATE OR IGNORE meeting_participants SET person_id=?2 WHERE person_id=?1", params![from, into])?;
             ensure!(tx.execute("DELETE FROM people WHERE id=?1", [from])? == 1, "speaker {from} not found");
             // The merged name keeps resolving: a later meeting that shows it lands on the survivor.
             naming::record_name(tx, into, &from_name, "manual")?;

@@ -984,6 +984,41 @@ async listListenSpeakers() : Promise<Result<ContactEntry[], string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * The People page list (D5/D6): every person with their companies,
+ * participation count and open action-item count, loaded in one pass.
+ */
+async listListenPeople() : Promise<Result<PersonOverview[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_listen_people") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Everything the People page detail shows for one person (D4/D5/D6).
+ */
+async getListenPerson(personId: number) : Promise<Result<PersonDetail, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_listen_person", { personId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * What merging one person into another would fold in (D4): the meetings and
+ * identifiers the UI shows in the confirm dialog before `listen_merge_speakers`.
+ */
+async previewListenMerge(fromId: number, intoId: number) : Promise<Result<MergePreview, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("preview_listen_merge", { fromId, intoId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async listenListMeetingSpeakers(meetingId: number) : Promise<Result<MeetingSpeaker[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("listen_list_meeting_speakers", { meetingId }) };
@@ -1430,12 +1465,14 @@ streamTextEvent: "stream-text-event"
 /** user-defined types **/
 
 /**
- * One action item derived by the AI agent from a meeting (Granola
- * `action_items`).
+ * One action item derived by the AI agent from a meeting, read from the
+ * `tasks` table through `resolved_tasks` (D6). The `assignee` is the
+ * resolved display name, so it follows a speaker as they are named or
+ * merged.
  */
 export type ActionItem = { task: string; assignee: string | null; status: ActionItemStatus }
 /**
- * Completion state of one action item (Granola `action_items.status`).
+ * Completion state of one action item (the `tasks.status` column).
  */
 export type ActionItemStatus = "open" | "done"
 /**
@@ -1803,8 +1840,10 @@ export type McpStatusSnapshot = { claudeDesktop: McpClientStatus; claudeCode: Mc
 /**
  * Detail payload for one meeting: metadata plus its segments on the
  * capture timeline (P1), sorted by `start_ms` so both tracks interleave
- * in speaking order. The Granola columns carry the user scratchpad and
- * the AI-written summary/action items (null when absent or corrupted).
+ * in speaking order. The user scratchpad and the AI-written summary come
+ * from the Granola columns (null when absent); the action items come from
+ * the `tasks` table through `resolved_tasks` (null when the meeting has
+ * none).
  */
 export type MeetingDetail = { id: number; mode: string; title: string; started_at: number; ended_at: number | null; user_scratchpad: string | null; enhanced_summary: SummarySection[] | null; action_items: ActionItem[] | null; calendar_event_id: string | null; folder_id: number | null; segments: StoredSegment[] }
 /**
@@ -1832,6 +1871,11 @@ bound_score: number | null }
  * List/search row for the History module (FR-11): one finished session.
  */
 export type MeetingSummary = { id: number; mode: string; title: string; started_at: number; ended_at: number | null; segment_count: number }
+/**
+ * What a merge would fold in, shown before the user confirms (D4): the
+ * meetings that will also list the survivor and how many identifiers move.
+ */
+export type MergePreview = { from_name: string; into_name: string; meetings: number; identifiers: number }
 export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }
 /**
@@ -1871,6 +1915,28 @@ export type OverlayStyle = "none" | "minimal" | "live"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
 export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
 export type PermissionAccess = "allowed" | "denied" | "unknown"
+/**
+ * Someone who shares meetings with a person (D5), with how many meetings and
+ * when they last met. Shared accounts and the local user are never listed.
+ */
+export type PersonCooccurrence = { person_id: number; name: string; meetings: number; last_met: number }
+/**
+ * Everything the People page detail shows for one person (D5/D6): identifiers,
+ * companies, the meetings they joined (including ones they stayed silent in),
+ * their open action items in either direction and the people they meet most.
+ */
+export type PersonDetail = { id: number; name: string; kind: string; is_self: boolean; identifiers: PersonIdentifier[]; companies: string[]; meetings: MeetingSummary[]; tasks: TaskDebt[]; cooccurrences: PersonCooccurrence[] }
+/**
+ * One identifier of a person shown on the People page detail (D4). Only `name`
+ * and `email` are exposed; phone, wechat and voice data never reach the UI.
+ */
+export type PersonIdentifier = { kind: string; value: string }
+/**
+ * One row of the People page list (D5/D6): the directory fields plus the
+ * derived company, participation and open-task counts the page shows at a
+ * glance, loaded in one pass so the list never runs a query per row.
+ */
+export type PersonOverview = { id: number; name: string; kind: string; is_self: boolean; emails: string[]; companies: string[]; meeting_count: number; open_task_count: number }
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean }
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
 export type Records = { codex: Partial<{ [key in string]: SkillRecord }>; claude_exports: Partial<{ [key in string]: SkillRecord }> }
@@ -2048,6 +2114,11 @@ export type StreamWorkKind = "transcribing" | "polishing"
  * back through the MCP server (Granola `enhanced_summary` chapters).
  */
 export type SummarySection = { title: string; content: string }
+/**
+ * One open task in a debt-direction query (D6): the text, the meeting it came
+ * from, and the resolved assignee / requester display names.
+ */
+export type TaskDebt = { id: number; meeting_id: number; text: string; assignee: string | null; requester: string | null; due_at: number | null }
 /**
  * UI appearance mode. `System` follows the OS `prefers-color-scheme`; `Light`
  * and `Dark` force one of the two palettes Handy already ships.

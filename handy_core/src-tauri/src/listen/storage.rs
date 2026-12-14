@@ -29,6 +29,9 @@ pub use naming::SpeakerCandidate;
 /// Fallback speaker row ensured at startup (P4).
 pub const UNKNOWN_SPEAKER: &str = "Unknown Speaker";
 
+/// How many co-attendees the People page detail shows (D5).
+const PERSON_COOCCURRENCE_LIMIT: usize = 10;
+
 /// The one schema `listen.db` is built from (D2/D10). Development builds do
 /// not migrate: fresh and existing databases take the same path here, there
 /// is no `user_version` and no upgrade script. Every object is created with
@@ -341,6 +344,55 @@ pub struct TaskDebt {
     pub assignee: Option<String>,
     pub requester: Option<String>,
     pub due_at: Option<i64>,
+}
+
+/// One row of the People page list (D5/D6): the directory fields plus the
+/// derived company, participation and open-task counts the page shows at a
+/// glance, loaded in one pass so the list never runs a query per row.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct PersonOverview {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub is_self: bool,
+    pub emails: Vec<String>,
+    pub companies: Vec<String>,
+    pub meeting_count: i64,
+    pub open_task_count: i64,
+}
+
+/// One identifier of a person shown on the People page detail (D4). Only `name`
+/// and `email` are exposed; phone, wechat and voice data never reach the UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct PersonIdentifier {
+    pub kind: String,
+    pub value: String,
+}
+
+/// Everything the People page detail shows for one person (D5/D6): identifiers,
+/// companies, the meetings they joined (including ones they stayed silent in),
+/// their open action items in either direction and the people they meet most.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct PersonDetail {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub is_self: bool,
+    pub identifiers: Vec<PersonIdentifier>,
+    pub companies: Vec<String>,
+    pub meetings: Vec<MeetingSummary>,
+    pub tasks: Vec<TaskDebt>,
+    pub cooccurrences: Vec<PersonCooccurrence>,
+}
+
+/// What a merge would fold in, shown before the user confirms (D4): the
+/// meetings that will also list the survivor and how many identifiers move.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct MergePreview {
+    pub from_name: String,
+    pub into_name: String,
+    pub meetings: i64,
+    pub identifiers: i64,
 }
 
 pub struct StorageManager {
@@ -719,6 +771,115 @@ impl StorageManager {
             .map_err(Into::into)
     }
 
+    /// The People page list (D5/D6): every person with their emails, companies,
+    /// participation count and open action-item count, loaded in one pass so the
+    /// page never runs a query per row.
+    pub fn list_people(&self) -> Result<Vec<PersonOverview>> {
+        let conn = self.lock_conn();
+        let mut emails: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT person_id, value FROM person_identifiers
+                 WHERE kind = 'email' ORDER BY value",
+            )?;
+            for row in stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            {
+                let (person, value) = row?;
+                emails.entry(person).or_default().push(value);
+            }
+        }
+        let mut companies: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT person_id, domain FROM person_companies ORDER BY domain",
+            )?;
+            for row in stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            {
+                let (person, domain) = row?;
+                companies.entry(person).or_default().push(domain);
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.name, p.kind, p.is_self,
+                    (SELECT count(*) FROM meeting_participants mp WHERE mp.person_id = p.id),
+                    (SELECT count(*) FROM resolved_tasks t
+                      WHERE t.status = 'open'
+                        AND (t.assignee_person_id = p.id OR t.requester_person_id = p.id))
+             FROM people p ORDER BY p.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            Ok(PersonOverview {
+                id,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                is_self: row.get(3)?,
+                emails: emails.get(&id).cloned().unwrap_or_default(),
+                companies: companies.get(&id).cloned().unwrap_or_default(),
+                meeting_count: row.get(4)?,
+                open_task_count: row.get(5)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Everything the People page detail shows for one person (D4/D5/D6): the
+    /// identifiers, companies, joined meetings, open action items and the people
+    /// they meet most often, all read under one lock.
+    pub fn person_detail(&self, person_id: i64) -> Result<PersonDetail> {
+        let conn = self.lock_conn();
+        let (name, kind, is_self) = conn
+            .query_row(
+                "SELECT name, kind, is_self FROM people WHERE id = ?1",
+                [person_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .with_context(|| format!("person {person_id} not found"))?;
+        Ok(PersonDetail {
+            id: person_id,
+            name,
+            kind,
+            is_self,
+            identifiers: identifiers_of(&conn, person_id)?,
+            companies: companies_of(&conn, person_id)?,
+            meetings: meetings_of(&conn, person_id)?,
+            tasks: tasks_of(&conn, person_id)?,
+            cooccurrences: cooccurrences_of(&conn, person_id, PERSON_COOCCURRENCE_LIMIT)?,
+        })
+    }
+
+    /// What merging `from` into `into` would fold in (D4), so the UI can show the
+    /// impact before the user confirms.
+    pub fn merge_preview(&self, from: i64, into: i64) -> Result<MergePreview> {
+        anyhow::ensure!(from != into, "choose two different people");
+        let conn = self.lock_conn();
+        let from_name: String = conn
+            .query_row("SELECT name FROM people WHERE id = ?1", [from], |r| r.get(0))
+            .with_context(|| format!("person {from} not found"))?;
+        let into_name: String = conn
+            .query_row("SELECT name FROM people WHERE id = ?1", [into], |r| r.get(0))
+            .with_context(|| format!("person {into} not found"))?;
+        let meetings: i64 = conn.query_row(
+            "SELECT count(DISTINCT meeting_id) FROM meeting_participants WHERE person_id = ?1",
+            [from],
+            |row| row.get(0),
+        )?;
+        let identifiers: i64 = conn.query_row(
+            "SELECT count(*) FROM person_identifiers WHERE person_id = ?1",
+            [from],
+            |row| row.get(0),
+        )?;
+        Ok(MergePreview {
+            from_name,
+            into_name,
+            meetings,
+            identifiers,
+        })
+    }
+
     /// Attach a hand-entered email to a person (D4). Emails are global: one that
     /// already belongs to somebody else comes back as a merge hint (P4), never as
     /// a silent move.
@@ -742,37 +903,14 @@ impl StorageManager {
     /// Companies this person works at, derived from their email domains (D5);
     /// the `person_companies` view already drops public mail domains.
     pub fn person_companies(&self, person_id: i64) -> Result<Vec<String>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT domain FROM person_companies WHERE person_id = ?1 ORDER BY domain",
-        )?;
-        let rows = stmt.query_map([person_id], |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+        companies_of(&self.lock_conn(), person_id)
     }
 
     /// People who share meetings with `person` (D5): most meetings first, most
     /// recent as the tiebreak. Shared accounts and the local user are left out,
     /// so the result is the real people they actually sit in meetings with.
     pub fn person_cooccurrences(&self, person_id: i64, limit: usize) -> Result<Vec<PersonCooccurrence>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT b.person_id, p.name, count(*) AS meetings, max(m.started_at) AS last_met
-             FROM meeting_participants a
-             JOIN meeting_participants b ON b.meeting_id = a.meeting_id AND b.person_id <> a.person_id
-             JOIN meetings m ON m.id = a.meeting_id
-             JOIN people p ON p.id = b.person_id AND p.kind = 'person' AND p.is_self = 0
-             WHERE a.person_id = ?1
-             GROUP BY b.person_id ORDER BY meetings DESC, last_met DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![person_id, limit as i64], |row| {
-            Ok(PersonCooccurrence {
-                person_id: row.get(0)?,
-                name: row.get(1)?,
-                meetings: row.get(2)?,
-                last_met: row.get(3)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+        cooccurrences_of(&self.lock_conn(), person_id, limit)
     }
 
     /// Open tasks the local user owes others (D6), read from `resolved_tasks`.
@@ -1001,6 +1139,85 @@ fn task_debt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDebt> {
         requester: row.get(4)?,
         due_at: row.get(5)?,
     })
+}
+
+/// A person's `name` and `email` identifiers (D4). Phone, wechat and voice data
+/// stay out of the People page, so they are never selected here.
+fn identifiers_of(conn: &Connection, person_id: i64) -> Result<Vec<PersonIdentifier>> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, value FROM person_identifiers
+         WHERE person_id = ?1 AND kind IN ('name', 'email')
+         ORDER BY kind, value",
+    )?;
+    let rows = stmt.query_map([person_id], |row| {
+        Ok(PersonIdentifier {
+            kind: row.get(0)?,
+            value: row.get(1)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Companies a person works at, from the `person_companies` view (D5).
+fn companies_of(conn: &Connection, person_id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT domain FROM person_companies WHERE person_id = ?1 ORDER BY domain",
+    )?;
+    let rows = stmt.query_map([person_id], |row| row.get::<_, String>(0))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Meetings a person joined (D5), read from the participation table so a
+/// meeting they stayed silent in still shows. Most recent first.
+fn meetings_of(conn: &Connection, person_id: i64) -> Result<Vec<MeetingSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
+                (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
+         FROM meeting_participants mp
+         JOIN meetings m ON m.id = mp.meeting_id
+         WHERE mp.person_id = ?1
+         ORDER BY m.started_at DESC",
+    )?;
+    let rows = stmt.query_map([person_id], row_to_summary)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// A person's open action items in either direction (D6): assigned to them or
+/// requested by them, read from `resolved_tasks` so a task keeps up when the
+/// speaker it points at is later named or merged.
+fn tasks_of(conn: &Connection, person_id: i64) -> Result<Vec<TaskDebt>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.meeting_id, t.text, t.assignee_name, t.requester_name, t.due_at
+         FROM resolved_tasks t
+         WHERE t.status = 'open'
+           AND (t.assignee_person_id = ?1 OR t.requester_person_id = ?1)
+         ORDER BY t.meeting_id DESC, t.position ASC, t.id ASC",
+    )?;
+    let rows = stmt.query_map([person_id], task_debt_row)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// People who share meetings with `person` (D5): most meetings first, most
+/// recent as the tiebreak. Shared accounts and the local user are left out.
+fn cooccurrences_of(conn: &Connection, person_id: i64, limit: usize) -> Result<Vec<PersonCooccurrence>> {
+    let mut stmt = conn.prepare(
+        "SELECT b.person_id, p.name, count(*) AS meetings, max(m.started_at) AS last_met
+         FROM meeting_participants a
+         JOIN meeting_participants b ON b.meeting_id = a.meeting_id AND b.person_id <> a.person_id
+         JOIN meetings m ON m.id = a.meeting_id
+         JOIN people p ON p.id = b.person_id AND p.kind = 'person' AND p.is_self = 0
+         WHERE a.person_id = ?1
+         GROUP BY b.person_id ORDER BY meetings DESC, last_met DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![person_id, limit as i64], |row| {
+        Ok(PersonCooccurrence {
+            person_id: row.get(0)?,
+            name: row.get(1)?,
+            meetings: row.get(2)?,
+            last_met: row.get(3)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
 }
 
 fn ensure_unknown_speaker(conn: &Connection) -> Result<i64> {
@@ -1306,6 +1523,148 @@ mod tests {
             .map(|c| (c.name, c.meetings, c.last_met))
             .collect();
         assert_eq!(listed, [("Alice".into(), 2, 2_000), ("Bob".into(), 1, 2_000)]);
+    }
+
+    /// The People page list (4.2) carries companies, participation and open-task
+    /// counts in one pass, and a merge folds the absorbed person's participation
+    /// into the survivor so a meeting they only sat in silently still lists them.
+    #[test]
+    fn list_people_reports_companies_meetings_and_open_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let ben = mgr.ensure_speaker("Ben").unwrap();
+        mgr.add_person_email(ada, "ada@corp.com").unwrap();
+        mgr.add_person_email(ada, "ada@gmail.com").unwrap(); // public mail, no company
+
+        let first = mgr.create_active_meeting("meeting", "one", 1_000).unwrap();
+        let second = mgr.create_active_meeting("meeting", "two", 2_000).unwrap();
+        let third = mgr.create_active_meeting("meeting", "three", 3_000).unwrap();
+        for (meeting, attendees) in [
+            (first, vec![ada]),
+            (second, vec![ada, ben]),
+            (third, vec![ben]),
+        ] {
+            for person in attendees {
+                mgr.conn()
+                    .execute(
+                        "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                         VALUES (?1, ?2, 'roster')",
+                        rusqlite::params![meeting, person],
+                    )
+                    .unwrap();
+            }
+        }
+        {
+            let conn = mgr.conn();
+            conn.execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position)
+                 VALUES (?1, 'k0', 'send recap', ?2, 'open', 0)",
+                rusqlite::params![first, ada],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position)
+                 VALUES (?1, 'k1', 'old thing', ?2, 'done', 1)",
+                rusqlite::params![first, ada],
+            )
+            .unwrap();
+        }
+
+        let rows = mgr.list_people().unwrap();
+        let ada_row = rows.iter().find(|p| p.id == ada).unwrap();
+        assert_eq!(ada_row.companies, ["corp.com"]);
+        assert_eq!(ada_row.meeting_count, 2);
+        assert_eq!(ada_row.open_task_count, 1);
+        let ben_row = rows.iter().find(|p| p.id == ben).unwrap();
+        assert_eq!(ben_row.meeting_count, 2);
+        assert_eq!(ben_row.open_task_count, 0);
+        assert!(ben_row.companies.is_empty());
+
+        // Ben's participation moves onto Ada, so Ada now lists his silent meeting too.
+        mgr.merge_speakers(ben, ada).unwrap();
+        let rows = mgr.list_people().unwrap();
+        assert_eq!(rows.iter().find(|p| p.id == ada).unwrap().meeting_count, 3);
+    }
+
+    /// The People page detail (4.2) reads meetings from participation (a silent
+    /// meeting still shows), open action items in either direction, identifiers
+    /// and co-attendees under one lock.
+    #[test]
+    fn person_detail_lists_silent_meetings_tasks_and_coattendees() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let ben = mgr.ensure_speaker("Ben").unwrap();
+        mgr.add_person_email(ada, "ada@corp.com").unwrap();
+
+        let meeting = mgr.create_active_meeting("meeting", "silent", 1_000).unwrap();
+        // Ada is a participant but has no segment: she stayed silent the whole meeting.
+        for person in [ada, ben] {
+            mgr.conn()
+                .execute(
+                    "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                     VALUES (?1, ?2, 'roster')",
+                    rusqlite::params![meeting, person],
+                )
+                .unwrap();
+        }
+        mgr.conn()
+            .execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, requester_id, status, position)
+                 VALUES (?1, 'k0', 'ada owes', ?2, ?3, 'open', 0)",
+                rusqlite::params![meeting, ada, ben],
+            )
+            .unwrap();
+
+        let detail = mgr.person_detail(ada).unwrap();
+        assert_eq!(detail.name, "Ada");
+        assert_eq!(detail.companies, ["corp.com"]);
+        assert_eq!(
+            detail
+                .identifiers
+                .iter()
+                .filter(|i| i.kind == "email")
+                .map(|i| i.value.as_str())
+                .collect::<Vec<_>>(),
+            ["ada@corp.com"],
+        );
+        // Participation, not speech, decides which meetings show.
+        assert_eq!(
+            detail.meetings.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [meeting],
+        );
+        assert_eq!(detail.tasks.len(), 1);
+        assert_eq!(
+            detail.cooccurrences.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["Ben"],
+        );
+    }
+
+    /// The merge preview (4.2) reports the meetings and identifiers a confirm
+    /// dialog will show before the merge runs.
+    #[test]
+    fn merge_preview_counts_meetings_and_identifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let ben = mgr.ensure_speaker("Ben").unwrap();
+        mgr.add_person_email(ben, "ben@corp.com").unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "one", 1_000).unwrap();
+        mgr.conn()
+            .execute(
+                "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                 VALUES (?1, ?2, 'roster')",
+                rusqlite::params![meeting, ben],
+            )
+            .unwrap();
+
+        let preview = mgr.merge_preview(ben, ada).unwrap();
+        assert_eq!(preview.from_name, "Ben");
+        assert_eq!(preview.into_name, "Ada");
+        assert_eq!(preview.meetings, 1);
+        assert_eq!(preview.identifiers, 1);
+        assert!(mgr.merge_preview(ada, ada).is_err());
     }
 
     fn segment(text: &str, start_ms: i64) -> SegmentInput {

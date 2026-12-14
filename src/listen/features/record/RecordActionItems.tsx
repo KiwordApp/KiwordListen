@@ -7,7 +7,7 @@
 import { memo, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Circle, CheckCircle2 } from "lucide-react";
-import { commands } from "@/bindings";
+import { commands, events } from "@/bindings";
 import type { MeetingDetail } from "@/bindings";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 
@@ -55,9 +55,11 @@ export const RecordActionItems = memo(function RecordActionItems({
     };
   }, [meetingId, initialItems]);
 
-  // Window-focus refresh: AI-generated items appear without reopening the
-  // meeting. The panel is read-only, so there is nothing local to protect.
-  const refreshOnFocus = useCallback(async () => {
+  // Re-read the stored items and swap them in only when they changed. Used on
+  // window focus (AI-generated items appear without reopening the meeting) and
+  // on a speaker change (a rename / merge re-resolves the assignee names in the
+  // stored tasks). The panel is read-only, so there is nothing local to protect.
+  const reload = useCallback(async () => {
     if (meetingId === null) return;
     try {
       const res = await commands.getListenMeeting(meetingId);
@@ -67,17 +69,30 @@ export const RecordActionItems = memo(function RecordActionItems({
         JSON.stringify(current) === JSON.stringify(stored) ? current : stored,
       );
     } catch {
-      // Focus refresh is best-effort.
+      // Reload is best-effort.
     }
   }, [meetingId]);
 
   useEffect(() => {
     const onFocus = () => {
-      void refreshOnFocus();
+      void reload();
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [refreshOnFocus]);
+  }, [reload]);
+
+  // The backend emits this per affected meeting when a person is renamed,
+  // merged, marked or given an email (D7); reload this meeting's items.
+  useEffect(() => {
+    if (meetingId === null) return;
+    const unlisten = events.listenSpeakersChangedEvent.listen((event) => {
+      if (event.payload.meeting_id !== meetingId) return;
+      void reload();
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [meetingId, reload]);
 
   // Waiting for the live load, or loaded but empty: show the hint.
   if (items === null || items.length === 0) {

@@ -12,7 +12,8 @@ use super::processes::{ensure_process_eligible, list_capture_processes, CaptureP
 use super::session::{SessionManager, SessionMode};
 use super::status_overlay::ListenSessionStateEvent;
 use super::storage::{
-    MeetingDetail, MeetingSpeaker, MeetingSummary, SpeakerCandidate, StorageManager, SummarySection,
+    MeetingDetail, MeetingSpeaker, MeetingSummary, MergePreview, PersonDetail, PersonOverview,
+    SpeakerCandidate, StorageManager, SummarySection,
 };
 use crate::settings::SpeakerAttributionMode;
 
@@ -176,6 +177,38 @@ pub fn list_listen_speakers(
     provider: State<'_, Arc<dyn ContactProvider>>,
 ) -> Result<Vec<ContactEntry>, String> {
     provider.list().map_err(|e| e.to_string())
+}
+
+/// The People page list (D5/D6): every person with their companies,
+/// participation count and open action-item count, loaded in one pass.
+#[tauri::command]
+#[specta::specta]
+pub fn list_listen_people(
+    storage: State<'_, Arc<StorageManager>>,
+) -> Result<Vec<PersonOverview>, String> {
+    storage.list_people().map_err(|e| e.to_string())
+}
+
+/// Everything the People page detail shows for one person (D4/D5/D6).
+#[tauri::command]
+#[specta::specta]
+pub fn get_listen_person(
+    storage: State<'_, Arc<StorageManager>>,
+    person_id: i64,
+) -> Result<PersonDetail, String> {
+    storage.person_detail(person_id).map_err(|e| e.to_string())
+}
+
+/// What merging one person into another would fold in (D4): the meetings and
+/// identifiers the UI shows in the confirm dialog before `listen_merge_speakers`.
+#[tauri::command]
+#[specta::specta]
+pub fn preview_listen_merge(
+    storage: State<'_, Arc<StorageManager>>,
+    from_id: i64,
+    into_id: i64,
+) -> Result<MergePreview, String> {
+    storage.merge_preview(from_id, into_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

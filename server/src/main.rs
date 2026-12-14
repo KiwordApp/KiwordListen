@@ -2,10 +2,10 @@
 //
 // A standalone "MCP stdio <-> SQLite" bridge launched by MCP clients. It
 // shares no code with handy_core and opens `listen.db` with a busy timeout so
-// concurrent main-app writes are never lost. Exactly eight tools are exposed,
+// concurrent main-app writes are never lost. Exactly ten tools are exposed,
 // nothing else:
 //
-// Read (6):
+// Read (8):
 // - `get_live_transcript`: segments from the meeting in progress, or from
 //   the last N minutes (default 10) of completed meetings
 // - `get_active_participants`: speakers heard in the meeting in progress
@@ -15,6 +15,11 @@
 // - `get_meeting_overview`: metadata, attendees, AI summary, action items
 //   and the user scratchpad (never the raw transcript)
 // - `get_transcript_segment`: filtered transcript slices with wall-clock times
+// - `list_action_items`: action items across meetings, filtered by
+//   assignee/requester/status/date
+// - `get_person`: one person's name and email identifiers, companies, recent
+//   meetings, open action items and frequent co-attendees (never phone,
+//   WeChat or voiceprint data)
 //
 // Write (2, reserved for the AI agent workflow):
 // - `write_meeting_summary`: replace the whole `enhanced_summary` JSON
@@ -44,6 +49,16 @@ const DEFAULT_MINUTES: i64 = 10;
 const DEFAULT_LIST_LIMIT: i64 = 10;
 /// Default result count of `search_meetings`.
 const DEFAULT_SEARCH_LIMIT: i64 = 5;
+/// Default page size of `list_action_items`.
+const DEFAULT_ACTION_ITEMS_LIMIT: i64 = 50;
+/// Hard cap of `list_action_items`, so a long backlog cannot flood the model.
+const MAX_ACTION_ITEMS: i64 = 200;
+/// How many recent meetings `get_person` reports.
+const PERSON_MEETING_LIMIT: i64 = 5;
+/// How many frequent co-attendees `get_person` reports.
+const PERSON_COOCCURRENCE_LIMIT: i64 = 5;
+/// Cap on the open action items `get_person` reports.
+const PERSON_TASK_LIMIT: i64 = 50;
 /// Hard cap so a chatty meeting cannot flood the model context.
 const MAX_SEGMENTS: i64 = 500;
 /// One day in milliseconds, for inclusive "YYYY-MM-DD" end bounds.
@@ -101,6 +116,36 @@ pub struct ListMeetingsRequest {
     pub limit: Option<i64>,
     /// Zero-based row offset.
     pub offset: Option<i64>,
+}
+
+/// Completion filter for `list_action_items`; `all` disables the filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionItemStatusFilter {
+    Open,
+    Done,
+    All,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ListActionItemsRequest {
+    /// Only items assigned to this person (id, or a name/email that resolves
+    /// to exactly one person).
+    pub assignee: Option<PersonRef>,
+    /// Only items requested by this person (same resolution as `assignee`).
+    pub requester: Option<PersonRef>,
+    /// Completion filter; defaults to open.
+    pub status: Option<ActionItemStatusFilter>,
+    /// Only items whose meeting started on or after this "YYYY-MM-DD" day.
+    pub since: Option<String>,
+    /// Max results, clamped to 1..=200; defaults to 50.
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct PersonOverviewRequest {
+    /// Person id, or a name/email that resolves to exactly one person.
+    pub person: PersonRef,
 }
 
 /// Which column `search_meetings` looks at.
@@ -418,6 +463,264 @@ impl ListenServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&serde_json::json!({ "meetings": meetings }))
                 .map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "List action items across kiword Listen meetings, newest meeting first \
+                       (items of one meeting keep their stored order). Filter by assignee and/or \
+                       requester (id, name or email; an unresolvable or ambiguous value is an \
+                       explicit error listing the candidates), by status (open/done/all, default \
+                       open) and by a since date (\"YYYY-MM-DD\", inclusive). Each item carries \
+                       its task text, assignee, requester, due date, status and the meeting it \
+                       belongs to (id, title, startedAt). limit defaults to 50 and is clamped to 200."
+    )]
+    fn list_action_items(
+        &self,
+        Parameters(req): Parameters<ListActionItemsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.open_db()?;
+        let since_ms = req.since.as_deref().map(parse_date_to_ms).transpose()?;
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<SqlValue> = Vec::new();
+        match req.status.unwrap_or(ActionItemStatusFilter::Open) {
+            ActionItemStatusFilter::Open => clauses.push("t.status = 'open'".into()),
+            ActionItemStatusFilter::Done => clauses.push("t.status = 'done'".into()),
+            ActionItemStatusFilter::All => {}
+        }
+        if let Some(assignee) = &req.assignee {
+            // Filter on the view's resolved id, not `tasks.assignee_id`, so an
+            // item written as `Speaker N` before the cluster was named still
+            // counts as that person's item (COALESCE follows `merged_into`).
+            let person_id = resolve_person(&conn, assignee)?;
+            clauses.push(format!("t.assignee_person_id = ?{}", params.len() + 1));
+            params.push(SqlValue::Integer(person_id));
+        }
+        if let Some(requester) = &req.requester {
+            let person_id = resolve_person(&conn, requester)?;
+            clauses.push(format!("t.requester_person_id = ?{}", params.len() + 1));
+            params.push(SqlValue::Integer(person_id));
+        }
+        if let Some(since) = since_ms {
+            clauses.push(format!("m.started_at >= ?{}", params.len() + 1));
+            params.push(SqlValue::Integer(since));
+        }
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_ACTION_ITEMS_LIMIT)
+            .clamp(1, MAX_ACTION_ITEMS);
+        let limit_idx = params.len() + 1;
+        params.push(SqlValue::Integer(limit));
+
+        let where_clause = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT t.id, t.text, t.assignee_name, t.requester_name, t.due_at, t.status, \
+             m.id, m.title, m.started_at \
+             FROM resolved_tasks t JOIN meetings m ON m.id = t.meeting_id \
+             {where_clause} \
+             ORDER BY m.started_at DESC, t.position ASC, t.id ASC LIMIT ?{limit_idx}"
+        );
+
+        let mut stmt = conn.prepare(&sql).map_err(query_err)?;
+        let items: Vec<serde_json::Value> = stmt
+            .query_map(params_from_iter(params.iter()), |row| {
+                Ok(serde_json::json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "task": row.get::<_, String>(1)?,
+                    "assignee": row.get::<_, Option<String>>(2)?,
+                    "requester": row.get::<_, Option<String>>(3)?,
+                    "dueAt": row.get::<_, Option<i64>>(4)?,
+                    "status": row.get::<_, String>(5)?,
+                    "meeting": {
+                        "id": row.get::<_, i64>(6)?,
+                        "title": row.get::<_, String>(7)?,
+                        "startedAt": row.get::<_, i64>(8)?,
+                    },
+                }))
+            })
+            .map_err(query_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(query_err)?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({ "actionItems": items }))
+                .map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "Describe one kiword Listen person: their current display name, kind \
+                       (person/shared), isSelf, their name and email identifiers only (phone, \
+                       WeChat and voiceprint data are never returned), the companies derived \
+                       from their email domains, their most recent meetings (default 5), their \
+                       open action items as assignee or requester (capped at 50) and the people \
+                       they meet most often (default 5). Accepts an id, name or email; an \
+                       unresolvable or ambiguous value is an explicit error listing the candidates."
+    )]
+    fn get_person(
+        &self,
+        Parameters(req): Parameters<PersonOverviewRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.open_db()?;
+        let person_id = resolve_person(&conn, &req.person)?;
+
+        let (name, kind, is_self): (String, String, i64) = conn
+            .query_row(
+                "SELECT name, kind, is_self FROM people WHERE id = ?1",
+                rusqlite::params![person_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    McpError::invalid_params(format!("person {person_id} not found"), None)
+                }
+                other => query_err(other),
+            })?;
+
+        // Identifiers: name and email only. phone, wechat and voiceprints are
+        // deliberately excluded so they never leave the app over MCP.
+        let identifiers: Vec<serde_json::Value> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT kind, value FROM person_identifiers \
+                     WHERE person_id = ?1 AND kind IN ('name', 'email') \
+                     ORDER BY kind, value COLLATE NOCASE",
+                )
+                .map_err(query_err)?;
+            let rows: Vec<serde_json::Value> = stmt
+                .query_map(rusqlite::params![person_id], |row| {
+                    Ok(serde_json::json!({
+                        "kind": row.get::<_, String>(0)?,
+                        "value": row.get::<_, String>(1)?,
+                    }))
+                })
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            rows
+        };
+
+        let companies: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT domain FROM person_companies \
+                     WHERE person_id = ?1 ORDER BY domain COLLATE NOCASE",
+                )
+                .map_err(query_err)?;
+            let rows: Vec<String> = stmt
+                .query_map(rusqlite::params![person_id], |row| row.get(0))
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            rows
+        };
+
+        // Meetings the person has a participation record for, silently present
+        // ones included, so recentMeetings matches list_meetings' person filter.
+        let recent_meetings: Vec<serde_json::Value> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.id, m.title, m.started_at, m.ended_at, mp.spoke \
+                     FROM meeting_participants mp JOIN meetings m ON m.id = mp.meeting_id \
+                     WHERE mp.person_id = ?1 \
+                     ORDER BY m.started_at DESC LIMIT ?2",
+                )
+                .map_err(query_err)?;
+            let rows: Vec<serde_json::Value> = stmt
+                .query_map(rusqlite::params![person_id, PERSON_MEETING_LIMIT], |row| {
+                    Ok(serde_json::json!({
+                        "meetingId": row.get::<_, i64>(0)?,
+                        "title": row.get::<_, String>(1)?,
+                        "startedAt": row.get::<_, i64>(2)?,
+                        "endedAt": row.get::<_, Option<i64>>(3)?,
+                        "spoke": row.get::<_, i64>(4)? != 0,
+                    }))
+                })
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            rows
+        };
+
+        // Open items this person owns or requested, newest meeting first.
+        let open_action_items: Vec<serde_json::Value> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.id, t.text, t.assignee_name, t.requester_name, t.due_at, \
+                     m.id, m.title, m.started_at \
+                     FROM resolved_tasks t JOIN meetings m ON m.id = t.meeting_id \
+                     WHERE t.status = 'open' \
+                       AND (t.assignee_person_id = ?1 OR t.requester_person_id = ?1) \
+                     ORDER BY m.started_at DESC, t.position ASC, t.id ASC LIMIT ?2",
+                )
+                .map_err(query_err)?;
+            let rows: Vec<serde_json::Value> = stmt
+                .query_map(rusqlite::params![person_id, PERSON_TASK_LIMIT], |row| {
+                    Ok(serde_json::json!({
+                        "id": row.get::<_, i64>(0)?,
+                        "task": row.get::<_, String>(1)?,
+                        "assignee": row.get::<_, Option<String>>(2)?,
+                        "requester": row.get::<_, Option<String>>(3)?,
+                        "dueAt": row.get::<_, Option<i64>>(4)?,
+                        "meetingId": row.get::<_, i64>(5)?,
+                        "meetingTitle": row.get::<_, String>(6)?,
+                        "startedAt": row.get::<_, i64>(7)?,
+                    }))
+                })
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            rows
+        };
+
+        // Frequent co-attendees: other real people sharing a meeting (D5). The
+        // query is self-contained (the standalone server shares no app code).
+        let co_attendees: Vec<serde_json::Value> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT b.person_id, pb.name, count(*) AS meetings, max(m.started_at) AS last_met \
+                     FROM meeting_participants a \
+                     JOIN meeting_participants b \
+                       ON b.meeting_id = a.meeting_id AND b.person_id <> a.person_id \
+                     JOIN meetings m ON m.id = a.meeting_id \
+                     JOIN people pb ON pb.id = b.person_id AND pb.kind = 'person' AND pb.is_self = 0 \
+                     WHERE a.person_id = ?1 \
+                     GROUP BY b.person_id ORDER BY meetings DESC, last_met DESC LIMIT ?2",
+                )
+                .map_err(query_err)?;
+            let rows: Vec<serde_json::Value> = stmt
+                .query_map(rusqlite::params![person_id, PERSON_COOCCURRENCE_LIMIT], |row| {
+                    Ok(serde_json::json!({
+                        "personId": row.get::<_, i64>(0)?,
+                        "name": row.get::<_, String>(1)?,
+                        "meetings": row.get::<_, i64>(2)?,
+                        "lastMet": row.get::<_, i64>(3)?,
+                    }))
+                })
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            rows
+        };
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({
+                "personId": person_id,
+                "name": name,
+                "kind": kind,
+                "isSelf": is_self != 0,
+                "identifiers": identifiers,
+                "companies": companies,
+                "recentMeetings": recent_meetings,
+                "openActionItems": open_action_items,
+                "coAttendees": co_attendees,
+            }))
+            .map_err(serialize_err)?,
         )]))
     }
 
@@ -918,10 +1221,16 @@ impl ServerHandler for ListenServer {
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
         .with_instructions(
             "Access to the kiword Listen meeting database. Read tools: list_meetings \
-             (meeting index), get_meeting_overview (metadata, attendees, AI summary, action \
-             items, user scratchpad), get_transcript_segment (speech slices), \
-             search_meetings (FTS5 transcripts plus scratchpad/summary search), \
-             get_live_transcript and get_active_participants (meeting in progress). Write \
+             (meeting index, optionally by participant), get_meeting_overview (metadata, \
+             attendees, AI summary, action items, user scratchpad), get_transcript_segment \
+             (speech slices), search_meetings (FTS5 transcripts plus scratchpad/summary \
+             search), get_live_transcript and get_active_participants (meeting in progress), \
+             list_action_items (action items by assignee/requester/status/date across meetings) \
+             and get_person (one person's name and email identifiers, companies, recent \
+             meetings, open action items and frequent co-attendees; phone, WeChat and \
+             voiceprint data are never returned). A person is named by id, name or email: an \
+             unresolvable or ambiguous reference is an error that lists the candidates, never \
+             an empty result. Write \
              tools, reserved for your workflow: write_meeting_summary whole-replaces the \
              summary, which the user can also edit in the app, so read the latest summary \
              via get_meeting_overview right before writing and preserve the user's edits; \
@@ -1726,6 +2035,42 @@ mod tests {
             .unwrap_or_else(|| panic!("no task key starts with {needle:?} in {rows:?}"))
     }
 
+    /// Add a person identifier (name/email/...) as the app would.
+    fn add_identifier(conn: &Connection, person_id: i64, kind: &str, value: &str) {
+        conn.execute(
+            "INSERT INTO person_identifiers (person_id, kind, value, source, first_seen) \
+             VALUES (?1, ?2, ?3, 'manual', 0)",
+            rusqlite::params![person_id, kind, value],
+        )
+        .expect("insert identifier");
+    }
+
+    /// Record a participation as the app's auto-naming writes it.
+    fn add_participant(conn: &Connection, meeting_id: i64, person_id: i64, spoke: bool) {
+        conn.execute(
+            "INSERT OR REPLACE INTO meeting_participants \
+             (meeting_id, person_id, spoke, source) VALUES (?1, ?2, ?3, 'roster')",
+            rusqlite::params![meeting_id, person_id, if spoke { 1 } else { 0 }],
+        )
+        .expect("insert participant");
+    }
+
+    fn action_items_json(server: &ListenServer, req: ListActionItemsRequest) -> serde_json::Value {
+        content_json(
+            server
+                .list_action_items(Parameters(req))
+                .expect("list_action_items should succeed"),
+        )
+    }
+
+    fn person_json(server: &ListenServer, person: PersonRef) -> serde_json::Value {
+        content_json(
+            server
+                .get_person(Parameters(PersonOverviewRequest { person }))
+                .expect("get_person should succeed"),
+        )
+    }
+
     #[test]
     fn live_transcript_prefers_the_active_meeting() {
         let now = now_ms();
@@ -1915,9 +2260,324 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exactly_eight_tools() {
+    fn exposes_exactly_ten_tools() {
         let tools = ListenServer::tool_router().list_all();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 10);
+        // Writing stays reserved for the two AI-workflow tools.
+        let mut write_tools: Vec<String> = tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .filter(|name| name.starts_with("write_"))
+            .collect();
+        write_tools.sort();
+        assert_eq!(
+            write_tools,
+            vec!["write_meeting_action_items", "write_meeting_summary"]
+        );
+    }
+
+    #[test]
+    fn list_action_items_defaults_to_open_and_orders_newest_meeting_first() {
+        let now = now_ms();
+        let mut ids: Vec<i64> = Vec::new();
+        let path = seeded_db("action-items-open", |conn| {
+            let ada = person_id(conn, "Ada");
+            let older = insert_meeting_titled(
+                conn,
+                "meeting",
+                "Older",
+                now - 7_200_000,
+                Some(now - 3_600_000),
+            );
+            let newer = insert_meeting_titled(
+                conn,
+                "meeting",
+                "Newer",
+                now - 3_600_000,
+                Some(now - 1_800_000),
+            );
+            add_participant(conn, older, ada, true);
+            add_participant(conn, newer, ada, true);
+            ids.push(older);
+            ids.push(newer);
+        });
+        let server = ListenServer::new(path);
+        let (older, newer) = (ids[0], ids[1]);
+        write_items(&server, older, vec![item("ship it", Some("Ada"), ActionItemStatus::Open)]);
+        write_items(&server, newer, vec![
+            item("review", Some("Ada"), ActionItemStatus::Open),
+            item("already done", Some("Ada"), ActionItemStatus::Done),
+        ]);
+
+        // Default status is open, newest meeting first.
+        let value = action_items_json(&server, ListActionItemsRequest {
+            assignee: Some(PersonRef::Name("Ada".into())),
+            requester: None,
+            status: None,
+            since: None,
+            limit: None,
+        });
+        let items = value["actionItems"].as_array().expect("actionItems array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["task"], serde_json::json!("review"));
+        assert_eq!(items[0]["meeting"]["title"], serde_json::json!("Newer"));
+        assert_eq!(items[0]["meeting"]["id"], serde_json::json!(newer));
+        assert_eq!(items[1]["task"], serde_json::json!("ship it"));
+        assert_eq!(items[1]["status"], serde_json::json!("open"));
+
+        // status=done keeps only the completed item.
+        let value = action_items_json(&server, ListActionItemsRequest {
+            assignee: Some(PersonRef::Name("Ada".into())),
+            requester: None,
+            status: Some(ActionItemStatusFilter::Done),
+            since: None,
+            limit: None,
+        });
+        let items = value["actionItems"].as_array().expect("actionItems array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["task"], serde_json::json!("already done"));
+
+        // status=all keeps everything.
+        let value = action_items_json(&server, ListActionItemsRequest {
+            assignee: Some(PersonRef::Name("Ada".into())),
+            requester: None,
+            status: Some(ActionItemStatusFilter::All),
+            since: None,
+            limit: None,
+        });
+        assert_eq!(
+            value["actionItems"].as_array().expect("actionItems array").len(),
+            3
+        );
+    }
+
+    #[test]
+    fn list_action_items_filters_by_requester_and_since_date() {
+        let now = now_ms();
+        let path = seeded_db("action-items-requester", |conn| {
+            let ada = person_id(conn, "Ada");
+            let bob = person_id(conn, "Bob");
+            let old = insert_meeting(
+                conn,
+                "meeting",
+                now - 20 * MS_PER_DAY,
+                Some(now - 20 * MS_PER_DAY + 3_600_000),
+            );
+            let recent = insert_meeting(conn, "meeting", now - 60_000, None);
+            add_participant(conn, old, ada, true);
+            add_participant(conn, recent, bob, true);
+        });
+        let server = ListenServer::new(path);
+        let mut old_item = item("old ask", Some("Bob"), ActionItemStatus::Open);
+        old_item.requester = Some("Ada".into());
+        write_items(&server, 1, vec![old_item]);
+        let mut recent_item = item("recent ask", Some("Bob"), ActionItemStatus::Open);
+        recent_item.requester = Some("Ada".into());
+        write_items(&server, 2, vec![recent_item]);
+
+        // requester filter returns both, newest first.
+        let value = action_items_json(&server, ListActionItemsRequest {
+            assignee: None,
+            requester: Some(PersonRef::Name("Ada".into())),
+            status: None,
+            since: None,
+            limit: None,
+        });
+        assert_eq!(
+            value["actionItems"].as_array().expect("actionItems array").len(),
+            2
+        );
+
+        // since drops the meeting older than a week.
+        let since = chrono_date_string(now - 7 * MS_PER_DAY);
+        let value = action_items_json(&server, ListActionItemsRequest {
+            assignee: None,
+            requester: Some(PersonRef::Name("Ada".into())),
+            status: None,
+            since: Some(since),
+            limit: None,
+        });
+        let items = value["actionItems"].as_array().expect("actionItems array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["task"], serde_json::json!("recent ask"));
+    }
+
+    #[test]
+    fn list_action_items_matches_a_cluster_named_after_the_write() {
+        let now = now_ms();
+        let path = seeded_db("action-items-cluster", |conn| {
+            person_id(conn, "Ada");
+            let meeting = insert_meeting(conn, "meeting", now - 3_600_000, Some(now - 1_800_000));
+            conn.execute(
+                "INSERT INTO meeting_speakers (meeting_id, cluster_key, side, display_index) \
+                 VALUES (?1, 'c1', 'near', 1)",
+                rusqlite::params![meeting],
+            )
+            .expect("insert cluster");
+        });
+        let server = ListenServer::new(path.clone());
+        // The AI writes the item against a still-unnamed speaker cluster.
+        write_items(
+            &server,
+            1,
+            vec![item("do the thing", Some("Speaker 1"), ActionItemStatus::Open)],
+        );
+
+        // The cluster is named later, exactly as the app binds it to a person.
+        let conn = Connection::open(&path).expect("reopen db");
+        conn.execute(
+            "UPDATE meeting_speakers \
+             SET speaker_id = (SELECT id FROM people WHERE name = 'Ada') \
+             WHERE meeting_id = 1 AND cluster_key = 'c1'",
+            [],
+        )
+        .expect("name the cluster");
+        drop(conn);
+
+        // Filtering by the person now resolves the cluster through the view.
+        let value = action_items_json(&server, ListActionItemsRequest {
+            assignee: Some(PersonRef::Name("Ada".into())),
+            requester: None,
+            status: None,
+            since: None,
+            limit: None,
+        });
+        let items = value["actionItems"].as_array().expect("actionItems array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["task"], serde_json::json!("do the thing"));
+        assert_eq!(items[0]["assignee"], serde_json::json!("Ada"));
+    }
+
+    #[test]
+    fn list_action_items_clamps_limit_to_two_hundred() {
+        let now = now_ms();
+        let path = seeded_db("action-items-limit", |conn| {
+            let ada = person_id(conn, "Ada");
+            let meeting = insert_meeting(conn, "meeting", now - 3_600_000, Some(now - 1_800_000));
+            add_participant(conn, meeting, ada, true);
+        });
+        let server = ListenServer::new(path);
+        let items: Vec<ActionItem> = (0..201)
+            .map(|i| item(&format!("task {i}"), Some("Ada"), ActionItemStatus::Open))
+            .collect();
+        write_items(&server, 1, items);
+
+        // A limit above the hard cap is truncated, never an error.
+        let value = action_items_json(&server, ListActionItemsRequest {
+            assignee: Some(PersonRef::Name("Ada".into())),
+            requester: None,
+            status: None,
+            since: None,
+            limit: Some(5000),
+        });
+        assert_eq!(
+            value["actionItems"].as_array().expect("actionItems array").len(),
+            200
+        );
+    }
+
+    #[test]
+    fn list_action_items_reports_unresolvable_and_ambiguous_people() {
+        let path = seeded_db("action-items-resolve", |conn| {
+            person_id(conn, "Ada");
+            person_id(conn, "Bob");
+            let cara = person_id(conn, "Cara");
+            // "Bob" now names two people: the display name above and this
+            // name variant of Cara.
+            add_identifier(conn, cara, "name", "Bob");
+        });
+        let server = ListenServer::new(path);
+
+        let ambiguous = server
+            .list_action_items(Parameters(ListActionItemsRequest {
+                assignee: Some(PersonRef::Name("Bob".into())),
+                requester: None,
+                status: None,
+                since: None,
+                limit: None,
+            }))
+            .expect_err("an ambiguous assignee must be an error");
+        assert!(format!("{ambiguous:?}").contains("matches several people"));
+
+        let unknown = server
+            .list_action_items(Parameters(ListActionItemsRequest {
+                assignee: Some(PersonRef::Name("Nobody".into())),
+                requester: None,
+                status: None,
+                since: None,
+                limit: None,
+            }))
+            .expect_err("an unknown assignee must be an error");
+        assert!(format!("{unknown:?}").contains("no person matches"));
+    }
+
+    #[test]
+    fn get_person_returns_identifiers_companies_and_caps_every_list() {
+        let now = now_ms();
+        let path = seeded_db("person-overview", |conn| {
+            let ada = person_id(conn, "Ada");
+            add_identifier(conn, ada, "email", "ada@acme.example");
+            add_identifier(conn, ada, "email", "ada@gmail.com");
+            add_identifier(conn, ada, "phone", "13800000000");
+            add_identifier(conn, ada, "wechat", "ada_wx");
+            let alice = person_id(conn, "Alice");
+            add_identifier(conn, alice, "email", "alice@gmail.com");
+
+            let mut meetings = Vec::new();
+            for i in 0..6 {
+                let started = now - i as i64 * 3_600_000;
+                let meeting = insert_meeting(conn, "meeting", started, Some(started - 60_000));
+                add_participant(conn, meeting, ada, true);
+                meetings.push(meeting);
+            }
+            for (i, meeting) in meetings.iter().enumerate() {
+                let mate = person_id(conn, &format!("Mate {i}"));
+                add_participant(conn, *meeting, mate, false);
+            }
+        });
+        let server = ListenServer::new(path);
+
+        let value = person_json(&server, PersonRef::Name("Ada".into()));
+        assert_eq!(value["personId"], serde_json::json!(1));
+        assert_eq!(value["name"], serde_json::json!("Ada"));
+        assert_eq!(value["kind"], serde_json::json!("person"));
+        assert_eq!(value["isSelf"], serde_json::json!(false));
+        // Only the non-public email domain is a company.
+        assert_eq!(value["companies"], serde_json::json!(["acme.example"]));
+        // Every list has a cap.
+        assert_eq!(
+            value["recentMeetings"].as_array().expect("meetings").len(),
+            5
+        );
+        assert_eq!(
+            value["coAttendees"].as_array().expect("co-attendees").len(),
+            5
+        );
+        assert_eq!(
+            value["openActionItems"].as_array().expect("items").len(),
+            0
+        );
+
+        // Identifiers are name/email only; phone, WeChat and their values must
+        // never leave the app over MCP.
+        let kinds: Vec<&str> = value["identifiers"]
+            .as_array()
+            .expect("identifiers")
+            .iter()
+            .map(|entry| entry["kind"].as_str().expect("kind"))
+            .collect();
+        assert!(kinds.iter().all(|kind| *kind == "name" || *kind == "email"));
+        assert!(kinds.contains(&"email"));
+        let raw = value.to_string();
+        assert!(raw.contains("ada@acme.example"));
+        assert!(!raw.contains("13800000000"));
+        assert!(!raw.contains("ada_wx"));
+        assert!(!raw.contains("phone"));
+        assert!(!raw.contains("wechat"));
+
+        // A person with only a public email has no company.
+        let alice_value = person_json(&server, PersonRef::Name("Alice".into()));
+        assert_eq!(alice_value["companies"], serde_json::json!([]));
     }
 
     #[test]

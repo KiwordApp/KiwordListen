@@ -190,7 +190,14 @@ function RecordDetailView({
   );
 }
 
-export function HistoryModule() {
+export function HistoryModule({
+  openMeetingId = null,
+  onMeetingOpened,
+}: {
+  /** A meeting the People page asked to open (D7); consumed once. */
+  openMeetingId?: number | null;
+  onMeetingOpened?: () => void;
+}) {
   const { t } = useTranslation();
   const [meetings, setMeetings] = useState<MeetingSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -235,6 +242,19 @@ export function HistoryModule() {
     setError(null);
     setDetail(res.data);
   };
+
+  // The People page can ask History to open one meeting (D7). Kept in refs so
+  // the effect depends only on the requested id, and the request is consumed
+  // once it has been opened.
+  const openDetailRef = useRef(openDetail);
+  openDetailRef.current = openDetail;
+  const onMeetingOpenedRef = useRef(onMeetingOpened);
+  onMeetingOpenedRef.current = onMeetingOpened;
+  useEffect(() => {
+    if (openMeetingId === null) return;
+    void openDetailRef.current(openMeetingId);
+    onMeetingOpenedRef.current?.();
+  }, [openMeetingId]);
 
   const confirmDelete = async () => {
     if (!deleteTarget) return;
