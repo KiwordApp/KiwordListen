@@ -51,7 +51,6 @@ CREATE TABLE IF NOT EXISTS meetings (
     ended_at INTEGER,
     user_scratchpad TEXT,
     enhanced_summary TEXT,
-    action_items TEXT,
     calendar_event_id TEXT,
     folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL
 );
@@ -177,6 +176,47 @@ CREATE TABLE IF NOT EXISTS meeting_participants (
     PRIMARY KEY (meeting_id, person_id)
 );
 CREATE INDEX IF NOT EXISTS idx_meeting_participants_person ON meeting_participants(person_id);
+
+-- tasks: action items, one assignee per row; replaces the old meetings.action_items
+-- JSON column (D6). A row points either at a person (assignee_id / requester_id) or
+-- at a voice cluster of this meeting (assignee_cluster_key / requester_cluster_key),
+-- keeping the raw assignee text as a last-resort label.
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    item_key TEXT NOT NULL,
+    text TEXT NOT NULL,
+    assignee_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    assignee_cluster_key TEXT,
+    assignee_text TEXT,
+    requester_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    requester_cluster_key TEXT,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
+    due_at INTEGER,
+    position INTEGER NOT NULL,
+    UNIQUE (meeting_id, item_key)
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_requester ON tasks(requester_id, status);
+
+-- resolved_tasks: read every task with its display names resolved. The assignee
+-- follows the cluster it points at, redirecting through `merged_into`, so a task
+-- keeps up when the speaker is later named or merged without any rewrite.
+CREATE VIEW IF NOT EXISTS resolved_tasks AS
+SELECT t.id, t.meeting_id, t.text, t.status, t.due_at, t.position, t.assignee_text,
+       COALESCE(t.assignee_id, ac.speaker_id) AS assignee_person_id,
+       COALESCE(ap.name, acp.name, 'Speaker ' || ac.display_index, t.assignee_text) AS assignee_name,
+       COALESCE(t.requester_id, rc.speaker_id) AS requester_person_id,
+       COALESCE(rp.name, rcp.name, 'Speaker ' || rc.display_index) AS requester_name
+FROM tasks t
+LEFT JOIN people ap ON ap.id = t.assignee_id
+LEFT JOIN meeting_speakers ao ON ao.meeting_id = t.meeting_id AND ao.cluster_key = t.assignee_cluster_key
+LEFT JOIN meeting_speakers ac ON ac.meeting_id = ao.meeting_id AND ac.cluster_key = COALESCE(ao.merged_into, ao.cluster_key)
+LEFT JOIN people acp ON acp.id = ac.speaker_id
+LEFT JOIN people rp ON rp.id = t.requester_id
+LEFT JOIN meeting_speakers ro ON ro.meeting_id = t.meeting_id AND ro.cluster_key = t.requester_cluster_key
+LEFT JOIN meeting_speakers rc ON rc.meeting_id = ro.meeting_id AND rc.cluster_key = COALESCE(ro.merged_into, ro.cluster_key)
+LEFT JOIN people rcp ON rcp.id = rc.speaker_id;
 "#;
 
 /// One segment to persist with a finished session; speaker attribution is
@@ -229,7 +269,7 @@ pub struct SummarySection {
     pub content: String,
 }
 
-/// Completion state of one action item (Granola `action_items.status`).
+/// Completion state of one action item (the `tasks.status` column).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
 pub enum ActionItemStatus {
@@ -237,8 +277,10 @@ pub enum ActionItemStatus {
     Done,
 }
 
-/// One action item derived by the AI agent from a meeting (Granola
-/// `action_items`).
+/// One action item derived by the AI agent from a meeting, read from the
+/// `tasks` table through `resolved_tasks` (D6). The `assignee` is the
+/// resolved display name, so it follows a speaker as they are named or
+/// merged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct ActionItem {
     pub task: String,
@@ -248,8 +290,10 @@ pub struct ActionItem {
 
 /// Detail payload for one meeting: metadata plus its segments on the
 /// capture timeline (P1), sorted by `start_ms` so both tracks interleave
-/// in speaking order. The Granola columns carry the user scratchpad and
-/// the AI-written summary/action items (null when absent or corrupted).
+/// in speaking order. The user scratchpad and the AI-written summary come
+/// from the Granola columns (null when absent); the action items come from
+/// the `tasks` table through `resolved_tasks` (null when the meeting has
+/// none).
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 pub struct MeetingDetail {
     pub id: i64,
@@ -285,6 +329,18 @@ pub struct PersonCooccurrence {
     pub name: String,
     pub meetings: i64,
     pub last_met: i64,
+}
+
+/// One open task in a debt-direction query (D6): the text, the meeting it came
+/// from, and the resolved assignee / requester display names.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct TaskDebt {
+    pub id: i64,
+    pub meeting_id: i64,
+    pub text: String,
+    pub assignee: Option<String>,
+    pub requester: Option<String>,
+    pub due_at: Option<i64>,
 }
 
 pub struct StorageManager {
@@ -475,9 +531,9 @@ impl StorageManager {
     /// the detail view keeps working (FR-4).
     pub fn get_meeting(&self, id: i64) -> Result<Option<MeetingDetail>> {
         let conn = self.lock_conn();
-        let (mode, title, started_at, ended_at, user_scratchpad, enhanced_summary, action_items, calendar_event_id, folder_id) = match conn.query_row(
+        let (mode, title, started_at, ended_at, user_scratchpad, enhanced_summary, calendar_event_id, folder_id) = match conn.query_row(
             "SELECT mode, title, started_at, ended_at, user_scratchpad, enhanced_summary,
-                    action_items, calendar_event_id, folder_id
+                    calendar_event_id, folder_id
              FROM meetings WHERE id = ?1",
             [id],
             |row| {
@@ -489,8 +545,7 @@ impl StorageManager {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(7)?,
                 ))
             },
         ) {
@@ -527,7 +582,7 @@ impl StorageManager {
             ended_at,
             user_scratchpad,
             enhanced_summary: parse_json_column(&enhanced_summary, "enhanced_summary", id),
-            action_items: parse_json_column(&action_items, "action_items", id),
+            action_items: load_action_items(&conn, id)?,
             calendar_event_id,
             folder_id,
             segments,
@@ -720,6 +775,41 @@ impl StorageManager {
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Open tasks the local user owes others (D6), read from `resolved_tasks`.
+    /// Requires someone marked as `is_self`; without that the answer is
+    /// undefined, so it is an explicit error rather than an empty list.
+    pub fn tasks_i_owe(&self) -> Result<Vec<TaskDebt>> {
+        let conn = self.lock_conn();
+        ensure_self_marked(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.meeting_id, t.text, t.assignee_name, t.requester_name, t.due_at
+             FROM resolved_tasks t
+             JOIN people s ON s.id = t.assignee_person_id AND s.is_self = 1
+             WHERE t.status = 'open'
+             ORDER BY t.meeting_id DESC, t.position ASC, t.id ASC",
+        )?;
+        let rows = stmt.query_map([], task_debt_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Open tasks others owe the local user (D6): requested by the local user
+    /// and not assigned back to them, read from `resolved_tasks`.
+    pub fn tasks_owed_to_me(&self) -> Result<Vec<TaskDebt>> {
+        let conn = self.lock_conn();
+        ensure_self_marked(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.meeting_id, t.text, t.assignee_name, t.requester_name, t.due_at
+             FROM resolved_tasks t
+             JOIN people r ON r.id = t.requester_person_id AND r.is_self = 1
+             WHERE t.status = 'open'
+               AND (t.assignee_person_id IS NULL
+                    OR t.assignee_person_id NOT IN (SELECT id FROM people WHERE is_self = 1))
+             ORDER BY t.meeting_id DESC, t.position ASC, t.id ASC",
+        )?;
+        let rows = stmt.query_map([], task_debt_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Rename a speaker; the Unknown Speaker is protected because P4
     /// semantics depend on that row staying stable. A name collision with
     /// another row surfaces as a UNIQUE constraint error to the caller.
@@ -838,9 +928,9 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSummary> {
     })
 }
 
-/// Parse one JSON text column (`enhanced_summary` / `action_items`) into
-/// its typed form; `None`/empty stays `None` and corrupted payloads degrade
-/// to `None` with a warning instead of failing the detail read (FR-4).
+/// Parse the `enhanced_summary` JSON column into its typed form; `None`/empty
+/// stays `None` and a corrupted payload degrades to `None` with a warning
+/// instead of failing the detail read (FR-4).
 fn parse_json_column<T: serde::de::DeserializeOwned>(
     raw: &Option<String>,
     column: &str,
@@ -857,6 +947,60 @@ fn parse_json_column<T: serde::de::DeserializeOwned>(
             None
         }
     }
+}
+
+/// Read a meeting's action items from the `resolved_tasks` view (D6): one row
+/// per assignee, with the name resolved through the voice-cluster redirects.
+/// The exposed shape stays `task` / `assignee` / `status`, so the detail view
+/// and the app are unchanged; a meeting without tasks reads as `None`.
+fn load_action_items(conn: &Connection, meeting_id: i64) -> Result<Option<Vec<ActionItem>>> {
+    let mut stmt = conn.prepare(
+        "SELECT text, assignee_name, status FROM resolved_tasks
+         WHERE meeting_id = ?1
+         ORDER BY position ASC, id ASC",
+    )?;
+    let items = stmt
+        .query_map([meeting_id], |row| {
+            let status: String = row.get(2)?;
+            Ok(ActionItem {
+                task: row.get(0)?,
+                assignee: row.get(1)?,
+                status: if status == "done" {
+                    ActionItemStatus::Done
+                } else {
+                    ActionItemStatus::Open
+                },
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(if items.is_empty() { None } else { Some(items) })
+}
+
+/// The D6 debt queries only make sense once the local user is marked with
+/// `is_self`; a missing flag is an explicit error, never an empty list.
+fn ensure_self_marked(conn: &Connection) -> Result<()> {
+    let marked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM people WHERE is_self = 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        marked,
+        "no local user is marked; mark yourself on the Speakers page first"
+    );
+    Ok(())
+}
+
+/// Map one `resolved_tasks` debt row to its typed form.
+fn task_debt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDebt> {
+    Ok(TaskDebt {
+        id: row.get(0)?,
+        meeting_id: row.get(1)?,
+        text: row.get(2)?,
+        assignee: row.get(3)?,
+        requester: row.get(4)?,
+        due_at: row.get(5)?,
+    })
 }
 
 fn ensure_unknown_speaker(conn: &Connection) -> Result<i64> {
@@ -1330,7 +1474,6 @@ mod tests {
         for column in [
             "user_scratchpad",
             "enhanced_summary",
-            "action_items",
             "calendar_event_id",
             "folder_id",
         ] {
@@ -1342,6 +1485,28 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(n, 1, "column meetings.{column} missing");
+        }
+        // Stage C moved action items out of a JSON column into the `tasks`
+        // table, so `meetings.action_items` must be gone from the baseline.
+        let action_items: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('meetings') WHERE name = 'action_items'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(action_items, 0, "meetings.action_items must be dropped");
+        // The `tasks` table and its `resolved_tasks` read view carry the
+        // action items now (3.1).
+        for (kind, name) in [("table", "tasks"), ("view", "resolved_tasks")] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = ?1 AND name = ?2",
+                    [kind, name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{kind} {name} missing");
         }
         // The baseline seeds public mail domains with `INSERT OR IGNORE`, so a
         // second open does not duplicate them.
@@ -1416,6 +1581,97 @@ mod tests {
         assert_eq!(detail.folder_id, None);
         // And history search still works after reopening.
         assert_eq!(mgr.search_meetings("legacy words").unwrap().len(), 1);
+    }
+
+    /// A task that points at a voice cluster reads its assignee through
+    /// `resolved_tasks` (3.2): the name follows the cluster as the user names
+    /// it or merges it into another, with the "Speaker N" label as the
+    /// fallback while it is unnamed.
+    #[test]
+    fn task_assignee_follows_the_speaker_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "one", 0).unwrap();
+        let add = |key: &str, index: usize| {
+            mgr.transaction(|tx| {
+                let c = Cluster::ensure(tx, id, key, index)?;
+                Cluster::write_segment(tx, id, &segment("words", index as i64), Some(&c), None)
+            })
+            .unwrap();
+        };
+        add("s0", 1);
+        add("s1", 2);
+        let insert = |item_key: &str, key: &str, position: i64| {
+            mgr.conn()
+                .execute(
+                    "INSERT INTO tasks (meeting_id, item_key, text, assignee_cluster_key, position)
+                     VALUES (?1, ?2, 'do the thing', ?3, ?4)",
+                    rusqlite::params![id, item_key, key, position],
+                )
+                .unwrap();
+        };
+        let assignee = |n: usize| {
+            mgr.get_meeting(id).unwrap().unwrap().action_items.unwrap()[n]
+                .assignee
+                .clone()
+        };
+        insert("a", "s0", 0);
+        insert("b", "s1", 1);
+        // Unnamed clusters fall back to their "Speaker N" labels.
+        assert_eq!(assignee(0).as_deref(), Some("Speaker 1"));
+        assert_eq!(assignee(1).as_deref(), Some("Speaker 2"));
+        // Naming the cluster makes its task follow without a rewrite.
+        mgr.rename_meeting_speaker(id, "s0", "Ada", None).unwrap();
+        assert_eq!(assignee(0).as_deref(), Some("Ada"));
+        // Merging s1 into s0 redirects its task to the survivor's name.
+        mgr.merge_meeting_speakers(id, "s1", "s0").unwrap();
+        assert_eq!(assignee(1).as_deref(), Some("Ada"));
+    }
+
+    /// The D6 debt queries split open tasks by direction around the local
+    /// user and refuse to answer before anyone is marked as `is_self` (3.5).
+    #[test]
+    fn task_debt_queries_need_a_self_and_split_by_direction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "one", 0).unwrap();
+        let alice = mgr.ensure_speaker("Alice").unwrap();
+        let bob = mgr.ensure_speaker("Bob").unwrap();
+        let insert = |item_key: &str, text: &str, assignee: Option<i64>, requester: Option<i64>,
+                      status: &str, position: i64| {
+            mgr.conn()
+                .execute(
+                    "INSERT INTO tasks
+                        (meeting_id, item_key, text, assignee_id, requester_id, status, position)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![id, item_key, text, assignee, requester, status, position],
+                )
+                .unwrap();
+        };
+        insert("a", "write the recap", Some(alice), Some(bob), "open", 0);
+        insert("b", "send the deck", Some(bob), Some(alice), "open", 1);
+        insert("c", "book the room", Some(alice), Some(alice), "open", 2);
+        insert("d", "old thing", Some(bob), Some(alice), "done", 3);
+        // Undefined without a local user: an explicit error, never empty.
+        assert!(mgr.tasks_i_owe().is_err());
+        assert!(mgr.tasks_owed_to_me().is_err());
+        mgr.set_person_self(Some(alice)).unwrap();
+        let i_owe = mgr.tasks_i_owe().unwrap();
+        assert_eq!(
+            i_owe.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            ["write the recap", "book the room"],
+        );
+        assert_eq!(i_owe[0].assignee.as_deref(), Some("Alice"));
+        assert_eq!(i_owe[0].requester.as_deref(), Some("Bob"));
+        // A task assigned back to the local user is not owed to them, and
+        // closed tasks drop out of both directions.
+        let owed = mgr.tasks_owed_to_me().unwrap();
+        assert_eq!(
+            owed.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            ["send the deck"],
+        );
+        assert_eq!(owed[0].assignee.as_deref(), Some("Bob"));
+        assert_eq!(owed[0].requester.as_deref(), Some("Alice"));
     }
 
     #[test]
@@ -1604,8 +1860,10 @@ mod tests {
         assert!(mgr.set_meeting_summary(999, &[], &[section("t", "c")]).is_err());
     }
 
-    /// Granola columns round-trip through the typed structs and corrupted
-    /// JSON payloads degrade to `None` instead of failing the read (FR-4).
+    /// The remaining Granola columns round-trip through the typed structs and
+    /// corrupted JSON degrades to `None` instead of failing the read (FR-4);
+    /// action items now live in `tasks` and read back through
+    /// `resolved_tasks` (stage C).
     #[test]
     fn granola_columns_roundtrip_and_degrade_on_corruption() {
         let dir = tempfile::tempdir().unwrap();
@@ -1614,15 +1872,19 @@ mod tests {
         {
             let conn = mgr.conn();
             conn.execute(
-                "UPDATE meetings SET enhanced_summary = ?1, action_items = ?2,
-                        calendar_event_id = ?3
-                 WHERE id = ?4",
+                "UPDATE meetings SET enhanced_summary = ?1, calendar_event_id = ?2
+                 WHERE id = ?3",
                 rusqlite::params![
                     r#"[{"title":"Decisions","content":"Ship v2"}]"#,
-                    r#"[{"task":"send recap","assignee":"Alice","status":"open"}]"#,
                     "cal-123",
                     id,
                 ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_text, status, position)
+                 VALUES (?1, 'k0', 'send recap', 'Alice', 'open', 0)",
+                [id],
             )
             .unwrap();
         }
@@ -1648,15 +1910,19 @@ mod tests {
         {
             let conn = mgr.conn();
             conn.execute(
-                "UPDATE meetings SET enhanced_summary = '{not json', action_items = '42'
-                 WHERE id = ?1",
+                "UPDATE meetings SET enhanced_summary = '{not json' WHERE id = ?1",
                 [id],
             )
             .unwrap();
         }
         let detail = mgr.get_meeting(id).unwrap().unwrap();
         assert_eq!(detail.enhanced_summary, None, "corrupt JSON must degrade");
-        assert_eq!(detail.action_items, None, "wrong JSON shape must degrade");
+        // The action item survives the unrelated corruption and still reads.
+        assert_eq!(
+            detail.action_items.as_deref().map(|v| v.len()),
+            Some(1),
+            "action items must still read after summary corruption",
+        );
     }
 
     /// The `entities` table enforces its CHECK/UNIQUE constraints and a
