@@ -86,9 +86,16 @@ jobs:
         id: app-meta
         shell: bash
         run: |
-          VERSION=$(grep -o '"version": "[^"]*"' handy_core/src-tauri/tauri.conf.json | cut -d'"' -f4)
-          echo "Application version: $VERSION"
+          CONFIG=handy_core/src-tauri/tauri.conf.json
+          VERSION=$(grep -o '"version": "[^"]*"' "$CONFIG" | cut -d'"' -f4)
+          # mainBinaryName wins when set; it falls back to productName otherwise.
+          BINARY=$(grep -o '"mainBinaryName": "[^"]*"' "$CONFIG" | cut -d'"' -f4)
+          if [ -z "$BINARY" ]; then
+            BINARY=$(grep -o '"productName": "[^"]*"' "$CONFIG" | cut -d'"' -f4)
+          fi
+          echo "Application version: $VERSION ($BINARY.exe)"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "binary=$BINARY" >> "$GITHUB_OUTPUT"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -211,7 +218,7 @@ jobs:
           EOF
 
       # Phase 1: compile the app binary only (--no-bundle). The resulting
-      # handy.exe is Authenticode-signed in the next step, and *then* the
+      # binary is Authenticode-signed in the next step, and *then* the
       # bundling phase reuses it (cargo sees no source changes, so it does not
       # recompile and overwrite the signed bytes).
       - name: Build binary (no bundle)
@@ -236,7 +243,7 @@ jobs:
             Pop-Location
           }
 
-      # Authenticode-sign the inner app binary (handy.exe) BEFORE bundling, so
+      # Authenticode-sign the inner app binary BEFORE bundling, so
       # the installed program also carries a valid signature. ssign is a
       # plain-HTTPS client for Certum's SimplySign cloud API (no tray app,
       # virtual smart card or signtool). SIMPLY_SIGN_SECRET is a full
@@ -266,14 +273,14 @@ jobs:
           $targetTriple = if ("${{ inputs.build-args }}" -match '--target[= ]+(\S+)') { $Matches[1] } else { "" }
           $releaseDir = if ($targetTriple) { Join-Path "handy_core/src-tauri/target" $targetTriple } else { "handy_core/src-tauri/target" }
           $releaseDir = Join-Path $releaseDir "release"
-          $innerExe = Get-ChildItem $releaseDir -Filter "handy.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $innerExe) { throw "handy.exe not found under $releaseDir" }
+          $innerExe = Get-ChildItem $releaseDir -Filter "${{ steps.app-meta.outputs.binary }}.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $innerExe) { throw "${{ steps.app-meta.outputs.binary }}.exe not found under $releaseDir" }
           Write-Host "Signing inner binary $($innerExe.FullName) with ssign"
           & $ssign.FullName $innerExe.FullName
           if ($LASTEXITCODE -ne 0) { throw "ssign failed for $($innerExe.Name) (exit code $LASTEXITCODE)" }
 
       # Phase 2: bundle the (now signed) binary into installers. cargo does not
-      # recompile, so the Authenticode signature on handy.exe survives into the
+      # recompile, so the Authenticode signature on the app binary survives into the
       # NSIS package. With the signing key present this also writes the updater
       # minisign .sig next to each installer.
       - name: Bundle installers
@@ -338,7 +345,7 @@ jobs:
           }
 
       # Post-build proof that Certum signing actually landed on the artifacts:
-      # both the installed app binary (handy.exe) and every NSIS installer must
+      # both the installed app binary and every NSIS installer must
       # carry a valid Authenticode signature.
       - name: Verify Authenticode signatures (Windows)
         if: ${{ inputs.sign-platform-binaries }}
@@ -362,7 +369,7 @@ jobs:
           }
 
           # Inner app binary (what the user installs and runs).
-          $innerExe = Join-Path $bundleRoot "release/handy.exe"
+          $innerExe = Join-Path $bundleRoot "release/${{ steps.app-meta.outputs.binary }}.exe"
           if (Test-Path $innerExe) { Assert-Signed $innerExe }
 
           # NSIS installers.
