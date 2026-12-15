@@ -7,6 +7,7 @@
 // key; speaker deletion falls back to the Unknown Speaker row that is
 // ensured at startup (P4).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -14,7 +15,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use log::warn;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
-use rusqlite_migration::{Migrations, M};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::AppHandle;
@@ -23,40 +23,67 @@ mod clusters;
 mod naming;
 pub use clusters::MeetingSpeaker;
 pub(crate) use clusters::Cluster;
-pub(crate) use naming::MicSpanRow;
+pub(crate) use naming::{MicSpanRow, RosterRow};
 pub use naming::SpeakerCandidate;
 
 /// Fallback speaker row ensured at startup (P4).
 pub const UNKNOWN_SPEAKER: &str = "Unknown Speaker";
 
-/// v0 -> v1 baseline: the pre-migration schema verbatim, idempotent so
-/// legacy databases (tables exist, user_version = 0) and fresh databases
-/// converge on the same path.
+/// How many co-attendees the People page detail shows (D5).
+const PERSON_COOCCURRENCE_LIMIT: usize = 10;
+
+/// The one schema `listen.db` is built from (D2/D10). Development builds do
+/// not migrate: fresh and existing databases take the same path here, there
+/// is no `user_version` and no upgrade script. Every object is created with
+/// `IF NOT EXISTS` so opening an existing database is a no-op.
 const BASELINE_SCHEMA_SQL: &str = r#"
+-- folders (projects) only; the person/company entity types are legacy.
+CREATE TABLE IF NOT EXISTS entities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('folder', 'person', 'company')),
+    name TEXT NOT NULL,
+    metadata TEXT,
+    UNIQUE (entity_type, name)
+);
+
 CREATE TABLE IF NOT EXISTS meetings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     mode TEXT NOT NULL,
     title TEXT NOT NULL,
     started_at INTEGER NOT NULL,
-    ended_at INTEGER
+    ended_at INTEGER,
+    user_scratchpad TEXT,
+    enhanced_summary TEXT,
+    calendar_event_id TEXT,
+    folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL
 );
-CREATE TABLE IF NOT EXISTS speakers (
+
+-- people: one row per real person. `kind` tells a real person from a shared
+-- account (a meeting-room device or a dial-in line whose mic is open behind
+-- several people); `is_self` marks the local user, at most one row.
+CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
-    source TEXT NOT NULL DEFAULT 'local',
-    google_contact_id TEXT
+    kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'shared')),
+    is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1))
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_people_self ON people(is_self) WHERE is_self = 1;
+
 CREATE TABLE IF NOT EXISTS segments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
-    speaker_id INTEGER REFERENCES speakers(id),
+    speaker_id INTEGER REFERENCES people(id),
     speaker_label TEXT,
     start_ms INTEGER NOT NULL,
     end_ms INTEGER NOT NULL,
     text TEXT NOT NULL,
     chapter_title TEXT,
-    is_overlapping BOOLEAN NOT NULL DEFAULT 0
+    is_overlapping BOOLEAN NOT NULL DEFAULT 0,
+    cluster_key TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_segments_cluster ON segments(meeting_id, cluster_key);
+CREATE INDEX IF NOT EXISTS idx_segments_speaker ON segments(speaker_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
     text, content='segments', content_rowid='id'
 );
@@ -72,25 +99,127 @@ CREATE TRIGGER IF NOT EXISTS segments_fts_update AFTER UPDATE OF text ON segment
     VALUES ('delete', old.id, old.text);
     INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
 END;
-"#;
 
-/// v1 -> v2 Granola alignment: entity table plus the new meeting columns
-/// (design "Schema changes"). `entities` is created first so `folder_id`
-/// can reference it; ADD COLUMN with REFERENCES requires a NULL default,
-/// which legacy rows pick up automatically.
-const GRANOLA_ALIGNMENT_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS entities (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    entity_type TEXT NOT NULL CHECK (entity_type IN ('folder', 'person', 'company')),
-    name TEXT NOT NULL,
-    metadata TEXT,
-    UNIQUE (entity_type, name)
+-- meeting_speakers: in-meeting voice clusters (a "speaker" role, not a person).
+CREATE TABLE IF NOT EXISTS meeting_speakers (
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    cluster_key TEXT NOT NULL,
+    side TEXT NOT NULL CHECK (side IN ('near', 'far')),
+    display_index INTEGER NOT NULL CHECK (display_index > 0),
+    speaker_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    name_source TEXT CHECK (name_source IN ('manual', 'uia', 'profile', 'retro')),
+    bound_score REAL,
+    merged_into TEXT,
+    PRIMARY KEY (meeting_id, cluster_key),
+    UNIQUE (meeting_id, display_index),
+    FOREIGN KEY (meeting_id, merged_into) REFERENCES meeting_speakers(meeting_id, cluster_key)
 );
-ALTER TABLE meetings ADD COLUMN user_scratchpad TEXT;
-ALTER TABLE meetings ADD COLUMN enhanced_summary TEXT;
-ALTER TABLE meetings ADD COLUMN action_items TEXT;
-ALTER TABLE meetings ADD COLUMN calendar_event_id TEXT;
-ALTER TABLE meetings ADD COLUMN folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_meeting_speakers_person ON meeting_speakers(speaker_id);
+
+CREATE VIEW IF NOT EXISTS resolved_listen_segments AS
+SELECT s.id, s.meeting_id, s.start_ms, s.end_ms, s.text, s.chapter_title, s.is_overlapping,
+       CASE WHEN c.cluster_key IS NULL THEN u.name
+            ELSE COALESCE(p.name, 'Speaker ' || c.display_index) END AS speaker_name,
+       CASE WHEN c.cluster_key IS NULL THEN s.speaker_label END AS legacy_label
+FROM segments s
+LEFT JOIN meeting_speakers c ON c.meeting_id = s.meeting_id AND c.cluster_key = s.cluster_key
+LEFT JOIN people p ON p.id = c.speaker_id
+LEFT JOIN people u ON u.id = s.speaker_id;
+
+-- meeting_mic_spans: who had an open microphone and when, so the naming
+-- candidates of a finished meeting can be recomputed from the database alone.
+CREATE TABLE IF NOT EXISTS meeting_mic_spans (
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    is_self INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_mic_spans_meeting ON meeting_mic_spans(meeting_id);
+
+-- person_identifiers: name variants and strong identifiers (email, phone,
+-- wechat, google contact). One value maps to one person globally, so the same
+-- email can never sit on two people.
+CREATE TABLE IF NOT EXISTS person_identifiers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('name', 'email', 'phone', 'wechat', 'google_contact')),
+    value TEXT NOT NULL COLLATE NOCASE,
+    source TEXT NOT NULL CHECK (source IN ('manual', 'uia', 'google', 'calendar')),
+    first_seen INTEGER NOT NULL,
+    UNIQUE (kind, value),
+    CHECK (kind <> 'email' OR (instr(value, '@') > 1 AND instr(value, '@') < length(value)))
+);
+CREATE INDEX IF NOT EXISTS idx_person_identifiers_person ON person_identifiers(person_id);
+
+-- Companies come from email domains; the seed lists domains that are not
+-- companies, so the app and the MCP server share one rule.
+CREATE TABLE IF NOT EXISTS public_mail_domains (domain TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO public_mail_domains (domain) VALUES
+    ('gmail.com'), ('googlemail.com'), ('outlook.com'), ('hotmail.com'), ('live.com'), ('msn.com'),
+    ('yahoo.com'), ('icloud.com'), ('me.com'), ('proton.me'), ('protonmail.com'), ('qq.com'),
+    ('foxmail.com'), ('163.com'), ('126.com'), ('yeah.net'), ('sina.com'), ('sohu.com'),
+    ('139.com'), ('aliyun.com');
+CREATE VIEW IF NOT EXISTS person_companies AS
+SELECT i.person_id, lower(substr(i.value, instr(i.value, '@') + 1)) AS domain
+FROM person_identifiers i
+WHERE i.kind = 'email'
+  AND lower(substr(i.value, instr(i.value, '@') + 1)) NOT IN (SELECT domain FROM public_mail_domains);
+
+-- meeting_participants: everyone in the meeting, including silently present
+-- attendees who never had a mic open.
+CREATE TABLE IF NOT EXISTS meeting_participants (
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    role TEXT CHECK (role IN ('organizer', 'attendee')),
+    spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
+    source TEXT NOT NULL CHECK (source IN ('roster', 'voice', 'calendar', 'manual')),
+    first_seen_ms INTEGER,
+    last_seen_ms INTEGER,
+    PRIMARY KEY (meeting_id, person_id)
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_participants_person ON meeting_participants(person_id);
+
+-- tasks: action items, one assignee per row; replaces the old meetings.action_items
+-- JSON column (D6). A row points either at a person (assignee_id / requester_id) or
+-- at a voice cluster of this meeting (assignee_cluster_key / requester_cluster_key),
+-- keeping the raw assignee text as a last-resort label.
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    item_key TEXT NOT NULL,
+    text TEXT NOT NULL,
+    assignee_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    assignee_cluster_key TEXT,
+    assignee_text TEXT,
+    requester_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    requester_cluster_key TEXT,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
+    due_at INTEGER,
+    position INTEGER NOT NULL,
+    UNIQUE (meeting_id, item_key)
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_requester ON tasks(requester_id, status);
+
+-- resolved_tasks: read every task with its display names resolved. The assignee
+-- follows the cluster it points at, redirecting through `merged_into`, so a task
+-- keeps up when the speaker is later named or merged without any rewrite.
+CREATE VIEW IF NOT EXISTS resolved_tasks AS
+SELECT t.id, t.meeting_id, t.text, t.status, t.due_at, t.position, t.assignee_text,
+       COALESCE(t.assignee_id, ac.speaker_id) AS assignee_person_id,
+       COALESCE(ap.name, acp.name, 'Speaker ' || ac.display_index, t.assignee_text) AS assignee_name,
+       COALESCE(t.requester_id, rc.speaker_id) AS requester_person_id,
+       COALESCE(rp.name, rcp.name, 'Speaker ' || rc.display_index) AS requester_name
+FROM tasks t
+LEFT JOIN people ap ON ap.id = t.assignee_id
+LEFT JOIN meeting_speakers ao ON ao.meeting_id = t.meeting_id AND ao.cluster_key = t.assignee_cluster_key
+LEFT JOIN meeting_speakers ac ON ac.meeting_id = ao.meeting_id AND ac.cluster_key = COALESCE(ao.merged_into, ao.cluster_key)
+LEFT JOIN people acp ON acp.id = ac.speaker_id
+LEFT JOIN people rp ON rp.id = t.requester_id
+LEFT JOIN meeting_speakers ro ON ro.meeting_id = t.meeting_id AND ro.cluster_key = t.requester_cluster_key
+LEFT JOIN meeting_speakers rc ON rc.meeting_id = ro.meeting_id AND rc.cluster_key = COALESCE(ro.merged_into, ro.cluster_key)
+LEFT JOIN people rcp ON rcp.id = rc.speaker_id;
 "#;
 
 /// One segment to persist with a finished session; speaker attribution is
@@ -143,7 +272,7 @@ pub struct SummarySection {
     pub content: String,
 }
 
-/// Completion state of one action item (Granola `action_items.status`).
+/// Completion state of one action item (the `tasks.status` column).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
 pub enum ActionItemStatus {
@@ -151,8 +280,10 @@ pub enum ActionItemStatus {
     Done,
 }
 
-/// One action item derived by the AI agent from a meeting (Granola
-/// `action_items`).
+/// One action item derived by the AI agent from a meeting, read from the
+/// `tasks` table through `resolved_tasks` (D6). The `assignee` is the
+/// resolved display name, so it follows a speaker as they are named or
+/// merged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct ActionItem {
     pub task: String,
@@ -162,8 +293,10 @@ pub struct ActionItem {
 
 /// Detail payload for one meeting: metadata plus its segments on the
 /// capture timeline (P1), sorted by `start_ms` so both tracks interleave
-/// in speaking order. The Granola columns carry the user scratchpad and
-/// the AI-written summary/action items (null when absent or corrupted).
+/// in speaking order. The user scratchpad and the AI-written summary come
+/// from the Granola columns (null when absent); the action items come from
+/// the `tasks` table through `resolved_tasks` (null when the meeting has
+/// none).
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 pub struct MeetingDetail {
     pub id: i64,
@@ -179,14 +312,87 @@ pub struct MeetingDetail {
     pub segments: Vec<StoredSegment>,
 }
 
-/// One row of the people directory: the id, the current display name, and the two
-/// account markers the Speakers page toggles (`kind`, `is_self`).
+/// One row of the people directory: the id, the current display name, the two
+/// account markers the Speakers page toggles (`kind`, `is_self`) and the emails
+/// the user typed by hand (D4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PersonSummary {
     pub id: i64,
     pub name: String,
     pub kind: String,
     pub is_self: bool,
+    pub emails: Vec<String>,
+}
+
+/// Someone who shares meetings with a person (D5), with how many meetings and
+/// when they last met. Shared accounts and the local user are never listed.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct PersonCooccurrence {
+    pub person_id: i64,
+    pub name: String,
+    pub meetings: i64,
+    pub last_met: i64,
+}
+
+/// One open task in a debt-direction query (D6): the text, the meeting it came
+/// from, and the resolved assignee / requester display names.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct TaskDebt {
+    pub id: i64,
+    pub meeting_id: i64,
+    pub text: String,
+    pub assignee: Option<String>,
+    pub requester: Option<String>,
+    pub due_at: Option<i64>,
+}
+
+/// One row of the People page list (D5/D6): the directory fields plus the
+/// derived company, participation and open-task counts the page shows at a
+/// glance, loaded in one pass so the list never runs a query per row.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct PersonOverview {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub is_self: bool,
+    pub emails: Vec<String>,
+    pub companies: Vec<String>,
+    pub meeting_count: i64,
+    pub open_task_count: i64,
+}
+
+/// One identifier of a person shown on the People page detail (D4). Only `name`
+/// and `email` are exposed; phone, wechat and voice data never reach the UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct PersonIdentifier {
+    pub kind: String,
+    pub value: String,
+}
+
+/// Everything the People page detail shows for one person (D5/D6): identifiers,
+/// companies, the meetings they joined (including ones they stayed silent in),
+/// their open action items in either direction and the people they meet most.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct PersonDetail {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub is_self: bool,
+    pub identifiers: Vec<PersonIdentifier>,
+    pub companies: Vec<String>,
+    pub meetings: Vec<MeetingSummary>,
+    pub tasks: Vec<TaskDebt>,
+    pub cooccurrences: Vec<PersonCooccurrence>,
+}
+
+/// What a merge would fold in, shown before the user confirms (D4): the
+/// meetings that will also list the survivor and how many identifiers move.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct MergePreview {
+    pub from_name: String,
+    pub into_name: String,
+    pub meetings: i64,
+    pub identifiers: i64,
 }
 
 pub struct StorageManager {
@@ -206,15 +412,17 @@ impl StorageManager {
     /// Open (or create) the database at an explicit path; tests use this
     /// against a tempdir.
     pub fn open_at(db_path: &Path) -> Result<Self> {
-        let mut conn = Connection::open(db_path)
+        let conn = Connection::open(db_path)
             .with_context(|| format!("open listen db at {}", db_path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // Concurrent readers (MCP server) must not fail mid-write (P5).
         conn.busy_timeout(Duration::from_millis(5000))?;
         // SQLite defaults foreign keys to off; cascades rely on them.
-        // Must be set before migrations so FK clauses apply (FR-1).
+        // Must be set before the schema so FK clauses apply (FR-1).
         conn.pragma_update(None, "foreign_keys", true)?;
-        migrations().to_latest(&mut conn).context("migrate listen db")?;
+        // One baseline schema for every database (D2/D10): a fresh file and an
+        // existing one take the same path and there is no versioned migration.
+        conn.execute_batch(BASELINE_SCHEMA_SQL).context("initialize listen db")?;
         let unknown_speaker_id = ensure_unknown_speaker(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -375,9 +583,9 @@ impl StorageManager {
     /// the detail view keeps working (FR-4).
     pub fn get_meeting(&self, id: i64) -> Result<Option<MeetingDetail>> {
         let conn = self.lock_conn();
-        let (mode, title, started_at, ended_at, user_scratchpad, enhanced_summary, action_items, calendar_event_id, folder_id) = match conn.query_row(
+        let (mode, title, started_at, ended_at, user_scratchpad, enhanced_summary, calendar_event_id, folder_id) = match conn.query_row(
             "SELECT mode, title, started_at, ended_at, user_scratchpad, enhanced_summary,
-                    action_items, calendar_event_id, folder_id
+                    calendar_event_id, folder_id
              FROM meetings WHERE id = ?1",
             [id],
             |row| {
@@ -389,8 +597,7 @@ impl StorageManager {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(7)?,
                 ))
             },
         ) {
@@ -427,7 +634,7 @@ impl StorageManager {
             ended_at,
             user_scratchpad,
             enhanced_summary: parse_json_column(&enhanced_summary, "enhanced_summary", id),
-            action_items: parse_json_column(&action_items, "action_items", id),
+            action_items: load_action_items(&conn, id)?,
             calendar_event_id,
             folder_id,
             segments,
@@ -532,19 +739,213 @@ impl StorageManager {
     /// disables rename/delete for the Unknown row (FR-12).
     pub fn list_speakers(&self) -> Result<Vec<PersonSummary>> {
         let conn = self.lock_conn();
+        // Load every email in one query, then attach it to its person, so the
+        // directory does not run a query per row.
+        let mut emails: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT person_id, value FROM person_identifiers
+                 WHERE kind = 'email' ORDER BY value",
+            )?;
+            for row in stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            {
+                let (person, value) = row?;
+                emails.entry(person).or_default().push(value);
+            }
+        }
         let mut stmt = conn.prepare(
             "SELECT id, name, kind, is_self FROM people ORDER BY name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], |row| {
+            let id: i64 = row.get(0)?;
             Ok(PersonSummary {
-                id: row.get(0)?,
+                id,
                 name: row.get(1)?,
                 kind: row.get(2)?,
                 is_self: row.get(3)?,
+                emails: emails.get(&id).cloned().unwrap_or_default(),
             })
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+
+    /// The People page list (D5/D6): every person with their emails, companies,
+    /// participation count and open action-item count, loaded in one pass so the
+    /// page never runs a query per row.
+    pub fn list_people(&self) -> Result<Vec<PersonOverview>> {
+        let conn = self.lock_conn();
+        let mut emails: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT person_id, value FROM person_identifiers
+                 WHERE kind = 'email' ORDER BY value",
+            )?;
+            for row in stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            {
+                let (person, value) = row?;
+                emails.entry(person).or_default().push(value);
+            }
+        }
+        let mut companies: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT person_id, domain FROM person_companies ORDER BY domain",
+            )?;
+            for row in stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            {
+                let (person, domain) = row?;
+                companies.entry(person).or_default().push(domain);
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.name, p.kind, p.is_self,
+                    (SELECT count(*) FROM meeting_participants mp WHERE mp.person_id = p.id),
+                    (SELECT count(*) FROM resolved_tasks t
+                      WHERE t.status = 'open'
+                        AND (t.assignee_person_id = p.id OR t.requester_person_id = p.id))
+             FROM people p ORDER BY p.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            Ok(PersonOverview {
+                id,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                is_self: row.get(3)?,
+                emails: emails.get(&id).cloned().unwrap_or_default(),
+                companies: companies.get(&id).cloned().unwrap_or_default(),
+                meeting_count: row.get(4)?,
+                open_task_count: row.get(5)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Everything the People page detail shows for one person (D4/D5/D6): the
+    /// identifiers, companies, joined meetings, open action items and the people
+    /// they meet most often, all read under one lock.
+    pub fn person_detail(&self, person_id: i64) -> Result<PersonDetail> {
+        let conn = self.lock_conn();
+        let (name, kind, is_self) = conn
+            .query_row(
+                "SELECT name, kind, is_self FROM people WHERE id = ?1",
+                [person_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .with_context(|| format!("person {person_id} not found"))?;
+        Ok(PersonDetail {
+            id: person_id,
+            name,
+            kind,
+            is_self,
+            identifiers: identifiers_of(&conn, person_id)?,
+            companies: companies_of(&conn, person_id)?,
+            meetings: meetings_of(&conn, person_id)?,
+            tasks: tasks_of(&conn, person_id)?,
+            cooccurrences: cooccurrences_of(&conn, person_id, PERSON_COOCCURRENCE_LIMIT)?,
+        })
+    }
+
+    /// What merging `from` into `into` would fold in (D4), so the UI can show the
+    /// impact before the user confirms.
+    pub fn merge_preview(&self, from: i64, into: i64) -> Result<MergePreview> {
+        anyhow::ensure!(from != into, "choose two different people");
+        let conn = self.lock_conn();
+        let from_name: String = conn
+            .query_row("SELECT name FROM people WHERE id = ?1", [from], |r| r.get(0))
+            .with_context(|| format!("person {from} not found"))?;
+        let into_name: String = conn
+            .query_row("SELECT name FROM people WHERE id = ?1", [into], |r| r.get(0))
+            .with_context(|| format!("person {into} not found"))?;
+        let meetings: i64 = conn.query_row(
+            "SELECT count(DISTINCT meeting_id) FROM meeting_participants WHERE person_id = ?1",
+            [from],
+            |row| row.get(0),
+        )?;
+        let identifiers: i64 = conn.query_row(
+            "SELECT count(*) FROM person_identifiers WHERE person_id = ?1",
+            [from],
+            |row| row.get(0),
+        )?;
+        Ok(MergePreview {
+            from_name,
+            into_name,
+            meetings,
+            identifiers,
+        })
+    }
+
+    /// Attach a hand-entered email to a person (D4). Emails are global: one that
+    /// already belongs to somebody else comes back as a merge hint (P4), never as
+    /// a silent move.
+    pub fn add_person_email(&self, person_id: i64, email: &str) -> Result<()> {
+        anyhow::ensure!(
+            person_id != self.unknown_speaker_id,
+            "the Unknown Speaker has no email"
+        );
+        let conn = self.lock_conn();
+        naming::record_email(&conn, person_id, email)?;
+        Ok(())
+    }
+
+    /// Remove one of a person's emails (D4): only the user can add or delete them.
+    pub fn remove_person_email(&self, person_id: i64, email: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        naming::remove_email(&conn, person_id, email)?;
+        Ok(())
+    }
+
+    /// Companies this person works at, derived from their email domains (D5);
+    /// the `person_companies` view already drops public mail domains.
+    pub fn person_companies(&self, person_id: i64) -> Result<Vec<String>> {
+        companies_of(&self.lock_conn(), person_id)
+    }
+
+    /// People who share meetings with `person` (D5): most meetings first, most
+    /// recent as the tiebreak. Shared accounts and the local user are left out,
+    /// so the result is the real people they actually sit in meetings with.
+    pub fn person_cooccurrences(&self, person_id: i64, limit: usize) -> Result<Vec<PersonCooccurrence>> {
+        cooccurrences_of(&self.lock_conn(), person_id, limit)
+    }
+
+    /// Open tasks the local user owes others (D6), read from `resolved_tasks`.
+    /// Requires someone marked as `is_self`; without that the answer is
+    /// undefined, so it is an explicit error rather than an empty list.
+    pub fn tasks_i_owe(&self) -> Result<Vec<TaskDebt>> {
+        let conn = self.lock_conn();
+        ensure_self_marked(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.meeting_id, t.text, t.assignee_name, t.requester_name, t.due_at
+             FROM resolved_tasks t
+             JOIN people s ON s.id = t.assignee_person_id AND s.is_self = 1
+             WHERE t.status = 'open'
+             ORDER BY t.meeting_id DESC, t.position ASC, t.id ASC",
+        )?;
+        let rows = stmt.query_map([], task_debt_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Open tasks others owe the local user (D6): requested by the local user
+    /// and not assigned back to them, read from `resolved_tasks`.
+    pub fn tasks_owed_to_me(&self) -> Result<Vec<TaskDebt>> {
+        let conn = self.lock_conn();
+        ensure_self_marked(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.meeting_id, t.text, t.assignee_name, t.requester_name, t.due_at
+             FROM resolved_tasks t
+             JOIN people r ON r.id = t.requester_person_id AND r.is_self = 1
+             WHERE t.status = 'open'
+               AND (t.assignee_person_id IS NULL
+                    OR t.assignee_person_id NOT IN (SELECT id FROM people WHERE is_self = 1))
+             ORDER BY t.meeting_id DESC, t.position ASC, t.id ASC",
+        )?;
+        let rows = stmt.query_map([], task_debt_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// Rename a speaker; the Unknown Speaker is protected because P4
@@ -561,18 +962,18 @@ impl StorageManager {
                 rusqlite::params![name, id], |r| r.get::<_, i64>(0)).optional()? {
                 anyhow::bail!("name already belongs to speaker {other}; merge the two people instead");
             }
-            if let Some(other) = tx.query_row("SELECT speaker_id FROM speaker_aliases WHERE alias=?1 AND speaker_id<>?2",
+            if let Some(other) = tx.query_row("SELECT person_id FROM person_identifiers WHERE kind='name' AND value=?1 AND person_id<>?2",
                 rusqlite::params![name, id], |r| r.get::<_, i64>(0)).optional()? {
-                anyhow::bail!("name is already an alias of speaker {other}; merge the two people instead");
+                anyhow::bail!("name is already an identifier of person {other}; merge the two people instead");
             }
             let old: String = tx
                 .query_row("SELECT name FROM people WHERE id=?1", [id], |r| r.get(0))
                 .with_context(|| format!("speaker {id} not found"))?;
             tx.execute("UPDATE people SET name=?1 WHERE id=?2", rusqlite::params![name, id])?;
-            // The new name may have been one of this person's aliases; it is the name now.
-            tx.execute("DELETE FROM speaker_aliases WHERE speaker_id=?1 AND alias=?2", rusqlite::params![id, name])?;
+            // The new name may have been one of this person's name identifiers; it is the name now.
+            tx.execute("DELETE FROM person_identifiers WHERE person_id=?1 AND kind='name' AND value=?2", rusqlite::params![id, name])?;
             // The old name stays resolvable: a later meeting that shows it lands on the same person.
-            naming::record_alias(tx, id, &old, "manual")?;
+            naming::record_name(tx, id, &old, "manual")?;
             Ok(())
         })
     }
@@ -665,9 +1066,9 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSummary> {
     })
 }
 
-/// Parse one JSON text column (`enhanced_summary` / `action_items`) into
-/// its typed form; `None`/empty stays `None` and corrupted payloads degrade
-/// to `None` with a warning instead of failing the detail read (FR-4).
+/// Parse the `enhanced_summary` JSON column into its typed form; `None`/empty
+/// stays `None` and a corrupted payload degrades to `None` with a warning
+/// instead of failing the detail read (FR-4).
 fn parse_json_column<T: serde::de::DeserializeOwned>(
     raw: &Option<String>,
     column: &str,
@@ -686,21 +1087,137 @@ fn parse_json_column<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Versioned schema migrations for `listen.db` (FR-1), tracked through
-/// SQLite's `user_version` pragma. M1 is the idempotent legacy baseline;
-/// M2 aligns the schema with the Granola data model.
-fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![
-        // v0 -> v1: legacy baseline (see BASELINE_SCHEMA_SQL).
-        M::up(BASELINE_SCHEMA_SQL),
-        // v1 -> v2: Granola alignment (see GRANOLA_ALIGNMENT_SQL).
-        M::up(GRANOLA_ALIGNMENT_SQL),
-        M::up(include_str!("speaker_clusters.sql")),
-        // v3 -> v4: automatic naming evidence, aliases, more binding sources.
-        M::up(include_str!("speaker_naming.sql")),
-        // v4 -> v5: speakers renamed to people, plus kind and is_self (see people_table.sql).
-        M::up(include_str!("people_table.sql")),
-    ])
+/// Read a meeting's action items from the `resolved_tasks` view (D6): one row
+/// per assignee, with the name resolved through the voice-cluster redirects.
+/// The exposed shape stays `task` / `assignee` / `status`, so the detail view
+/// and the app are unchanged; a meeting without tasks reads as `None`.
+fn load_action_items(conn: &Connection, meeting_id: i64) -> Result<Option<Vec<ActionItem>>> {
+    let mut stmt = conn.prepare(
+        "SELECT text, assignee_name, status FROM resolved_tasks
+         WHERE meeting_id = ?1
+         ORDER BY position ASC, id ASC",
+    )?;
+    let items = stmt
+        .query_map([meeting_id], |row| {
+            let status: String = row.get(2)?;
+            Ok(ActionItem {
+                task: row.get(0)?,
+                assignee: row.get(1)?,
+                status: if status == "done" {
+                    ActionItemStatus::Done
+                } else {
+                    ActionItemStatus::Open
+                },
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(if items.is_empty() { None } else { Some(items) })
+}
+
+/// The D6 debt queries only make sense once the local user is marked with
+/// `is_self`; a missing flag is an explicit error, never an empty list.
+fn ensure_self_marked(conn: &Connection) -> Result<()> {
+    let marked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM people WHERE is_self = 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        marked,
+        "no local user is marked; mark yourself on the Speakers page first"
+    );
+    Ok(())
+}
+
+/// Map one `resolved_tasks` debt row to its typed form.
+fn task_debt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDebt> {
+    Ok(TaskDebt {
+        id: row.get(0)?,
+        meeting_id: row.get(1)?,
+        text: row.get(2)?,
+        assignee: row.get(3)?,
+        requester: row.get(4)?,
+        due_at: row.get(5)?,
+    })
+}
+
+/// A person's `name` and `email` identifiers (D4). Phone, wechat and voice data
+/// stay out of the People page, so they are never selected here.
+fn identifiers_of(conn: &Connection, person_id: i64) -> Result<Vec<PersonIdentifier>> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, value FROM person_identifiers
+         WHERE person_id = ?1 AND kind IN ('name', 'email')
+         ORDER BY kind, value",
+    )?;
+    let rows = stmt.query_map([person_id], |row| {
+        Ok(PersonIdentifier {
+            kind: row.get(0)?,
+            value: row.get(1)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Companies a person works at, from the `person_companies` view (D5).
+fn companies_of(conn: &Connection, person_id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT domain FROM person_companies WHERE person_id = ?1 ORDER BY domain",
+    )?;
+    let rows = stmt.query_map([person_id], |row| row.get::<_, String>(0))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Meetings a person joined (D5), read from the participation table so a
+/// meeting they stayed silent in still shows. Most recent first.
+fn meetings_of(conn: &Connection, person_id: i64) -> Result<Vec<MeetingSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
+                (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
+         FROM meeting_participants mp
+         JOIN meetings m ON m.id = mp.meeting_id
+         WHERE mp.person_id = ?1
+         ORDER BY m.started_at DESC",
+    )?;
+    let rows = stmt.query_map([person_id], row_to_summary)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// A person's open action items in either direction (D6): assigned to them or
+/// requested by them, read from `resolved_tasks` so a task keeps up when the
+/// speaker it points at is later named or merged.
+fn tasks_of(conn: &Connection, person_id: i64) -> Result<Vec<TaskDebt>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.meeting_id, t.text, t.assignee_name, t.requester_name, t.due_at
+         FROM resolved_tasks t
+         WHERE t.status = 'open'
+           AND (t.assignee_person_id = ?1 OR t.requester_person_id = ?1)
+         ORDER BY t.meeting_id DESC, t.position ASC, t.id ASC",
+    )?;
+    let rows = stmt.query_map([person_id], task_debt_row)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// People who share meetings with `person` (D5): most meetings first, most
+/// recent as the tiebreak. Shared accounts and the local user are left out.
+fn cooccurrences_of(conn: &Connection, person_id: i64, limit: usize) -> Result<Vec<PersonCooccurrence>> {
+    let mut stmt = conn.prepare(
+        "SELECT b.person_id, p.name, count(*) AS meetings, max(m.started_at) AS last_met
+         FROM meeting_participants a
+         JOIN meeting_participants b ON b.meeting_id = a.meeting_id AND b.person_id <> a.person_id
+         JOIN meetings m ON m.id = a.meeting_id
+         JOIN people p ON p.id = b.person_id AND p.kind = 'person' AND p.is_self = 0
+         WHERE a.person_id = ?1
+         GROUP BY b.person_id ORDER BY meetings DESC, last_met DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![person_id, limit as i64], |row| {
+        Ok(PersonCooccurrence {
+            person_id: row.get(0)?,
+            name: row.get(1)?,
+            meetings: row.get(2)?,
+            last_met: row.get(3)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
 }
 
 fn ensure_unknown_speaker(conn: &Connection) -> Result<i64> {
@@ -753,7 +1270,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
         let conn = mgr.conn();
-        for name in ["meetings", "people", "segments", "segments_fts"] {
+        for name in [
+            "meetings",
+            "people",
+            "person_identifiers",
+            "public_mail_domains",
+            "meeting_participants",
+            "segments",
+            "segments_fts",
+        ] {
             let n: i64 = conn
                 .query_row(
                     "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -762,6 +1287,16 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(n, 1, "table {name} missing");
+        }
+        for name in ["resolved_listen_segments", "person_companies"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'view' AND name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "view {name} missing");
         }
         for name in ["segments_fts_insert", "segments_fts_delete", "segments_fts_update"] {
             let n: i64 = conn
@@ -892,6 +1427,244 @@ mod tests {
         assert!(mgr.set_person_self(Some(unknown)).is_err());
         assert!(mgr.set_person_kind(9999, "shared").is_err());
         assert!(mgr.set_person_self(Some(9999)).is_err());
+    }
+
+    fn emails_of(mgr: &StorageManager, id: i64) -> Vec<String> {
+        mgr.list_speakers()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .emails
+    }
+
+    /// Emails are hand-entered identifiers (D4): stored trimmed and lowercased,
+    /// globally unique, and only the owner may hold one. A clash asks for a merge.
+    #[test]
+    fn person_emails_are_normalized_unique_and_removable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let alice = mgr.ensure_speaker("Alice").unwrap();
+        let bob = mgr.ensure_speaker("Bob").unwrap();
+
+        mgr.add_person_email(alice, "  Alice@Example.COM ").unwrap();
+        mgr.add_person_email(alice, "alice@work.com").unwrap();
+        assert_eq!(emails_of(&mgr, alice), ["alice@example.com", "alice@work.com"]);
+
+        // Re-adding the person's own address is a no-op, never a duplicate.
+        mgr.add_person_email(alice, "alice@example.com").unwrap();
+        assert_eq!(emails_of(&mgr, alice).len(), 2);
+
+        // A malformed address never reaches the table.
+        assert!(mgr.add_person_email(alice, "not-an-email").is_err());
+        assert!(mgr.add_person_email(bob, "ada@").is_err());
+
+        // An address another person already holds asks for a merge (never a move).
+        let error = mgr.add_person_email(bob, "alice@example.com").unwrap_err().to_string();
+        assert!(error.contains("merge"), "{error}");
+        assert!(emails_of(&mgr, bob).is_empty());
+
+        // Removing detaches case-insensitively, and the Unknown Speaker has none.
+        mgr.remove_person_email(alice, "ALICE@example.com").unwrap();
+        assert_eq!(emails_of(&mgr, alice), ["alice@work.com"]);
+        assert!(mgr.add_person_email(mgr.unknown_speaker_id(), "x@y.com").is_err());
+    }
+
+    /// Companies come from email domains (D5): the public-mail seed is left out,
+    /// the same domain counts once, and one person may have several.
+    #[test]
+    fn person_companies_derive_from_email_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let alice = mgr.ensure_speaker("Alice").unwrap();
+        let bob = mgr.ensure_speaker("Bob").unwrap();
+
+        mgr.add_person_email(alice, "alice@corp.com").unwrap();
+        mgr.add_person_email(alice, "alice@CORP.com").unwrap(); // same domain, same person
+        mgr.add_person_email(alice, "alice@vendor.io").unwrap();
+        mgr.add_person_email(alice, "alice@gmail.com").unwrap(); // public mail, no company
+        assert_eq!(mgr.person_companies(alice).unwrap(), ["corp.com", "vendor.io"]);
+
+        assert!(mgr.person_companies(bob).unwrap().is_empty());
+    }
+
+    /// Co-occurrence is computed from the participants table (D5): shared
+    /// accounts and the local user are left out, most meetings first.
+    #[test]
+    fn person_cooccurrences_skip_shared_accounts_and_the_local_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let me = mgr.ensure_speaker("Me").unwrap();
+        let alice = mgr.ensure_speaker("Alice").unwrap();
+        let bob = mgr.ensure_speaker("Bob").unwrap();
+        let room = mgr.ensure_speaker("Meeting Room").unwrap();
+        mgr.set_person_self(Some(me)).unwrap();
+        mgr.set_person_kind(room, "shared").unwrap();
+
+        // Alice is in both meetings, Bob in the later one; the room account is in both.
+        let first = mgr.create_active_meeting("meeting", "one", 1_000).unwrap();
+        let second = mgr.create_active_meeting("meeting", "two", 2_000).unwrap();
+        for (meeting, attendees) in [(first, vec![me, alice, room]), (second, vec![me, alice, bob, room])] {
+            for person in attendees {
+                mgr.conn()
+                    .execute(
+                        "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                         VALUES (?1, ?2, 'roster')",
+                        rusqlite::params![meeting, person],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let listed: Vec<(String, i64, i64)> = mgr
+            .person_cooccurrences(me, 10)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.name, c.meetings, c.last_met))
+            .collect();
+        assert_eq!(listed, [("Alice".into(), 2, 2_000), ("Bob".into(), 1, 2_000)]);
+    }
+
+    /// The People page list (4.2) carries companies, participation and open-task
+    /// counts in one pass, and a merge folds the absorbed person's participation
+    /// into the survivor so a meeting they only sat in silently still lists them.
+    #[test]
+    fn list_people_reports_companies_meetings_and_open_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let ben = mgr.ensure_speaker("Ben").unwrap();
+        mgr.add_person_email(ada, "ada@corp.com").unwrap();
+        mgr.add_person_email(ada, "ada@gmail.com").unwrap(); // public mail, no company
+
+        let first = mgr.create_active_meeting("meeting", "one", 1_000).unwrap();
+        let second = mgr.create_active_meeting("meeting", "two", 2_000).unwrap();
+        let third = mgr.create_active_meeting("meeting", "three", 3_000).unwrap();
+        for (meeting, attendees) in [
+            (first, vec![ada]),
+            (second, vec![ada, ben]),
+            (third, vec![ben]),
+        ] {
+            for person in attendees {
+                mgr.conn()
+                    .execute(
+                        "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                         VALUES (?1, ?2, 'roster')",
+                        rusqlite::params![meeting, person],
+                    )
+                    .unwrap();
+            }
+        }
+        {
+            let conn = mgr.conn();
+            conn.execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position)
+                 VALUES (?1, 'k0', 'send recap', ?2, 'open', 0)",
+                rusqlite::params![first, ada],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position)
+                 VALUES (?1, 'k1', 'old thing', ?2, 'done', 1)",
+                rusqlite::params![first, ada],
+            )
+            .unwrap();
+        }
+
+        let rows = mgr.list_people().unwrap();
+        let ada_row = rows.iter().find(|p| p.id == ada).unwrap();
+        assert_eq!(ada_row.companies, ["corp.com"]);
+        assert_eq!(ada_row.meeting_count, 2);
+        assert_eq!(ada_row.open_task_count, 1);
+        let ben_row = rows.iter().find(|p| p.id == ben).unwrap();
+        assert_eq!(ben_row.meeting_count, 2);
+        assert_eq!(ben_row.open_task_count, 0);
+        assert!(ben_row.companies.is_empty());
+
+        // Ben's participation moves onto Ada, so Ada now lists his silent meeting too.
+        mgr.merge_speakers(ben, ada).unwrap();
+        let rows = mgr.list_people().unwrap();
+        assert_eq!(rows.iter().find(|p| p.id == ada).unwrap().meeting_count, 3);
+    }
+
+    /// The People page detail (4.2) reads meetings from participation (a silent
+    /// meeting still shows), open action items in either direction, identifiers
+    /// and co-attendees under one lock.
+    #[test]
+    fn person_detail_lists_silent_meetings_tasks_and_coattendees() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let ben = mgr.ensure_speaker("Ben").unwrap();
+        mgr.add_person_email(ada, "ada@corp.com").unwrap();
+
+        let meeting = mgr.create_active_meeting("meeting", "silent", 1_000).unwrap();
+        // Ada is a participant but has no segment: she stayed silent the whole meeting.
+        for person in [ada, ben] {
+            mgr.conn()
+                .execute(
+                    "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                     VALUES (?1, ?2, 'roster')",
+                    rusqlite::params![meeting, person],
+                )
+                .unwrap();
+        }
+        mgr.conn()
+            .execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, requester_id, status, position)
+                 VALUES (?1, 'k0', 'ada owes', ?2, ?3, 'open', 0)",
+                rusqlite::params![meeting, ada, ben],
+            )
+            .unwrap();
+
+        let detail = mgr.person_detail(ada).unwrap();
+        assert_eq!(detail.name, "Ada");
+        assert_eq!(detail.companies, ["corp.com"]);
+        assert_eq!(
+            detail
+                .identifiers
+                .iter()
+                .filter(|i| i.kind == "email")
+                .map(|i| i.value.as_str())
+                .collect::<Vec<_>>(),
+            ["ada@corp.com"],
+        );
+        // Participation, not speech, decides which meetings show.
+        assert_eq!(
+            detail.meetings.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [meeting],
+        );
+        assert_eq!(detail.tasks.len(), 1);
+        assert_eq!(
+            detail.cooccurrences.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["Ben"],
+        );
+    }
+
+    /// The merge preview (4.2) reports the meetings and identifiers a confirm
+    /// dialog will show before the merge runs.
+    #[test]
+    fn merge_preview_counts_meetings_and_identifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let ben = mgr.ensure_speaker("Ben").unwrap();
+        mgr.add_person_email(ben, "ben@corp.com").unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "one", 1_000).unwrap();
+        mgr.conn()
+            .execute(
+                "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                 VALUES (?1, ?2, 'roster')",
+                rusqlite::params![meeting, ben],
+            )
+            .unwrap();
+
+        let preview = mgr.merge_preview(ben, ada).unwrap();
+        assert_eq!(preview.from_name, "Ben");
+        assert_eq!(preview.into_name, "Ada");
+        assert_eq!(preview.meetings, 1);
+        assert_eq!(preview.identifiers, 1);
+        assert!(mgr.merge_preview(ada, ada).is_err());
     }
 
     fn segment(text: &str, start_ms: i64) -> SegmentInput {
@@ -1049,29 +1822,17 @@ mod tests {
         assert_eq!(segments, 0, "cancel must leave no orphaned segments");
     }
 
-    /// Fresh installs migrate straight to the latest version with the
-    /// Granola alignment in place (FR-1/FR-2/FR-3).
+    /// A fresh database is built straight from the baseline (D2/D10): the
+    /// Granola columns and the public-domain seed are in place, and there is
+    /// no `user_version` to track.
     #[test]
     fn fresh_database_reaches_latest_schema() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
         let conn = mgr.conn();
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 5);
-        let entities: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'entities'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(entities, 1);
         for column in [
             "user_scratchpad",
             "enhanced_summary",
-            "action_items",
             "calendar_event_id",
             "folder_id",
         ] {
@@ -1084,18 +1845,65 @@ mod tests {
                 .unwrap();
             assert_eq!(n, 1, "column meetings.{column} missing");
         }
+        // Stage C moved action items out of a JSON column into the `tasks`
+        // table, so `meetings.action_items` must be gone from the baseline.
+        let action_items: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('meetings') WHERE name = 'action_items'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(action_items, 0, "meetings.action_items must be dropped");
+        // The `tasks` table and its `resolved_tasks` read view carry the
+        // action items now (3.1).
+        for (kind, name) in [("table", "tasks"), ("view", "resolved_tasks")] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = ?1 AND name = ?2",
+                    [kind, name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{kind} {name} missing");
+        }
+        // The baseline seeds public mail domains with `INSERT OR IGNORE`, so a
+        // second open does not duplicate them.
+        let seeded: i64 = conn
+            .query_row("SELECT count(*) FROM public_mail_domains", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(seeded, 20, "public mail domains must be seeded once");
     }
 
-    /// A legacy database created by pre-migration builds (tables exist,
-    /// user_version stays 0) migrates without losing any historical row
-    /// (FR-1 AC).
+    /// The email `CHECK` is the trust boundary for identifiers: a value without
+    /// a non-empty local part and domain never reaches the table.
     #[test]
-    fn legacy_v0_database_migrates_without_data_loss() {
+    fn invalid_email_identifier_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let conn = mgr.conn();
+        let person = mgr.unknown_speaker_id();
+        let insert = |value: &str| {
+            conn.execute(
+                "INSERT INTO person_identifiers (person_id, kind, value, source, first_seen)
+                 VALUES (?1, 'email', ?2, 'manual', 0)",
+                rusqlite::params![person, value],
+            )
+        };
+        assert!(insert("ada@example.com").is_ok());
+        for bad in ["", "ada", "@example.com", "ada@"] {
+            assert!(insert(bad).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    /// Reopening an existing populated database is a no-op on its objects: the
+    /// history survives a second open (D2/D10, no versioned migration).
+    #[test]
+    fn existing_database_opens_without_rebuilding() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("listen.db");
         let meeting_id = {
-            let mut conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            let conn = Connection::open(&path).unwrap();
             conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
             conn.execute(
                 "INSERT INTO meetings (mode, title, started_at, ended_at)
@@ -1104,19 +1912,15 @@ mod tests {
             )
             .unwrap();
             let meeting_id = conn.last_insert_rowid();
-            conn.execute("INSERT INTO speakers (name) VALUES ('Alice')", [])
+            conn.execute("INSERT INTO people (name) VALUES ('Alice')", [])
                 .unwrap();
-            let speaker_id = conn.last_insert_rowid();
+            let person_id = conn.last_insert_rowid();
             conn.execute(
                 "INSERT INTO segments (meeting_id, speaker_id, start_ms, end_ms, text)
                  VALUES (?1, ?2, 5, 9, 'legacy words')",
-                rusqlite::params![meeting_id, speaker_id],
+                rusqlite::params![meeting_id, person_id],
             )
             .unwrap();
-            let version: i32 = conn
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .unwrap();
-            assert_eq!(version, 0, "pre-migration builds never set user_version");
             meeting_id
         };
 
@@ -1127,34 +1931,106 @@ mod tests {
         assert_eq!(detail.ended_at, Some(222));
         assert_eq!(detail.segments.len(), 1);
         assert_eq!(detail.segments[0].text, "legacy words");
-        // New Granola columns are NULL for legacy rows (FR-2 AC).
+        assert_eq!(detail.segments[0].speaker_name.as_deref(), Some("Alice"));
+        // New Granola columns are NULL for rows written before they existed (FR-2 AC).
         assert_eq!(detail.user_scratchpad, None);
         assert_eq!(detail.enhanced_summary, None);
         assert_eq!(detail.action_items, None);
         assert_eq!(detail.calendar_event_id, None);
         assert_eq!(detail.folder_id, None);
-        // And history search still works after the migration.
+        // And history search still works after reopening.
         assert_eq!(mgr.search_meetings("legacy words").unwrap().len(), 1);
     }
 
+    /// A task that points at a voice cluster reads its assignee through
+    /// `resolved_tasks` (3.2): the name follows the cluster as the user names
+    /// it or merges it into another, with the "Speaker N" label as the
+    /// fallback while it is unnamed.
     #[test]
-    fn populated_v2_upgrade_preserves_history() {
+    fn task_assignee_follows_the_speaker_cluster() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("listen.db");
-        let old = Connection::open(&path).unwrap();
-        old.pragma_update(None, "journal_mode", "WAL").unwrap();
-        old.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
-        old.execute_batch(GRANOLA_ALIGNMENT_SQL).unwrap();
-        old.pragma_update(None, "user_version", 2).unwrap();
-        let meeting = insert_meeting(&old, "meeting");
-        old.execute("INSERT INTO speakers(name) VALUES ('Ada')", []).unwrap();
-        insert_segment(&old, meeting, old.last_insert_rowid(), "archived transcript");
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "one", 0).unwrap();
+        let add = |key: &str, index: usize| {
+            mgr.transaction(|tx| {
+                let c = Cluster::ensure(tx, id, key, index)?;
+                Cluster::write_segment(tx, id, &segment("words", index as i64), Some(&c), None)
+            })
+            .unwrap();
+        };
+        add("s0", 1);
+        add("s1", 2);
+        let insert = |item_key: &str, key: &str, position: i64| {
+            mgr.conn()
+                .execute(
+                    "INSERT INTO tasks (meeting_id, item_key, text, assignee_cluster_key, position)
+                     VALUES (?1, ?2, 'do the thing', ?3, ?4)",
+                    rusqlite::params![id, item_key, key, position],
+                )
+                .unwrap();
+        };
+        let assignee = |n: usize| {
+            mgr.get_meeting(id).unwrap().unwrap().action_items.unwrap()[n]
+                .assignee
+                .clone()
+        };
+        insert("a", "s0", 0);
+        insert("b", "s1", 1);
+        // Unnamed clusters fall back to their "Speaker N" labels.
+        assert_eq!(assignee(0).as_deref(), Some("Speaker 1"));
+        assert_eq!(assignee(1).as_deref(), Some("Speaker 2"));
+        // Naming the cluster makes its task follow without a rewrite.
+        mgr.rename_meeting_speaker(id, "s0", "Ada", None).unwrap();
+        assert_eq!(assignee(0).as_deref(), Some("Ada"));
+        // Merging s1 into s0 redirects its task to the survivor's name.
+        mgr.merge_meeting_speakers(id, "s1", "s0").unwrap();
+        assert_eq!(assignee(1).as_deref(), Some("Ada"));
+    }
 
-        let mgr = StorageManager::open_at(&path).unwrap();
-        let row = mgr.get_meeting(meeting).unwrap().unwrap().segments.remove(0);
-        assert_eq!(row.speaker_name.as_deref(), Some("Ada"));
-        assert_eq!(row.text, "archived transcript");
-        assert_eq!(mgr.search_meetings("archived").unwrap()[0].id, meeting);
+    /// The D6 debt queries split open tasks by direction around the local
+    /// user and refuse to answer before anyone is marked as `is_self` (3.5).
+    #[test]
+    fn task_debt_queries_need_a_self_and_split_by_direction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "one", 0).unwrap();
+        let alice = mgr.ensure_speaker("Alice").unwrap();
+        let bob = mgr.ensure_speaker("Bob").unwrap();
+        let insert = |item_key: &str, text: &str, assignee: Option<i64>, requester: Option<i64>,
+                      status: &str, position: i64| {
+            mgr.conn()
+                .execute(
+                    "INSERT INTO tasks
+                        (meeting_id, item_key, text, assignee_id, requester_id, status, position)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![id, item_key, text, assignee, requester, status, position],
+                )
+                .unwrap();
+        };
+        insert("a", "write the recap", Some(alice), Some(bob), "open", 0);
+        insert("b", "send the deck", Some(bob), Some(alice), "open", 1);
+        insert("c", "book the room", Some(alice), Some(alice), "open", 2);
+        insert("d", "old thing", Some(bob), Some(alice), "done", 3);
+        // Undefined without a local user: an explicit error, never empty.
+        assert!(mgr.tasks_i_owe().is_err());
+        assert!(mgr.tasks_owed_to_me().is_err());
+        mgr.set_person_self(Some(alice)).unwrap();
+        let i_owe = mgr.tasks_i_owe().unwrap();
+        assert_eq!(
+            i_owe.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            ["write the recap", "book the room"],
+        );
+        assert_eq!(i_owe[0].assignee.as_deref(), Some("Alice"));
+        assert_eq!(i_owe[0].requester.as_deref(), Some("Bob"));
+        // A task assigned back to the local user is not owed to them, and
+        // closed tasks drop out of both directions.
+        let owed = mgr.tasks_owed_to_me().unwrap();
+        assert_eq!(
+            owed.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            ["send the deck"],
+        );
+        assert_eq!(owed[0].assignee.as_deref(), Some("Bob"));
+        assert_eq!(owed[0].requester.as_deref(), Some("Alice"));
     }
 
     #[test]
@@ -1205,27 +2081,6 @@ mod tests {
         mgr.merge_speakers(ada, grace).unwrap();
         assert_eq!(names(a), ["Grace", "Grace", "Grace"]);
         assert_eq!(names(b), ["Grace"]);
-    }
-
-    /// A corrupted schema state (here: duplicate column the M2 ALTER would
-    /// create) must surface as an explicit error, never silently rebuild
-    /// the database file (FR-1).
-    #[test]
-    fn failed_migration_surfaces_an_explicit_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("listen.db");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE meetings (id INTEGER PRIMARY KEY, user_scratchpad TEXT);
-                 PRAGMA user_version = 1;",
-            )
-            .unwrap();
-        }
-        assert!(
-            StorageManager::open_at(&path).is_err(),
-            "migration failure must propagate, not rebuild the file"
-        );
     }
 
     /// Scratchpad set/clear via the storage method, with unknown ids an
@@ -1364,8 +2219,10 @@ mod tests {
         assert!(mgr.set_meeting_summary(999, &[], &[section("t", "c")]).is_err());
     }
 
-    /// Granola columns round-trip through the typed structs and corrupted
-    /// JSON payloads degrade to `None` instead of failing the read (FR-4).
+    /// The remaining Granola columns round-trip through the typed structs and
+    /// corrupted JSON degrades to `None` instead of failing the read (FR-4);
+    /// action items now live in `tasks` and read back through
+    /// `resolved_tasks` (stage C).
     #[test]
     fn granola_columns_roundtrip_and_degrade_on_corruption() {
         let dir = tempfile::tempdir().unwrap();
@@ -1374,15 +2231,19 @@ mod tests {
         {
             let conn = mgr.conn();
             conn.execute(
-                "UPDATE meetings SET enhanced_summary = ?1, action_items = ?2,
-                        calendar_event_id = ?3
-                 WHERE id = ?4",
+                "UPDATE meetings SET enhanced_summary = ?1, calendar_event_id = ?2
+                 WHERE id = ?3",
                 rusqlite::params![
                     r#"[{"title":"Decisions","content":"Ship v2"}]"#,
-                    r#"[{"task":"send recap","assignee":"Alice","status":"open"}]"#,
                     "cal-123",
                     id,
                 ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_text, status, position)
+                 VALUES (?1, 'k0', 'send recap', 'Alice', 'open', 0)",
+                [id],
             )
             .unwrap();
         }
@@ -1408,15 +2269,19 @@ mod tests {
         {
             let conn = mgr.conn();
             conn.execute(
-                "UPDATE meetings SET enhanced_summary = '{not json', action_items = '42'
-                 WHERE id = ?1",
+                "UPDATE meetings SET enhanced_summary = '{not json' WHERE id = ?1",
                 [id],
             )
             .unwrap();
         }
         let detail = mgr.get_meeting(id).unwrap().unwrap();
         assert_eq!(detail.enhanced_summary, None, "corrupt JSON must degrade");
-        assert_eq!(detail.action_items, None, "wrong JSON shape must degrade");
+        // The action item survives the unrelated corruption and still reads.
+        assert_eq!(
+            detail.action_items.as_deref().map(|v| v.len()),
+            Some(1),
+            "action items must still read after summary corruption",
+        );
     }
 
     /// The `entities` table enforces its CHECK/UNIQUE constraints and a

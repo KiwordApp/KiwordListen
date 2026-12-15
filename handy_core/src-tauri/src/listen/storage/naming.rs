@@ -1,8 +1,8 @@
 // Naming evidence and automatic names for voice clusters (spec tasks 6.6 and 6.8): who had
 // an open microphone while each cluster spoke, which name that makes unambiguous, and the
-// aliases that keep an old UIA name pointing at the same person.
+// name identifiers that keep an old UIA name pointing at the same person.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -33,7 +33,27 @@ pub(crate) struct MicSpanRow {
     pub is_self: bool,
 }
 
-/// The existing person called `name`: by name first, then by alias.
+/// One roster name seen in a meeting, for the participants table (D5).
+pub(crate) struct RosterRow {
+    pub name: String,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+}
+
+/// The person that already holds an identifier of this kind. `(kind, value)` is
+/// globally unique, so at most one person can match.
+pub(crate) fn person_by_identifier(conn: &Connection, kind: &str, value: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT person_id FROM person_identifiers WHERE kind = ?1 AND value = ?2",
+            params![kind, value],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The existing person called `name`: by name first, then by a `name` identifier
+/// (an earlier spelling that still keeps resolving to them).
 pub(crate) fn person_by_name_or_alias(conn: &Connection, name: &str) -> Result<Option<i64>> {
     let by_name = conn
         .query_row("SELECT id FROM people WHERE name = ?1", [name], |row| row.get(0))
@@ -41,9 +61,7 @@ pub(crate) fn person_by_name_or_alias(conn: &Connection, name: &str) -> Result<O
     if by_name.is_some() {
         return Ok(by_name);
     }
-    Ok(conn
-        .query_row("SELECT speaker_id FROM speaker_aliases WHERE alias = ?1", [name], |row| row.get(0))
-        .optional()?)
+    person_by_identifier(conn, "name", name)
 }
 
 /// The person called `name`, created when nobody is.
@@ -55,28 +73,73 @@ pub(crate) fn person_for_name(conn: &Connection, name: &str) -> Result<i64> {
     Ok(conn.last_insert_rowid())
 }
 
-/// Remember `alias` as another name of `person`. A name that is already somebody's real
-/// name is left alone (that is a merge, not an alias), and so is one that already points at
-/// a person. Returns whether a new alias was stored.
-pub(crate) fn record_alias(conn: &Connection, person: i64, alias: &str, source: &str) -> Result<bool> {
-    let alias = alias.trim();
-    if alias.is_empty() {
+/// Remember `name` as another name of `person`. A name that is already somebody's real
+/// name is left alone (that is a merge, not an identifier), and so is one that already
+/// points at a person. Returns whether a new identifier was stored.
+pub(crate) fn record_name(conn: &Connection, person: i64, name: &str, source: &str) -> Result<bool> {
+    let name = name.trim();
+    if name.is_empty() {
         return Ok(false);
     }
     let is_a_name: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM people WHERE name = ?1 COLLATE NOCASE)",
-        [alias],
+        [name],
         |row| row.get(0),
     )?;
     if is_a_name {
         return Ok(false);
     }
     let stored = conn.execute(
-        "INSERT INTO speaker_aliases (speaker_id, alias, source, first_seen)
-         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(alias) DO NOTHING",
-        params![person, alias, source, chrono::Utc::now().timestamp_millis()],
+        "INSERT INTO person_identifiers (person_id, kind, value, source, first_seen)
+         VALUES (?1, 'name', ?2, ?3, ?4) ON CONFLICT(kind, value) DO NOTHING",
+        params![person, name, source, chrono::Utc::now().timestamp_millis()],
     )?;
     Ok(stored == 1)
+}
+
+/// Canonicalize a hand-entered email: trimmed, lowercased, and required to have a
+/// non-empty local part and domain. Emails are the one identifier the user types
+/// by hand (D4); the table `CHECK` is the backstop for anything that slips past.
+pub(crate) fn normalize_email(value: &str) -> Result<String> {
+    let value = value.trim().to_lowercase();
+    let valid = value
+        .split_once('@')
+        .map(|(local, domain)| !local.is_empty() && !domain.is_empty())
+        .unwrap_or(false);
+    anyhow::ensure!(valid, "enter an email address like name@example.com");
+    Ok(value)
+}
+
+/// Attach a hand-entered email to `person` (D4). Emails are global — `(kind, value)`
+/// is unique — so one that already belongs to somebody else asks for a merge instead
+/// of silently moving. The person's own email is a no-op. Returns whether a row was
+/// stored. Nothing in the meeting pipeline ever calls this: emails are manual only.
+pub(crate) fn record_email(conn: &Connection, person: i64, email: &str) -> Result<bool> {
+    let value = normalize_email(email)?;
+    if let Some(other) = person_by_identifier(conn, "email", &value)? {
+        if other != person {
+            anyhow::bail!(
+                "email {value} is already an identifier of person {other}; merge the two people instead"
+            );
+        }
+        return Ok(false);
+    }
+    let stored = conn.execute(
+        "INSERT INTO person_identifiers (person_id, kind, value, source, first_seen)
+         VALUES (?1, 'email', ?2, 'manual', ?3)",
+        params![person, value, chrono::Utc::now().timestamp_millis()],
+    )?;
+    Ok(stored == 1)
+}
+
+/// Detach one of `person`'s emails. Returns whether a row was removed.
+pub(crate) fn remove_email(conn: &Connection, person: i64, email: &str) -> Result<bool> {
+    let value = normalize_email(email)?;
+    let removed = conn.execute(
+        "DELETE FROM person_identifiers WHERE person_id = ?1 AND kind = 'email' AND value = ?2",
+        params![person, value],
+    )?;
+    Ok(removed == 1)
 }
 
 /// Whether `person` is a shared account (a room device or dial-in line whose mic is
@@ -102,6 +165,62 @@ fn drop_shared_mics(conn: &Connection, mics: &mut MicSpans) -> Result<()> {
     }
     for name in shared {
         mics.remove(&name);
+    }
+    Ok(())
+}
+
+/// Record a meeting's roster into `meeting_participants` (D5): each name resolves to a
+/// person, created when nobody holds it yet, so silently present attendees become real
+/// people too. `spoke` is set for the people a cluster is bound to. Only new or changed
+/// rows are written, so an unchanged roster writes nothing (risk: write amplification).
+fn write_participants(conn: &Connection, meeting: i64, roster: &[RosterRow]) -> Result<()> {
+    if roster.is_empty() {
+        return Ok(());
+    }
+    let spoke_people: BTreeSet<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT speaker_id FROM meeting_speakers
+             WHERE meeting_id = ?1 AND speaker_id IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([meeting], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for row in roster {
+        let person = person_for_name(conn, &row.name)?;
+        let spoke = spoke_people.contains(&person);
+        let existing: Option<(bool, Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT spoke, first_seen_ms, last_seen_ms FROM meeting_participants
+                 WHERE meeting_id = ?1 AND person_id = ?2",
+                params![meeting, person],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        match existing {
+            None => {
+                conn.execute(
+                    "INSERT INTO meeting_participants
+                     (meeting_id, person_id, spoke, source, first_seen_ms, last_seen_ms)
+                     VALUES (?1, ?2, ?3, 'roster', ?4, ?5)",
+                    params![meeting, person, spoke, row.first_seen_ms, row.last_seen_ms],
+                )?;
+            }
+            Some((stored_spoke, first, last)) => {
+                // The roster is a full replay, so `first` never moves; widen the window
+                // only when a later sighting arrived.
+                let first = first.map_or(row.first_seen_ms, |v| v.min(row.first_seen_ms));
+                let last = last.map_or(row.last_seen_ms, |v| v.max(row.last_seen_ms));
+                if stored_spoke != spoke || first != row.first_seen_ms || last != row.last_seen_ms {
+                    conn.execute(
+                        "UPDATE meeting_participants SET spoke = ?3, first_seen_ms = ?4, last_seen_ms = ?5
+                         WHERE meeting_id = ?1 AND person_id = ?2",
+                        params![meeting, person, spoke, first, last],
+                    )?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -229,30 +348,41 @@ fn apply_auto_names(conn: &Connection, meeting: i64) -> Result<bool> {
 }
 
 impl StorageManager {
-    /// Store a meeting's mic-open spans and name whatever clusters the evidence allows.
-    /// A meeting without voice clusters (voice attribution off or in shadow mode) is left
-    /// alone. Returns whether any cluster's name changed.
-    pub(crate) fn auto_name_meeting(&self, meeting: i64, mic_spans: &[MicSpanRow]) -> Result<bool> {
+    /// Store a meeting's mic-open spans, name whatever clusters the evidence allows, and
+    /// record the UIA `roster` as participants (D5). A meeting without voice clusters
+    /// (voice attribution off or in shadow mode) is left unnamed, but its roster is still
+    /// recorded, so silently present attendees count. Returns whether any cluster's name
+    /// changed.
+    pub(crate) fn auto_name_meeting(
+        &self,
+        meeting: i64,
+        mic_spans: &[MicSpanRow],
+        roster: &[RosterRow],
+    ) -> Result<bool> {
         self.transaction(|tx| {
             let clusters: i64 = tx.query_row(
                 "SELECT count(*) FROM meeting_speakers WHERE meeting_id = ?1 AND side = 'far'",
                 [meeting],
                 |row| row.get(0),
             )?;
-            if clusters == 0 {
-                return Ok(false);
-            }
-            tx.execute("DELETE FROM meeting_mic_spans WHERE meeting_id = ?1", [meeting])?;
-            {
-                let mut insert = tx.prepare(
-                    "INSERT INTO meeting_mic_spans (meeting_id, name, start_ms, end_ms, is_self)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
-                for span in mic_spans {
-                    insert.execute(params![meeting, span.name, span.start_ms as i64, span.end_ms as i64, span.is_self])?;
+            let changed = if clusters == 0 {
+                false
+            } else {
+                tx.execute("DELETE FROM meeting_mic_spans WHERE meeting_id = ?1", [meeting])?;
+                {
+                    let mut insert = tx.prepare(
+                        "INSERT INTO meeting_mic_spans (meeting_id, name, start_ms, end_ms, is_self)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )?;
+                    for span in mic_spans {
+                        insert.execute(params![meeting, span.name, span.start_ms as i64, span.end_ms as i64, span.is_self])?;
+                    }
                 }
-            }
-            apply_auto_names(tx, meeting)
+                apply_auto_names(tx, meeting)?
+            };
+            // After naming, so `spoke` sees this round's bindings.
+            write_participants(tx, meeting, roster)?;
+            Ok(changed)
         })
     }
 
@@ -333,11 +463,47 @@ mod tests {
         }
 
         fn run(&self, mics: &[MicSpanRow]) -> bool {
-            self.mgr.auto_name_meeting(self.meeting, mics).unwrap()
+            self.run_with(mics, &[])
+        }
+
+        fn run_with(&self, mics: &[MicSpanRow], roster: &[RosterRow]) -> bool {
+            self.mgr.auto_name_meeting(self.meeting, mics, roster).unwrap()
+        }
+
+        /// Participants as `(name, spoke, first_ms, last_ms)`, ordered by name.
+        fn participants(&self) -> Vec<(String, bool, Option<i64>, Option<i64>)> {
+            let conn = self.mgr.conn();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT p.name, mp.spoke, mp.first_seen_ms, mp.last_seen_ms
+                     FROM meeting_participants mp JOIN people p ON p.id = mp.person_id
+                     ORDER BY p.name",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows
         }
 
         fn speaker(&self, key: &str) -> MeetingSpeaker {
             self.mgr.meeting_speaker(self.meeting, key).unwrap()
+        }
+
+        /// Every `email` identifier as `(person_id, value)`, ordered.
+        fn emails(&self) -> Vec<(i64, String)> {
+            let conn = self.mgr.conn();
+            let mut stmt = conn
+                .prepare("SELECT person_id, value FROM person_identifiers WHERE kind = 'email' ORDER BY value")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows
         }
 
         fn row_names(&self) -> Vec<String> {
@@ -356,6 +522,68 @@ mod tests {
 
     fn open(name: &str, start_s: u64, end_s: u64) -> MicSpanRow {
         MicSpanRow { name: name.into(), start_ms: start_s * 1000, end_ms: end_s * 1000, is_self: false }
+    }
+
+    fn roster(name: &str, first_s: i64, last_s: i64) -> RosterRow {
+        RosterRow { name: name.into(), first_seen_ms: first_s * 1000, last_seen_ms: last_s * 1000 }
+    }
+
+    #[test]
+    fn a_silently_present_attendee_is_recorded_as_a_participant() {
+        // A meeting without voice clusters still records its roster; the attendee never
+        // had a mic open, so `spoke` stays 0.
+        let f = fixture();
+        f.run_with(&[], &[roster("Lucy Liu", 0, 30)]);
+        assert_eq!(f.participants(), [("Lucy Liu".into(), false, Some(0), Some(30_000))]);
+    }
+
+    #[test]
+    fn a_shared_account_and_a_named_one_are_both_participants() {
+        let f = fixture();
+        let room = f.mgr.ensure_speaker("Meeting Room").unwrap();
+        f.mgr.set_person_kind(room, "shared").unwrap();
+        f.run_with(&[], &[roster("Meeting Room", 0, 60), roster("Alice", 0, 60)]);
+        let names: Vec<String> = f.participants().into_iter().map(|(name, ..)| name).collect();
+        assert_eq!(names, ["Alice", "Meeting Room"]);
+    }
+
+    #[test]
+    fn a_bound_person_is_marked_as_having_spoken() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        f.run_with(&[open("Alice", 0, 60)], &[roster("Alice", 0, 60), roster("Lucy Liu", 0, 60)]);
+        assert_eq!(
+            f.participants(),
+            [
+                ("Alice".into(), true, Some(0), Some(60_000)),
+                ("Lucy Liu".into(), false, Some(0), Some(60_000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unchanged_roster_writes_nothing_on_the_next_round() {
+        let f = fixture();
+        let roster = [roster("Lucy Liu", 0, 30), roster("Alice", 0, 60)];
+        f.run_with(&[], &roster);
+        let before = f.mgr.conn().total_changes();
+        f.run_with(&[], &roster);
+        assert_eq!(f.mgr.conn().total_changes(), before);
+    }
+
+    #[test]
+    fn the_meeting_pipeline_never_touches_emails() {
+        // Emails are hand-entered only (D4): a full round of naming and participant
+        // writing leaves the `email` identifiers exactly as they were.
+        let f = fixture();
+        let alice = f.mgr.ensure_speaker("Alice").unwrap();
+        f.mgr.add_person_email(alice, "Alice@Corp.com").unwrap();
+        let before = f.emails();
+        assert_eq!(before, [(alice, "alice@corp.com".into())]);
+
+        f.talks("s0", 1, 0);
+        f.run_with(&[open("Alice", 0, 60)], &[roster("Alice", 0, 60), roster("Bob", 0, 60)]);
+        assert_eq!(f.emails(), before);
     }
 
     #[test]
@@ -512,16 +740,16 @@ mod tests {
         assert!(!f.mgr.list_speakers().unwrap().iter().any(|p| p.name == "Jazz Zhang"));
         // Taking the old name back makes it the name again, not an alias of itself.
         f.mgr.rename_speaker(person, "Jazz Zhang").unwrap();
-        let aliases: Vec<String> = f
+        let names: Vec<String> = f
             .mgr
             .conn()
-            .prepare("SELECT alias FROM speaker_aliases WHERE speaker_id = ?1")
+            .prepare("SELECT value FROM person_identifiers WHERE person_id = ?1 AND kind = 'name'")
             .unwrap()
             .query_map([person], |row| row.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(aliases, ["Jazz"]);
+        assert_eq!(names, ["Jazz"]);
     }
 
     #[test]
@@ -642,66 +870,5 @@ mod tests {
         // The roster still shows the alias; it is left out of the decision.
         assert!(!f.run(&[open("Meeting Room", 0, 60)]));
         assert_eq!(f.speaker("s0").display_name, "Speaker 1");
-    }
-
-    #[test]
-    fn a_v3_database_migrates_to_latest_without_losing_clusters_or_names() {
-        use rusqlite_migration::{Migrations, M};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("listen.db");
-        {
-            let mut conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", true).unwrap();
-            Migrations::new(vec![
-                M::up(super::super::BASELINE_SCHEMA_SQL),
-                M::up(super::super::GRANOLA_ALIGNMENT_SQL),
-                M::up(include_str!("../speaker_clusters.sql")),
-            ])
-            .to_latest(&mut conn)
-            .unwrap();
-            conn.execute_batch(
-                "INSERT INTO meetings (id, mode, title, started_at) VALUES (7, 'meeting', 'old', 500);
-                 INSERT INTO speakers (id, name) VALUES (3, 'Ada');
-                 INSERT INTO meeting_speakers (meeting_id, cluster_key, side, display_index, speaker_id, name_source, merged_into)
-                     VALUES (7, 's0', 'far', 1, 3, 'manual', NULL),
-                            (7, 's1', 'far', 2, NULL, NULL, 's0'),
-                            (7, 's2', 'far', 3, NULL, NULL, NULL);
-                 INSERT INTO segments (meeting_id, speaker_id, speaker_label, cluster_key, start_ms, end_ms, text)
-                     VALUES (7, 3, NULL, 's0', 500, 900, 'hello'),
-                            (7, NULL, 'Speaker 3', 's2', 1000, 1400, 'world');",
-            )
-            .unwrap();
-            let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-            assert_eq!(version, 3);
-        }
-
-        let mgr = StorageManager::open_at(&path).unwrap();
-        let speakers = mgr.list_meeting_speakers(7).unwrap();
-        let shown: Vec<_> = speakers
-            .iter()
-            .map(|s| (s.cluster_key.as_str(), s.display_name.as_str(), s.name_source.as_deref()))
-            .collect();
-        assert_eq!(shown, [("s0", "Ada", Some("manual")), ("s2", "Speaker 3", None)]);
-        let names: Vec<_> = mgr
-            .get_meeting(7)
-            .unwrap()
-            .unwrap()
-            .segments
-            .into_iter()
-            .map(|s| s.speaker_name.unwrap())
-            .collect();
-        assert_eq!(names, ["Ada", "Speaker 3"]);
-        // The merge redirect survived the rebuild, and the new sources are accepted.
-        assert_eq!(mgr.meeting_speaker(7, "s1").unwrap().cluster_key, "s0");
-        mgr.conn()
-            .execute("UPDATE meeting_speakers SET name_source = 'uia' WHERE meeting_id = 7 AND cluster_key = 's2'", [])
-            .unwrap();
-        let violations: i64 = mgr
-            .conn()
-            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(violations, 0);
-        let version: u32 = mgr.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 5);
     }
 }

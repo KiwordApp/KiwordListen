@@ -354,10 +354,13 @@ fn emit_roster_transitions(
 /// trailing silence wrongly attributed is far less harmful than clipping
 /// the span start.
 ///
-/// A muted self tile on first sight emits a zero-length "stopped" event: it
-/// opens no span but names the local user, which the near/far side rule and
-/// the auto mic gate both start from — a session that begins muted would
-/// otherwise record the mic until the first unmute.
+/// A muted tile on first sight emits a zero-length "stopped" event: it
+/// opens no span but names the tile once. For the local user that names
+/// them, which the near/far side rule and the auto mic gate both start
+/// from — a session that begins muted would otherwise record the mic
+/// until the first unmute. For a remote it records a silently present
+/// participant, so the roster the app builds to know who was in the
+/// meeting is complete.
 fn roster_transitions(
     roster: &[(String, bool, bool)],
     prev_open: &mut HashMap<String, (bool, bool)>,
@@ -374,11 +377,18 @@ fn roster_transitions(
                 is_speaking: true,
                 is_self: *is_self,
             }),
-            None if *is_self => events.push(SpeakerEvent {
+            // First sighting while muted (self or remote): report once so the
+            // roster names every participant, silently present ones included
+            // (the participants list is built from these). It opens no span,
+            // so attribution is unchanged; for the local user it also names
+            // them, which the near/far side rule and the auto mic gate both
+            // start from — a session that begins muted would otherwise record
+            // the mic until the first unmute.
+            None => events.push(SpeakerEvent {
                 timestamp_ms: now_ms,
                 speaker_name: name.clone(),
                 is_speaking: false,
-                is_self: true,
+                is_self: *is_self,
             }),
             Some(&(false, _)) if *open => events.push(SpeakerEvent {
                 timestamp_ms: started_at,
@@ -911,13 +921,21 @@ mod tests {
     #[test]
     fn first_sighting_opens_backdated_span() {
         // New Teams labels only muted tiles, so an open mic on the first
-        // poll must still open a (backdated) span; a muted tile stays
-        // baseline-only.
+        // poll must still open a (backdated) span; a muted tile opens none
+        // but still reports once so the roster names it.
         let mut prev = HashMap::new();
         let events = roster_transitions(&roster(&[("Kevin", true), ("Jazz", false)]), &mut prev, 5_000);
-        assert_eq!(events, vec![event("Kevin", true, 5_000 - ROSTER_POLL_MS)]);
+        assert_eq!(
+            events,
+            vec![
+                event("Kevin", true, 5_000 - ROSTER_POLL_MS),
+                event("Jazz", false, 5_000),
+            ]
+        );
         assert_eq!(prev.get("Kevin"), Some(&(true, false)));
         assert_eq!(prev.get("Jazz"), Some(&(false, false)));
+        // The steady muted state stays quiet afterwards.
+        assert!(roster_transitions(&roster(&[("Kevin", true), ("Jazz", false)]), &mut prev, 7_000).is_empty());
     }
 
     #[test]
@@ -925,7 +943,8 @@ mod tests {
         // A muted self tile opens no span, but its first sighting must still
         // name the local user: the near/far side rule and the auto mic gate
         // both start from "who is me", and a session that begins muted would
-        // otherwise record the mic until the first unmute.
+        // otherwise record the mic until the first unmute. The muted remote
+        // reports too (a silently present participant), opening no span.
         let mut prev = HashMap::new();
         let roster = vec![
             ("Kevin".to_string(), false, true),
@@ -934,10 +953,13 @@ mod tests {
         let events = roster_transitions(&roster, &mut prev, 5_000);
         assert_eq!(
             events,
-            vec![SpeakerEvent {
-                is_self: true,
-                ..event("Kevin", false, 5_000)
-            }]
+            vec![
+                SpeakerEvent {
+                    is_self: true,
+                    ..event("Kevin", false, 5_000)
+                },
+                event("Jazz", false, 5_000),
+            ]
         );
         // The steady muted state stays quiet.
         assert!(roster_transitions(&roster, &mut prev, 7_000).is_empty());

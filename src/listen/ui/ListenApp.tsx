@@ -15,7 +15,7 @@ import { useSettings } from "@/hooks/useSettings";
 import { HistoryModule } from "@listen/features/history/HistoryModule";
 import { MeetingModule } from "@listen/features/meeting/MeetingModule";
 import { McpSettingsModule } from "@listen/features/mcp-settings/McpSettingsModule";
-import { SpeakersModule } from "@listen/features/speakers/SpeakersModule";
+import { PeopleModule } from "@listen/features/people/PeopleModule";
 import { KiwordButton } from "./components/KiwordButton";
 import { KiwordLogo } from "./components/icons/KiwordLogo";
 import { cn } from "./utils/cn";
@@ -24,13 +24,13 @@ import { cn } from "./utils/cn";
 // Settings module re-draws the sub-navigation here so Handy's Sidebar (logo,
 // History entry) never renders, while section content is rendered by App.tsx
 // through the renderSettingsContent callback.
-// Meeting/Lecture/Dictation/History/Speakers are in-app navigation modules,
+// Meeting/Lecture/Dictation/History/People are in-app navigation modules,
 // not separate OS windows.
 export type ListenModule =
   | "meeting"
   | "history"
   | "skills"
-  | "speakers"
+  | "people"
   | "settings";
 
 const NAV_ITEMS: ReadonlyArray<{
@@ -40,7 +40,7 @@ const NAV_ITEMS: ReadonlyArray<{
 }> = [
   { id: "meeting", icon: Mic, labelKey: "listen.app.nav.dictation" },
   { id: "history", icon: History, labelKey: "listen.app.nav.history" },
-  { id: "speakers", icon: BookUser, labelKey: "listen.app.nav.speakers" },
+  { id: "people", icon: BookUser, labelKey: "listen.app.nav.people" },
   { id: "skills", icon: BookUser, labelKey: "listen.skills.title" },
   { id: "settings", icon: Settings, labelKey: "listen.app.nav.settings" },
 ];
@@ -109,6 +109,14 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
   const [active, setActive] = useState<ListenModule>("meeting");
   const [settingsSection, setSettingsSection] =
     useState<SidebarSection>("general");
+  // A meeting the People page asked History to open (D7); consumed once History
+  // has switched to that detail.
+  const [historyMeetingId, setHistoryMeetingId] = useState<number | null>(null);
+
+  const openMeeting = (meetingId: number) => {
+    setHistoryMeetingId(meetingId);
+    setActive("history");
+  };
 
   return (
     <div className="kiword-theme flex h-screen cursor-default select-none bg-kw-bg-page text-kw-text-primary">
@@ -161,9 +169,12 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             }}
           />
         ) : active === "history" ? (
-          <HistoryModule />
-        ) : active === "speakers" ? (
-          <SpeakersModule />
+          <HistoryModule
+            openMeetingId={historyMeetingId}
+            onMeetingOpened={() => setHistoryMeetingId(null)}
+          />
+        ) : active === "people" ? (
+          <PeopleModule onOpenMeeting={openMeeting} />
         ) : null}
       </main>
     </div>

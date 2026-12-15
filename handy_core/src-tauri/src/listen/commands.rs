@@ -12,7 +12,8 @@ use super::processes::{ensure_process_eligible, list_capture_processes, CaptureP
 use super::session::{SessionManager, SessionMode};
 use super::status_overlay::ListenSessionStateEvent;
 use super::storage::{
-    MeetingDetail, MeetingSpeaker, MeetingSummary, SpeakerCandidate, StorageManager, SummarySection,
+    MeetingDetail, MeetingSpeaker, MeetingSummary, MergePreview, PersonDetail, PersonOverview,
+    SpeakerCandidate, StorageManager, SummarySection,
 };
 use crate::settings::SpeakerAttributionMode;
 
@@ -178,6 +179,38 @@ pub fn list_listen_speakers(
     provider.list().map_err(|e| e.to_string())
 }
 
+/// The People page list (D5/D6): every person with their companies,
+/// participation count and open action-item count, loaded in one pass.
+#[tauri::command]
+#[specta::specta]
+pub fn list_listen_people(
+    storage: State<'_, Arc<StorageManager>>,
+) -> Result<Vec<PersonOverview>, String> {
+    storage.list_people().map_err(|e| e.to_string())
+}
+
+/// Everything the People page detail shows for one person (D4/D5/D6).
+#[tauri::command]
+#[specta::specta]
+pub fn get_listen_person(
+    storage: State<'_, Arc<StorageManager>>,
+    person_id: i64,
+) -> Result<PersonDetail, String> {
+    storage.person_detail(person_id).map_err(|e| e.to_string())
+}
+
+/// What merging one person into another would fold in (D4): the meetings and
+/// identifiers the UI shows in the confirm dialog before `listen_merge_speakers`.
+#[tauri::command]
+#[specta::specta]
+pub fn preview_listen_merge(
+    storage: State<'_, Arc<StorageManager>>,
+    from_id: i64,
+    into_id: i64,
+) -> Result<MergePreview, String> {
+    storage.merge_preview(from_id, into_id).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn create_listen_speaker(
@@ -253,6 +286,41 @@ pub fn set_listen_person_self(
     };
     storage.set_person_self(person_id).map_err(|e| e.to_string())?;
     for id in meetings {
+        speakers_changed(&app, id);
+    }
+    Ok(())
+}
+
+/// Attach a hand-entered email to a person (D4). Emails are manual only: the
+/// meeting pipeline never writes them.
+#[tauri::command]
+#[specta::specta]
+pub fn add_listen_person_email(
+    app: AppHandle,
+    storage: State<'_, Arc<StorageManager>>,
+    provider: State<'_, Arc<dyn ContactProvider>>,
+    person_id: i64,
+    email: String,
+) -> Result<(), String> {
+    provider.add_email(person_id, &email).map_err(|e| e.to_string())?;
+    for id in storage.speaker_meetings(person_id).map_err(|e| e.to_string())? {
+        speakers_changed(&app, id);
+    }
+    Ok(())
+}
+
+/// Remove one of a person's emails (D4).
+#[tauri::command]
+#[specta::specta]
+pub fn remove_listen_person_email(
+    app: AppHandle,
+    storage: State<'_, Arc<StorageManager>>,
+    provider: State<'_, Arc<dyn ContactProvider>>,
+    person_id: i64,
+    email: String,
+) -> Result<(), String> {
+    provider.remove_email(person_id, &email).map_err(|e| e.to_string())?;
+    for id in storage.speaker_meetings(person_id).map_err(|e| e.to_string())? {
         speakers_changed(&app, id);
     }
     Ok(())

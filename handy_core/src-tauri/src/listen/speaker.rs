@@ -577,6 +577,32 @@ mod tests {
         assert_eq!(out.speaker_name.as_deref(), Some("David Zhuang"));
     }
 
+    // The observer now reports a silently present remote on first sight (a
+    // zero-length "stopped" event): it opens no span, so the Duration Winner
+    // over the real spans is unchanged.
+    #[test]
+    fn muted_remote_first_sighting_does_not_change_attribution() {
+        let with_mute = [ev(0, "David Zhuang", true), ev(0, "Lucy Liu", false)];
+        let without = [ev(0, "David Zhuang", true)];
+        let a = attribute_segment(
+            1_000,
+            4_000,
+            &SpeakerTimeline::from_events(&with_mute, 5_000),
+            Some(0.9),
+            Some(0.0),
+        );
+        let b = attribute_segment(
+            1_000,
+            4_000,
+            &SpeakerTimeline::from_events(&without, 5_000),
+            Some(0.9),
+            Some(0.0),
+        );
+        assert_eq!(a, b);
+        assert_eq!(a.speaker_name.as_deref(), Some("David Zhuang"));
+        assert!(!a.is_overlapping);
+    }
+
     // Live label: the same muted local user must not be named while the far
     // end pauses between sentences (caption lines finalise right there):
     // with neither side carrying voice the label is simply empty.
