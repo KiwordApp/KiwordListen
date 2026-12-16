@@ -5,12 +5,15 @@ name: Build (reusable)
 #
 #   1. Tauri updater minisign signature — created during bundling when
 #      TAURI_SIGNING_PRIVATE_KEY is present (bundle.createUpdaterArtifacts=true).
-#   2. Windows Authenticode code signature — applied afterwards with Certum
-#      SimplySign via the ssign CLI.
+#   2. Windows Authenticode code signature — applied by the Tauri bundler through
+#      bundle.windows.signCommand, which runs ssign (Certum SimplySign) on every
+#      file it bundles, right after patching the app binary with the bundle-type
+#      marker. Signing before bundling never works: that patch rewrites the
+#      binary and invalidates any earlier Authenticode signature.
 #
 # Ordering matters: Authenticode rewrites the installer bytes, which
 # invalidates the bundle-time minisign .sig. So the flow is always
-# Authenticode -> verify -> regenerate .sig -> merge latest.json -> upload.
+# sign -> verify -> regenerate .sig -> merge latest.json -> upload.
 # The tauri build never uploads; this workflow owns all release uploads so the
 # published assets are always the signed ones.
 
@@ -217,38 +220,12 @@ jobs:
           console.log("createUpdaterArtifacts=false (unsigned build)");
           EOF
 
-      # Phase 1: compile the app binary only (--no-bundle). The resulting
-      # binary is Authenticode-signed in the next step, and *then* the
-      # bundling phase reuses it (cargo sees no source changes, so it does not
-      # recompile and overwrite the signed bytes).
-      - name: Build binary (no bundle)
-        shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $override = "${{ inputs.version }}"
-          Push-Location handy_core
-          try {
-            $configArg = @()
-            if (-not [string]::IsNullOrWhiteSpace($override)) {
-              $overridePath = Join-Path $env:RUNNER_TEMP "tauri-version-override.json"
-              [System.IO.File]::WriteAllText($overridePath, "{ `"version`": `"$override`" }")
-              $configArg = @("--config", $overridePath)
-            }
-            bunx tauri build ${{ inputs.build-args }} --no-bundle @configArg
-            if ($LASTEXITCODE -ne 0) { throw "tauri build (no-bundle) failed with exit code $LASTEXITCODE" }
-          } finally {
-            Pop-Location
-          }
-
-      # Authenticode-sign the inner app binary BEFORE bundling, so
-      # the installed program also carries a valid signature. ssign is a
-      # plain-HTTPS client for Certum's SimplySign cloud API (no tray app,
-      # virtual smart card or signtool). SIMPLY_SIGN_SECRET is a full
-      # otpauth:// URI; ssign derives the 6-digit TOTP itself.
-      - name: Sign inner binary with ssign (Windows)
+      # Authenticode signing needs ssign: a plain-HTTPS client for Certum's
+      # SimplySign cloud API (no tray app, virtual smart card or signtool).
+      # SIMPLY_SIGN_SECRET is a full otpauth:// URI; ssign derives the 6-digit
+      # TOTP itself. Its path is exported so the bundler's signCommand can reuse
+      # this binary instead of downloading it again.
+      - name: Download ssign (Windows)
         if: ${{ inputs.sign-platform-binaries }}
         shell: pwsh
         env:
@@ -259,8 +236,6 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:CERTUM_OTP)) {
             throw "Secret SIMPLY_SIGN_SECRET is not set"
           }
-          # Download ssign once into RUNNER_TEMP; the installer-signing step
-          # below reuses the same binary.
           $ssignDir = Join-Path $env:RUNNER_TEMP "ssign"
           $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $ssign) {
@@ -270,82 +245,59 @@ jobs:
             $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" | Select-Object -First 1
           }
           if (-not $ssign) { throw "ssign.exe not found after download" }
-          $targetTriple = if ("${{ inputs.build-args }}" -match '--target[= ]+(\S+)') { $Matches[1] } else { "" }
-          $releaseDir = if ($targetTriple) { Join-Path "handy_core/src-tauri/target" $targetTriple } else { "handy_core/src-tauri/target" }
-          $releaseDir = Join-Path $releaseDir "release"
-          $innerExe = Get-ChildItem $releaseDir -Filter "${{ steps.app-meta.outputs.binary }}.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $innerExe) { throw "${{ steps.app-meta.outputs.binary }}.exe not found under $releaseDir" }
-          Write-Host "Signing inner binary $($innerExe.FullName) with ssign"
-          & $ssign.FullName $innerExe.FullName
-          if ($LASTEXITCODE -ne 0) { throw "ssign failed for $($innerExe.Name) (exit code $LASTEXITCODE)" }
+          Write-Host "SSIGN_PATH=$($ssign.FullName)"
+          Add-Content -Path $env:GITHUB_ENV -Value "SSIGN_PATH=$($ssign.FullName)"
 
-      # Phase 2: bundle the (now signed) binary into installers. cargo does not
-      # recompile, so the Authenticode signature on the app binary survives into the
-      # NSIS package. With the signing key present this also writes the updater
-      # minisign .sig next to each installer.
-      - name: Bundle installers
+      # Build and bundle in a single pass. Authenticode signing is delegated to
+      # the bundler via bundle.windows.signCommand: Tauri patches the app binary
+      # (recording the bundle type) and only *then* signs every file it bundles,
+      # so the installed program carries a valid signature too. With the signing
+      # key present this also writes the updater minisign .sig next to each
+      # installer.
+      - name: Build and bundle installers
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign-binaries && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          CERTUM_EMAIL: kevin.cheng198@gmail.com
+          CERTUM_OTP: ${{ secrets.SIMPLY_SIGN_SECRET }}
         run: |
           $ErrorActionPreference = 'Stop'
           $override = "${{ inputs.version }}"
           Push-Location handy_core
           try {
-            $configArg = @()
+            $config = @{}
             if (-not [string]::IsNullOrWhiteSpace($override)) {
-              $overridePath = Join-Path $env:RUNNER_TEMP "tauri-version-override.json"
-              [System.IO.File]::WriteAllText($overridePath, "{ `"version`": `"$override`" }")
+              $config['version'] = $override
+            }
+            if ("${{ inputs.sign-platform-binaries }}" -eq "true") {
+              # Hand signing to the bundler so it runs after the binary patch.
+              $signerScript = Join-Path "${{ github.workspace }}" ".github\scripts\sign-windows-exe.ps1"
+              $config['bundle'] = @{
+                windows = @{
+                  signCommand = @{
+                    cmd  = "pwsh"
+                    args = @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $signerScript, "%1")
+                  }
+                }
+              }
+            }
+            $configArg = @()
+            if ($config.Count -gt 0) {
+              $overridePath = Join-Path $env:RUNNER_TEMP "tauri-ci-override.json"
+              [System.IO.File]::WriteAllText($overridePath, ($config | ConvertTo-Json -Depth 8 -Compress))
               $configArg = @("--config", $overridePath)
             }
             bunx tauri build ${{ inputs.build-args }} --bundles ${{ inputs.bundles }} @configArg
-            if ($LASTEXITCODE -ne 0) { throw "tauri build (bundle) failed with exit code $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
           } finally {
             Pop-Location
           }
           Get-ChildItem handy_core/src-tauri/target -Recurse -Include *.exe,*.msi,*.sig |
             Select-Object FullName, Length
 
-      # Post-build Authenticode signing via ssign — a plain-HTTPS client for
-      # Certum's SimplySign cloud API (no tray app, virtual smart card or
-      # signtool). The repo secret SIMPLY_SIGN_SECRET (a full otpauth:// URI) is
-      # passed as CERTUM_OTP; ssign derives the 6-digit TOTP itself.
-      - name: Sign installers with ssign (Windows)
-        if: ${{ inputs.sign-platform-binaries }}
-        shell: pwsh
-        env:
-          CERTUM_EMAIL: kevin.cheng198@gmail.com
-          CERTUM_OTP: ${{ secrets.SIMPLY_SIGN_SECRET }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrWhiteSpace($env:CERTUM_OTP)) {
-            throw "Secret SIMPLY_SIGN_SECRET is not set"
-          }
-          # ssign was downloaded into RUNNER_TEMP by the inner-binary signing
-          # step; reuse it. Fall back to a fresh download if it is missing.
-          $ssignDir = Join-Path $env:RUNNER_TEMP "ssign"
-          $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $ssign) {
-            $zip = Join-Path $env:RUNNER_TEMP "ssign.zip"
-            Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.8/ssign-windows-x86_64.zip" -OutFile $zip
-            Expand-Archive -Path $zip -DestinationPath $ssignDir -Force
-            $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" | Select-Object -First 1
-          }
-          if (-not $ssign) { throw "ssign.exe not found after download" }
-          $targetTriple = if ("${{ inputs.build-args }}" -match '--target[= ]+(\S+)') { $Matches[1] } else { "" }
-          $bundleRoot = if ($targetTriple) { Join-Path "handy_core/src-tauri/target" $targetTriple } else { "handy_core/src-tauri/target" }
-          $bundleBase = Join-Path $bundleRoot "release/bundle"
-          $installers = Get-ChildItem (Join-Path $bundleBase 'nsis') -Filter '*.exe' -ErrorAction SilentlyContinue
-          if (-not $installers) { throw "No NSIS installer found under $bundleBase to sign" }
-          foreach ($pkg in $installers) {
-            Write-Host "Signing $($pkg.FullName) with ssign"
-            & $ssign.FullName $pkg.FullName
-            if ($LASTEXITCODE -ne 0) { throw "ssign failed for $($pkg.Name) (exit code $LASTEXITCODE)" }
-          }
-
-      # Post-build proof that Certum signing actually landed on the artifacts:
-      # both the installed app binary and every NSIS installer must
+      # Post-build proof that the bundler's signCommand actually landed on the
+      # artifacts: both the installed app binary and every NSIS installer must
       # carry a valid Authenticode signature.
       - name: Verify Authenticode signatures (Windows)
         if: ${{ inputs.sign-platform-binaries }}
@@ -377,10 +329,11 @@ jobs:
           if (-not $installers) { throw "No NSIS installer found under $bundleBase to verify" }
           foreach ($pkg in $installers) { Assert-Signed $pkg.FullName }
 
-      # All Windows release uploads live here. Since ssign rewrites every
-      # installer, the bundle-time minisign .sig is invalid by now: regenerate
-      # it for the signed bytes, merge this platform's entry into the release's
-      # latest.json (never drop other platform entries), then upload.
+      # All Windows release uploads live here. Since the bundler's signCommand
+      # rewrites each installer, the minisign .sig it wrote can no longer match
+      # the final bytes: regenerate it from the signed installer, merge this
+      # platform's entry into the release's latest.json (never drop other
+      # platform entries), then upload.
       - name: Upload signed release assets (Windows)
         if: ${{ inputs.release-tag != '' }}
         shell: bash
