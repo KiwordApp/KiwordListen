@@ -225,6 +225,10 @@ jobs:
       # SIMPLY_SIGN_SECRET is a full otpauth:// URI; ssign derives the 6-digit
       # TOTP itself. Its path is exported so the bundler's signCommand can reuse
       # this binary instead of downloading it again.
+      # Pin >= 0.1.11: the bundler keeps the app binary open while it runs the
+      # sign command, so ssign must overwrite it in place when Windows refuses
+      # the atomic replace (Le-Syl21/ssign#21); older versions fail with
+      # "Access is denied" on that first (main-binary) signed file.
       - name: Download ssign (Windows)
         if: ${{ inputs.sign-platform-binaries }}
         shell: pwsh
@@ -240,7 +244,7 @@ jobs:
           $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $ssign) {
             $zip = Join-Path $env:RUNNER_TEMP "ssign.zip"
-            Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.8/ssign-windows-x86_64.zip" -OutFile $zip
+            Invoke-WebRequest -Uri "https://github.com/Le-Syl21/ssign/releases/download/v0.1.12/ssign-windows-x86_64.zip" -OutFile $zip
             Expand-Archive -Path $zip -DestinationPath $ssignDir -Force
             $ssign = Get-ChildItem $ssignDir -Recurse -Filter "ssign.exe" | Select-Object -First 1
           }
@@ -288,7 +292,7 @@ jobs:
               [System.IO.File]::WriteAllText($overridePath, ($config | ConvertTo-Json -Depth 8 -Compress))
               $configArg = @("--config", $overridePath)
             }
-            bunx tauri build ${{ inputs.build-args }} --bundles ${{ inputs.bundles }} @configArg
+            bunx tauri build --verbose ${{ inputs.build-args }} --bundles ${{ inputs.bundles }} @configArg
             if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
           } finally {
             Pop-Location
