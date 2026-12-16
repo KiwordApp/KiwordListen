@@ -301,8 +301,9 @@ jobs:
             Select-Object FullName, Length
 
       # Post-build proof that the bundler's signCommand actually landed on the
-      # artifacts: both the installed app binary and every NSIS installer must
-      # carry a valid Authenticode signature.
+      # artifacts: the app binary packed into the installer (snapshotted by the
+      # sign command while it was signed) and every NSIS installer must carry a
+      # valid Authenticode signature.
       - name: Verify Authenticode signatures (Windows)
         if: ${{ inputs.sign-platform-binaries }}
         shell: pwsh
@@ -324,11 +325,18 @@ jobs:
             }
           }
 
-          # Inner app binary (what the user installs and runs).
-          $innerExe = Join-Path $bundleRoot "release/${{ steps.app-meta.outputs.binary }}.exe"
-          if (Test-Path $innerExe) { Assert-Signed $innerExe }
+          # App binary packed into the installer. The bundler signs it right
+          # after patching it and packs those bytes, but it then restores the
+          # unsigned backup over target/release/<binary>.exe (tauri-bundler
+          # bundle.rs), so that path is unsigned here by design. Verify the copy
+          # the sign command snapshotted instead.
+          $signedMain = Join-Path $env:RUNNER_TEMP "signed-main/${{ steps.app-meta.outputs.binary }}.exe"
+          if (-not (Test-Path $signedMain)) {
+            throw "Signed main binary snapshot not found at $signedMain (the sign command did not capture it)"
+          }
+          Assert-Signed $signedMain
 
-          # NSIS installers.
+          # NSIS installers (the shipped artifacts).
           $installers = Get-ChildItem (Join-Path $bundleBase 'nsis') -Filter '*.exe' -ErrorAction SilentlyContinue
           if (-not $installers) { throw "No NSIS installer found under $bundleBase to verify" }
           foreach ($pkg in $installers) { Assert-Signed $pkg.FullName }
