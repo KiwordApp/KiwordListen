@@ -793,6 +793,20 @@
       "during": "会中",
       "after": "会后",
       "across": "跨会议",
+      "group": {
+        "interview": {
+          "before": "面试前",
+          "during": "面试中",
+          "after": "面试后",
+          "across": "多轮面试"
+        },
+        "learning": {
+          "before": "学习前",
+          "during": "学习中",
+          "after": "复习",
+          "across": "跨资料"
+        }
+      },
       "prompt": "请使用 {{skill}} 完成其工作流，处理录音 ID {{id}}。按需调用 get_meeting_overview 和 get_transcript_segment。如果工具不可用，请告诉我。如果找不到该 ID，请让我回 Listen 核对。访问其他录音前须先征得我的同意。"
     },
     "capture": {

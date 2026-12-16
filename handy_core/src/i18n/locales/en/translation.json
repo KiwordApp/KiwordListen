@@ -796,6 +796,20 @@
       "during": "During the meeting",
       "after": "After the meeting",
       "across": "Across meetings",
+      "group": {
+        "interview": {
+          "before": "Before the interview",
+          "during": "During the interview",
+          "after": "After the interview",
+          "across": "Across interviews"
+        },
+        "learning": {
+          "before": "Before studying",
+          "during": "While studying",
+          "after": "Review",
+          "across": "Across materials"
+        }
+      },
       "prompt": "Use {{skill}} to carry out its workflow for recording ID {{id}}. Use get_meeting_overview and get_transcript_segment as needed. If tools are unavailable, tell me. If the ID cannot be found, ask me to check it in Listen. Ask for permission before accessing other recordings."
     },
     "capture": {

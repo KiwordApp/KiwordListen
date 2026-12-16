@@ -18,6 +18,7 @@ use tauri_specta::Event;
 
 use super::session::{SessionManager, SessionMode, SessionState};
 use crate::adapters::meeting_detection::DetectedMeeting;
+use crate::settings::{self, OverlayPosition};
 
 /// Window label for the Listen status overlay.
 const STATUS_OVERLAY_LABEL: &str = "listen_status_overlay";
@@ -164,7 +165,7 @@ pub fn set_session_state(app_handle: &AppHandle, state: SessionState, mode: Opti
             if current_form() == OverlayForm::Prompt {
                 set_form(OverlayForm::Pill);
             }
-            let _ = reposition_bottom_center(&window);
+            let _ = reposition_status_overlay(&window);
             if overlay_visible {
                 let _ = window.show();
             } else {
@@ -175,7 +176,7 @@ pub fn set_session_state(app_handle: &AppHandle, state: SessionState, mode: Opti
             // BEFORE hiding, so the next session opens collapsed (design D1).
             let (width, height) = reset_to_pill();
             let _ = window.set_size(tauri::LogicalSize::new(width, height));
-            let _ = reposition_bottom_center(&window);
+            let _ = reposition_status_overlay(&window);
             let _ = window.hide();
         }
     }
@@ -205,7 +206,7 @@ pub async fn set_listen_status_overlay_visible(app_handle: AppHandle, visible: b
             if window.is_minimized()? {
                 window.unminimize()?;
             }
-            reposition_bottom_center(&window)?;
+            reposition_status_overlay(&window)?;
             window.show()
         })()
     } else {
@@ -238,38 +239,59 @@ pub fn set_listen_status_overlay_expanded(app_handle: AppHandle, expanded: bool)
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
         let (width, height) = dimensions(current_form());
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        let _ = reposition_bottom_center(&window);
+        let _ = reposition_status_overlay(&window);
     }
 }
 
 /// Compute the native rectangle entirely in the target monitor's physical
 /// coordinates. The work area already excludes taskbars and docked panels.
-fn overlay_rect(origin: (i32, i32), area: (u32, u32), scale: f64, form: OverlayForm)
-    -> (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)
-{
+/// The Top/Bottom edge follows the shared `overlay_position` setting so the
+/// status overlay matches the recording overlay's placement (FR-7).
+fn overlay_rect(
+    origin: (i32, i32),
+    area: (u32, u32),
+    scale: f64,
+    form: OverlayForm,
+    position: OverlayPosition,
+) -> (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>) {
     let (w, h) = dimensions(form);
     let width = ((w * scale).round() as u32).min(area.0);
     let height = ((h * scale).round() as u32).min(area.1);
     let gap = (WORK_AREA_GAP * scale).round() as u32;
     let x = origin.0 + ((area.0 - width) / 2) as i32;
-    let y = origin.1 + (area.1 - height).saturating_sub(gap) as i32;
+    let y = match position {
+        OverlayPosition::Top => origin.1 + gap as i32,
+        OverlayPosition::Bottom => origin.1 + (area.1 - height).saturating_sub(gap) as i32,
+    };
     (tauri::PhysicalPosition::new(x, y), tauri::PhysicalSize::new(width, height))
 }
 
-fn reposition_bottom_center(window: &WebviewWindow) -> tauri::Result<()> {
+/// Position the overlay along the configured edge (top/bottom) of the monitor
+/// the main window sits on, horizontally centered. Reads `overlay_position`
+/// so the overlay follows Settings > Advanced > Overlay position.
+fn reposition_status_overlay(window: &WebviewWindow) -> tauri::Result<()> {
     let monitor = window.app_handle().get_webview_window("main")
         .and_then(|main| main.current_monitor().ok().flatten())
         .or_else(|| window.primary_monitor().ok().flatten());
     if let Some(monitor) = monitor {
         let area = monitor.work_area();
-        let (position, size) = overlay_rect(
+        let position = settings::get_settings(window.app_handle()).overlay_position;
+        let (point, size) = overlay_rect(
             (area.position.x, area.position.y), (area.size.width, area.size.height),
-            monitor.scale_factor(), current_form(),
+            monitor.scale_factor(), current_form(), position,
         );
-        window.set_position(position)?;
+        window.set_position(point)?;
         window.set_size(size)?;
     }
     Ok(())
+}
+
+/// Reposition a visible status overlay after the Overlay position setting
+/// changes so it tracks the new Top/Bottom edge immediately.
+pub fn update_status_overlay_position(app_handle: &AppHandle) {
+    if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
+        let _ = reposition_status_overlay(&window);
+    }
 }
 
 /// Lay the overlay out for the Prompt form and make it visible. The card
@@ -280,7 +302,7 @@ fn show_prompt_form(app_handle: &AppHandle) {
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
         let (width, height) = dimensions(OverlayForm::Prompt);
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        let _ = reposition_bottom_center(&window);
+        let _ = reposition_status_overlay(&window);
         let _ = window.show();
     }
 }
@@ -316,7 +338,7 @@ pub fn hide_meeting_prompt(app_handle: &AppHandle) {
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
         let (width, height) = reset_to_pill();
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        let _ = reposition_bottom_center(&window);
+        let _ = reposition_status_overlay(&window);
         if !session_live {
             let _ = window.hide();
         }
@@ -336,12 +358,40 @@ mod tests {
     #[test]
     fn overlay_stays_above_taskbar_on_scaled_secondary_monitor() {
         for form in [OverlayForm::Pill, OverlayForm::Expanded, OverlayForm::Prompt] {
-            let (p, size) = overlay_rect((-1920, -120), (1920, 984), 1.5, form);
+            let (p, size) =
+                overlay_rect((-1920, -120), (1920, 984), 1.5, form, OverlayPosition::Bottom);
             assert_eq!(p.y + size.height as i32, -120 + 984 - 18);
             assert_eq!(2 * (p.x + 1920) + size.width as i32, 1920);
         }
-        let (p, size) = overlay_rect((48, 10), (400, 240), 2.0, OverlayForm::Expanded);
+        let (p, size) = overlay_rect(
+            (48, 10),
+            (400, 240),
+            2.0,
+            OverlayForm::Expanded,
+            OverlayPosition::Bottom,
+        );
         assert_eq!((p.x, p.y, size.width, size.height), (48, 10, 400, 240));
+    }
+
+    // The overlay honors the shared Overlay position setting: Top anchors to
+    // the top edge (centered horizontally), Bottom to the bottom edge.
+    #[test]
+    fn overlay_rect_follows_overlay_position_setting() {
+        let origin = (0, 0);
+        let area = (1920, 1080);
+
+        let (top, _) = overlay_rect(origin, area, 1.0, OverlayForm::Pill, OverlayPosition::Top);
+        assert_eq!(top.y, WORK_AREA_GAP as i32);
+
+        let (bottom, size) =
+            overlay_rect(origin, area, 1.0, OverlayForm::Pill, OverlayPosition::Bottom);
+        assert_eq!(
+            bottom.y + size.height as i32,
+            1080 - WORK_AREA_GAP as i32
+        );
+
+        // Both edges share the same horizontal centering.
+        assert_eq!(top.x, bottom.x);
     }
 
     // FR-6: expand -> terminal state -> new Recording must always start as
