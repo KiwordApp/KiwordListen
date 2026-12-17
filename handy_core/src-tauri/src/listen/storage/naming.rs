@@ -629,6 +629,23 @@ mod tests {
     }
 
     #[test]
+    fn a_uia_suggestion_does_not_overwrite_a_profile_binding() {
+        // A profile match outranks a UIA guess (D8): the cluster keeps the profile's
+        // person even though Alice's mic was open for the whole cluster.
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        let john = f.mgr.ensure_speaker("John Chen").unwrap();
+        f.mgr
+            .transaction(|tx| Cluster::bind(tx, f.meeting, "s0", john, "profile", None))
+            .unwrap();
+        assert!(!f.run(&[open("Alice", 0, 60)]));
+        let speaker = f.speaker("s0");
+        assert_eq!(speaker.speaker_id, Some(john));
+        assert_eq!(speaker.name_source.as_deref(), Some("profile"));
+        assert_eq!(speaker.display_name, "John Chen");
+    }
+
+    #[test]
     fn confirming_an_automatic_name_locks_it() {
         let f = fixture();
         f.talks("s0", 1, 0);

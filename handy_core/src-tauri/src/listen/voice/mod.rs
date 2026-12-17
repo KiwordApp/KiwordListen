@@ -6,4 +6,5 @@ pub mod embedding;
 pub mod fbank;
 pub mod identity;
 pub(crate) mod naming;
+pub(crate) mod profiles;
 pub(crate) mod window;
