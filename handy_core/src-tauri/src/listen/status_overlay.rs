@@ -28,9 +28,10 @@ const STATUS_OVERLAY_LABEL: &str = "listen_status_overlay";
 // compact Pill form, EXPANDED_* the transcript-panel form it grows into
 // (design D1), PROMPT_* the meeting prompt card form (task 3.1).
 //
-// 2026-09: bumped EXPANDED width/height so the expanded "all-list" panel
-// feels like a proper read surface (not a tiny peek) while the compact
-// pill stays a single-row status chrome.
+// The expanded panel spans the full work-area height (it pops upward from a
+// Bottom pill / downward from a Top pill), so EXPANDED_HEIGHT is only the
+// pre-monitor fallback — `overlay_rect` derives the real height from the
+// target monitor.
 const STATUS_WIDTH: f64 = 352.0;
 const STATUS_HEIGHT: f64 = 48.0;
 const EXPANDED_WIDTH: f64 = 500.0;
@@ -97,7 +98,8 @@ fn reset_to_pill() -> (f64, f64) {
     dimensions(OverlayForm::Pill)
 }
 
-/// Inset above the usable desktop edge, in logical pixels.
+/// Inset from the usable desktop edges (right edge plus the top/bottom edge
+/// the pill is anchored to), in logical pixels.
 const WORK_AREA_GAP: f64 = 12.0;
 
 /// Session state broadcast to the status overlay webview and the main
@@ -118,6 +120,9 @@ pub struct ListenSessionStateEvent {
     /// True when `mic_gated` came from meeting self-mute auto-suspension.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic_auto_suspended: Option<bool>,
+    /// Current Top/Bottom overlay edge. The webview lays the pill against
+    /// this edge and grows the expanded panel away from it.
+    pub overlay_position: OverlayPosition,
 }
 
 /// Creates the status overlay window, hidden by default.
@@ -156,7 +161,7 @@ pub fn create_status_overlay(app_handle: &AppHandle) {
 /// Push the session state: shows/hides the overlay window per the coarse
 /// state and broadcasts the event to every webview.
 pub fn set_session_state(app_handle: &AppHandle, state: SessionState, mode: Option<SessionMode>) {
-    let (overlay_visible, capture_source, mic_unavailable) = app_handle.state::<SessionManager>().overlay_details();
+    let (overlay_visible, _, _) = app_handle.state::<SessionManager>().overlay_details();
     let visible = !matches!(state, SessionState::Idle | SessionState::Done);
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
         if visible {
@@ -180,7 +185,18 @@ pub fn set_session_state(app_handle: &AppHandle, state: SessionState, mode: Opti
             let _ = window.hide();
         }
     }
-    let mic_gate = app_handle.state::<SessionManager>().mic_gate_state();
+    broadcast_session_state(app_handle, state, mode);
+}
+
+/// Broadcast the current session state without touching window visibility.
+/// Shares the event shape with `set_session_state`; the position-change path
+/// reuses it so a mid-session Top/Bottom switch re-lays out the webview.
+fn broadcast_session_state(app_handle: &AppHandle, state: SessionState, mode: Option<SessionMode>) {
+    let (overlay_visible, capture_source, mic_unavailable, mic_gate) = {
+        let manager = app_handle.state::<SessionManager>();
+        let (visible, source, unavailable) = manager.overlay_details();
+        (visible, source, unavailable, manager.mic_gate_state())
+    };
     let _ = ListenSessionStateEvent {
         overlay_visible,
         mic_unavailable,
@@ -189,6 +205,7 @@ pub fn set_session_state(app_handle: &AppHandle, state: SessionState, mode: Opti
         mode,
         mic_gated: mic_gate.map(|(gated, _)| gated),
         mic_auto_suspended: mic_gate.filter(|(gated, _)| *gated).map(|(_, auto)| auto),
+        overlay_position: settings::get_settings(app_handle).overlay_position,
     }
     .emit(app_handle);
 }
@@ -225,20 +242,21 @@ pub async fn set_listen_status_overlay_visible(app_handle: AppHandle, visible: b
 }
 
 /// Toggle the overlay between the compact Pill and the expanded transcript
-/// panel. The bottom edge stays anchored, so the window grows upward
-/// (design D2, FR-2/FR-8).
+/// panel. The pill's edge stays anchored and the panel grows away from it —
+/// upward when the pill sits at the Bottom edge, downward at the Top —
+/// spanning the full work-area height (design D2, FR-2/FR-8).
 #[tauri::command]
 #[specta::specta]
 pub fn set_listen_status_overlay_expanded(app_handle: AppHandle, expanded: bool) {
-    // Store the form first so the reposition below uses the new dimensions.
+    // Store the form first so the reposition below uses the new geometry.
     set_form(if expanded {
         OverlayForm::Expanded
     } else {
         OverlayForm::Pill
     });
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
-        let (width, height) = dimensions(current_form());
-        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+        // Single layout source: overlay_rect owns the size (including the
+        // full-height expanded panel), so no separate set_size here.
         let _ = reposition_status_overlay(&window);
     }
 }
@@ -246,7 +264,9 @@ pub fn set_listen_status_overlay_expanded(app_handle: AppHandle, expanded: bool)
 /// Compute the native rectangle entirely in the target monitor's physical
 /// coordinates. The work area already excludes taskbars and docked panels.
 /// The Top/Bottom edge follows the shared `overlay_position` setting so the
-/// status overlay matches the recording overlay's placement (FR-7).
+/// status overlay matches the recording overlay's placement (FR-7). The
+/// overlay is right-aligned (never centered over the content area) and the
+/// expanded panel spans the full work-area height.
 fn overlay_rect(
     origin: (i32, i32),
     area: (u32, u32),
@@ -255,20 +275,28 @@ fn overlay_rect(
     position: OverlayPosition,
 ) -> (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>) {
     let (w, h) = dimensions(form);
-    let width = ((w * scale).round() as u32).min(area.0);
-    let height = ((h * scale).round() as u32).min(area.1);
     let gap = (WORK_AREA_GAP * scale).round() as u32;
-    let x = origin.0 + ((area.0 - width) / 2) as i32;
+    let width = ((w * scale).round() as u32).min(area.0);
+    // The expanded transcript fills the work area (minus the edge gaps) so it
+    // reads as a full-height column; the compact forms keep their fixed
+    // logical height.
+    let height = match form {
+        OverlayForm::Expanded => area.1.saturating_sub(gap * 2),
+        _ => ((h * scale).round() as u32).min(area.1),
+    };
+    // Right-aligned: keep the overlay clear of the central content column
+    // where Meeting/Dictation UIs live. Both edges share the same right edge.
+    let x = origin.0 + area.0.saturating_sub(width + gap) as i32;
     let y = match position {
         OverlayPosition::Top => origin.1 + gap as i32,
-        OverlayPosition::Bottom => origin.1 + (area.1 - height).saturating_sub(gap) as i32,
+        OverlayPosition::Bottom => origin.1 + area.1.saturating_sub(height + gap) as i32,
     };
     (tauri::PhysicalPosition::new(x, y), tauri::PhysicalSize::new(width, height))
 }
 
 /// Position the overlay along the configured edge (top/bottom) of the monitor
-/// the main window sits on, horizontally centered. Reads `overlay_position`
-/// so the overlay follows Settings > Advanced > Overlay position.
+/// the main window sits on, right-aligned. Reads `overlay_position` so the
+/// overlay follows Settings > Advanced > Overlay position.
 fn reposition_status_overlay(window: &WebviewWindow) -> tauri::Result<()> {
     let monitor = window.app_handle().get_webview_window("main")
         .and_then(|main| main.current_monitor().ok().flatten())
@@ -287,11 +315,18 @@ fn reposition_status_overlay(window: &WebviewWindow) -> tauri::Result<()> {
 }
 
 /// Reposition a visible status overlay after the Overlay position setting
-/// changes so it tracks the new Top/Bottom edge immediately.
+/// changes so it tracks the new Top/Bottom edge immediately, then re-broadcast
+/// the session state so the webview re-lays out (pill edge + panel growth
+/// direction) for the new edge.
 pub fn update_status_overlay_position(app_handle: &AppHandle) {
     if let Some(window) = app_handle.get_webview_window(STATUS_OVERLAY_LABEL) {
         let _ = reposition_status_overlay(&window);
     }
+    let (state, mode) = {
+        let manager = app_handle.state::<SessionManager>();
+        (manager.state(), manager.mode())
+    };
+    broadcast_session_state(app_handle, state, mode);
 }
 
 /// Lay the overlay out for the Prompt form and make it visible. The card
@@ -355,14 +390,36 @@ mod tests {
     // race each other's set_form calls and fail non-deterministically.
     static FORM_LOCK: Mutex<()> = Mutex::new(());
 
+    // The overlay is right-aligned (clear of the central content column) and
+    // its bottom edge clears the taskbar on a scaled secondary monitor placed
+    // to the left of the primary (negative origin).
     #[test]
-    fn overlay_stays_above_taskbar_on_scaled_secondary_monitor() {
+    fn overlay_is_right_aligned_and_clears_taskbar_on_scaled_secondary_monitor() {
+        let origin = (-1920, -120);
+        let area = (1920, 984);
+        let scale = 1.5;
+        let gap = (WORK_AREA_GAP * scale) as i32; // 18 logical -> physical
         for form in [OverlayForm::Pill, OverlayForm::Expanded, OverlayForm::Prompt] {
-            let (p, size) =
-                overlay_rect((-1920, -120), (1920, 984), 1.5, form, OverlayPosition::Bottom);
-            assert_eq!(p.y + size.height as i32, -120 + 984 - 18);
-            assert_eq!(2 * (p.x + 1920) + size.width as i32, 1920);
+            let (p, size) = overlay_rect(origin, area, scale, form, OverlayPosition::Bottom);
+            // Right edge clears the work area's right edge by the gap.
+            assert_eq!(p.x + size.width as i32, origin.0 + area.0 as i32 - gap);
+            // Bottom edge sits the gap above the work area's bottom edge.
+            assert_eq!(p.y + size.height as i32, origin.1 + area.1 as i32 - gap);
         }
+        // The expanded panel spans the full work-area height (minus both gaps).
+        let (_, expanded) =
+            overlay_rect(origin, area, scale, OverlayForm::Expanded, OverlayPosition::Bottom);
+        assert_eq!(expanded.height, area.1 - (gap as u32) * 2);
+        // The compact forms keep their logical height and never fill it.
+        let (_, pill) =
+            overlay_rect(origin, area, scale, OverlayForm::Pill, OverlayPosition::Bottom);
+        assert_eq!(pill.height, (STATUS_HEIGHT * scale).round() as u32);
+    }
+
+    // A work area narrower than the requested width clamps the overlay to fit
+    // (still right-aligned with the edge gap).
+    #[test]
+    fn overlay_clamps_to_a_narrow_work_area() {
         let (p, size) = overlay_rect(
             (48, 10),
             (400, 240),
@@ -370,11 +427,15 @@ mod tests {
             OverlayForm::Expanded,
             OverlayPosition::Bottom,
         );
-        assert_eq!((p.x, p.y, size.width, size.height), (48, 10, 400, 240));
+        assert_eq!(size.width, 400);
+        assert_eq!(size.height, 240 - 24 * 2); // area height - 2 * gap
+        // Too narrow for the edge gap: the overlay pins to the area's left
+        // edge and spans its full width instead of overflowing.
+        assert_eq!(p.x + size.width as i32, 48 + 400);
     }
 
     // The overlay honors the shared Overlay position setting: Top anchors to
-    // the top edge (centered horizontally), Bottom to the bottom edge.
+    // the top edge, Bottom to the bottom edge; both are right-aligned.
     #[test]
     fn overlay_rect_follows_overlay_position_setting() {
         let origin = (0, 0);
@@ -390,8 +451,9 @@ mod tests {
             1080 - WORK_AREA_GAP as i32
         );
 
-        // Both edges share the same horizontal centering.
+        // Both edges share the same right-aligned x.
         assert_eq!(top.x, bottom.x);
+        assert_eq!(top.x + size.width as i32, 1920 - WORK_AREA_GAP as i32);
     }
 
     // FR-6: expand -> terminal state -> new Recording must always start as

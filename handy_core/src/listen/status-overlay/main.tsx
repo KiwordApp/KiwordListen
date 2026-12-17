@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { CaptureProcess } from "@/bindings";
 import { captureSourceLabel } from "@listen/ui/utils/captureSource";
 import { CaptureAppIcon } from "@listen/ui/components/CaptureAppIcon";
-import { AppWindow, Mic, MicOff, Plus, X } from "lucide-react";
+import { AppWindow, ArrowDown, Mic, MicOff, Plus, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import "@listen/ui/theme/variables.css";
@@ -28,7 +28,12 @@ interface ListenSessionStateEvent {
   mode?: SessionMode;
   mic_gated?: boolean | null;
   mic_auto_suspended?: boolean | null;
+  // Edge the native window is anchored to; drives the expanded panel's
+  // growth direction (Bottom pill pops the panel up, Top pops it down).
+  overlay_position?: OverlayPositionMirror;
 }
+
+type OverlayPositionMirror = "top" | "bottom";
 
 // Mirrors listen::session::ListenMicGateEvent (bindings.ts). Broadcast on
 // every mic-gate transition (meeting self-mute auto-suspension or manual
@@ -126,12 +131,50 @@ const setListenMicGate = (gated: boolean): Promise<void> =>
 // showMainWindowCommand wraps show_main_window). Used by the pill's
 // double-click escape hatch so a session can return to the full app UI;
 // hand-written for the same bundle-isolation reason as the mirrors above.
-const showMainWindow = (): Promise<void> =>
-  invoke("show_main_window_command");
+const showMainWindow = (): Promise<void> => invoke("show_main_window_command");
 
-// Transcript buffer cap shown in the expanded panel (FR-5); display-only,
-// the meeting record keeps every segment.
-const TRANSCRIPT_BUFFER_LIMIT = 50;
+// One page of stored segments immediately older than `beforeStartMs`, oldest
+// first (bindings.ts getListenTranscriptPage). Drives the expanded panel's
+// scroll-back history; hand-written for the same bundle-isolation reason as
+// the mirrors above.
+const getListenTranscriptPage = (
+  meetingId: number,
+  beforeStartMs: number,
+  limit: number,
+): Promise<ListenTranscriptEventMirror[]> =>
+  invoke("get_listen_transcript_page", { meetingId, beforeStartMs, limit });
+
+// Transcript buffer cap shown in the expanded panel (FR-5). The expanded
+// panel now spans the full work-area height, so a small cap left almost
+// nothing to scroll back to; keep the whole session's lines (roomy enough
+// for a long meeting) so the reader can scroll back to the first line. Still
+// bounded as a memory guard. Display-only: the meeting record keeps every
+// segment.
+const TRANSCRIPT_BUFFER_LIMIT = 1000;
+
+// Memoized transcript row: the panel can hold the whole session's lines, and
+// a row only changes when its own text/speaker/tentative state does, so skip
+// re-rendering the untouched majority on each streaming update or scroll.
+const TranscriptRow = React.memo(TranscriptLine);
+
+// Stable row identity shared by the renderer and the history dedupe: stored
+// segments are unique per (meeting, start, speaker); live captions add
+// start_ms because line_id restarts each streaming run. No array index, so
+// trimming or prepending the buffer never re-keys (and remounts) untouched
+// rows.
+const lineKey = (
+  line: StreamCaptionEventMirror | ListenTranscriptEventMirror,
+): string =>
+  "meeting_id" in line
+    ? `${line.meeting_id}-${line.start_ms}-${line.speaker ?? ""}`
+    : `cap-${line.line_id}-${line.start_ms}`;
+
+// One scroll-back page: enough rows to fill a couple of screens without a
+// visible hitch, and small enough that the query stays cheap.
+const HISTORY_PAGE_SIZE = 200;
+
+// Scroll offset (px) counted as "reached the top", which pulls an older page.
+const HISTORY_LOAD_THRESHOLD_PX = 48;
 
 // Short delay used to disambiguate the pill's single click (toggle the
 // transcript panel) from a double click (open the main window). Kept below
@@ -208,8 +251,20 @@ const StatusOverlay: React.FC = () => {
   } | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const [expanded, setExpanded] = useState(false);
+  // Which screen edge the native window sits on; the panel grows away from
+  // it. Kept in sync with the Rust side via the session-state event.
+  const [overlayPosition, setOverlayPosition] =
+    useState<OverlayPositionMirror>("bottom");
+  // True while the reader is scrolled up (not pinned to the bottom) and fresh
+  // content is arriving, so the transcript shows a "jump to latest" affordance
+  // instead of yanking the view back down (Doubao-style).
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [segments, setSegments] = useState<ListenTranscriptEventMirror[]>([]);
   const [captions, setCaptions] = useState<StreamCaptionEventMirror[]>([]);
+  // Older segments pulled from the meeting record as the reader scrolls to
+  // the top, so the expanded panel can walk back past the live buffer without
+  // bound (FR-5 lazy history). Display-only; the record keeps every segment.
+  const [history, setHistory] = useState<ListenTranscriptEventMirror[]>([]);
   // The live stream lost its audio feed (e.g. a headset disconnected): the
   // pill turns amber and says so until audio resumes.
   const [audioStalled, setAudioStalled] = useState(false);
@@ -228,6 +283,13 @@ const StatusOverlay: React.FC = () => {
   const stateRef = useRef<SessionState>("idle");
   const listRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
+  // Meeting backing the live session: only the transcript events carry it, so
+  // it doubles as the cursor id for scroll-back pages.
+  const meetingIdRef = useRef<number | null>(null);
+  // Reached the start of the meeting record: stop asking for older pages.
+  const historyExhaustedRef = useRef(false);
+  // A page request is in flight; block parallel loads from scroll bursts.
+  const loadingOlderRef = useRef(false);
   // Pending single-click toggle, held briefly so a double-click can cancel
   // it and open the main window instead (see the handlers below).
   const pillClickTimer = useRef<number | null>(null);
@@ -248,8 +310,12 @@ const StatusOverlay: React.FC = () => {
       setExpanded(false);
       setSegments([]);
       setCaptions([]);
+      setHistory([]);
       pinnedRef.current = true;
+      setShowJumpToLatest(false);
       activeSpeakerRef.current = null;
+      meetingIdRef.current = null;
+      historyExhaustedRef.current = false;
       setMeetingPrompt(null);
     } else {
       // Session wins: any live session retires a visible meeting card
@@ -258,6 +324,9 @@ const StatusOverlay: React.FC = () => {
     }
     setMicUnavailable(Boolean(payload.mic_unavailable));
     setSource(payload.capture_source ?? null);
+    // Track the anchored edge so an Overlay-position change re-lays out the
+    // expanded panel without a reload.
+    if (payload.overlay_position) setOverlayPosition(payload.overlay_position);
     if (payload.state !== "done" && payload.state !== "idle" && payload.mode) {
       setMode(payload.mode);
     }
@@ -319,6 +388,17 @@ const StatusOverlay: React.FC = () => {
           current === "listen.meeting.transcriptErrorTitle" ? null : current,
         );
         const segment = event.payload;
+        // A changed meeting_id means a new session: start fresh buffers,
+        // including the scroll-back history (FR-6 session boundary without
+        // an Idle/Done in between).
+        if (
+          meetingIdRef.current != null &&
+          meetingIdRef.current !== segment.meeting_id
+        ) {
+          setHistory([]);
+          historyExhaustedRef.current = false;
+        }
+        meetingIdRef.current = segment.meeting_id;
         setSegments((prev) => {
           // A changed meeting_id means a new session: start a fresh buffer
           // (FR-6 session boundary without an Idle/Done in between).
@@ -445,11 +525,88 @@ const StatusOverlay: React.FC = () => {
     el.scrollTop = el.scrollHeight;
   }, [segments, captions, expanded]);
 
-  // Re-pin when within ~a line of the bottom; unpin otherwise (FR-4).
+  // Live tail: prefer streaming captions (low latency) when they exist, else
+  // fall back to the historical per-segment events.
+  const liveLines: (StreamCaptionEventMirror | ListenTranscriptEventMirror)[] =
+    captions.length > 0 ? captions : segments;
+  // Loaded history (oldest first) prepended to the live tail. Pages are always
+  // fetched strictly older than the oldest loaded line, so this is normally a
+  // plain concat; the dedupe only guards the page boundary.
+  const displayLines: (
+    StreamCaptionEventMirror | ListenTranscriptEventMirror
+  )[] = (() => {
+    if (history.length === 0) return liveLines;
+    const seen = new Set<string>();
+    const merged: typeof liveLines = [];
+    for (const line of [...history, ...liveLines]) {
+      const key = lineKey(line);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(line);
+    }
+    return merged;
+  })();
+
+  // Pull one older page when the reader reaches the top. The prepend is
+  // scroll-anchored so the line under the viewport stays put (FR-5).
+  const loadOlder = async () => {
+    const el = listRef.current;
+    const meetingId = meetingIdRef.current;
+    if (!el || meetingId == null) return;
+    if (loadingOlderRef.current || historyExhaustedRef.current) return;
+    const cursor = displayLines[0]?.start_ms;
+    if (cursor == null) return;
+    loadingOlderRef.current = true;
+    const prevHeight = el.scrollHeight;
+    const prevTop = el.scrollTop;
+    try {
+      const page = await getListenTranscriptPage(
+        meetingId,
+        cursor,
+        HISTORY_PAGE_SIZE,
+      );
+      if (page.length < HISTORY_PAGE_SIZE) historyExhaustedRef.current = true;
+      if (page.length > 0) setHistory((prev) => [...page, ...prev]);
+    } catch {
+      // A failed page just leaves the loaded history in place; a later scroll
+      // can retry.
+    } finally {
+      loadingOlderRef.current = false;
+      // Absorb the height the prepend added so the viewport does not jump.
+      requestAnimationFrame(() => {
+        const node = listRef.current;
+        if (node) node.scrollTop = prevTop + (node.scrollHeight - prevHeight);
+      });
+    }
+  };
+
+  // Re-pin when within ~a line of the bottom; unpin otherwise (FR-4). The
+  // unpinned state surfaces the "jump to latest" button so new content never
+  // steals the reader's position.
   const handleScroll = () => {
     const el = listRef.current;
     if (!el) return;
-    pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+    const pinned = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+    pinnedRef.current = pinned;
+    setShowJumpToLatest(!pinned);
+    // At the top of the loaded history (and actually scrollable): pull an
+    // older page. The gate keeps a short panel from auto-loading its whole
+    // record while pinned at the bottom.
+    if (
+      el.scrollHeight > el.clientHeight &&
+      el.scrollTop <= HISTORY_LOAD_THRESHOLD_PX
+    ) {
+      void loadOlder();
+    }
+  };
+
+  // Return to the live edge: re-pin and scroll to the newest line.
+  const jumpToLatest = () => {
+    const el = listRef.current;
+    if (!el) return;
+    pinnedRef.current = true;
+    setShowJumpToLatest(false);
+    el.scrollTop = el.scrollHeight;
   };
 
   const toggleExpanded = () => {
@@ -579,64 +736,79 @@ const StatusOverlay: React.FC = () => {
   }
 
   return (
-    <div className="overlay-root" data-expanded={expanded}>
+    <div
+      className="overlay-root"
+      data-expanded={expanded}
+      data-position={overlayPosition}
+    >
       {expanded && (
-        <div
-          className="transcript-panel"
-          ref={listRef}
-          onScroll={handleScroll}
-          aria-live="polite"
-          aria-label={t("listen.statusOverlay.expandTranscript")}
-        >
-          {(() => {
-            // Prefer streaming captions (low-latency) when they exist; else
-            // fall back to the historical per-segment events.
-            const lines = captions.length > 0 ? captions : segments;
-            if (lines.length === 0) {
-              return (
-                <div className="transcript-empty">
-                  {t("listen.statusOverlay.transcriptEmpty")}
-                </div>
-              );
-            }
-            // A final caption shows the name of the persisted row that
-            // covers it, not its live stamp.
-            const nameOf = (
-              l: StreamCaptionEventMirror | ListenTranscriptEventMirror,
-            ) =>
-              "line_id" in l && l.is_final
-                ? (persistedSpeaker(segments, l.start_ms) ?? l.speaker)
-                : (l.speaker ?? "");
-            return lines.map((line, index) => {
-              const prev = lines[index - 1];
-              const speaker = nameOf(line);
-              const currSp = speaker.trim();
-              const prevSp = prev ? nameOf(prev).trim() : "";
-              const isChange =
-                index === 0 ||
-                (currSp.length === 0 && prevSp.length === 0
-                  ? false
-                  : currSp !== prevSp);
-              const start = "start_ms" in line ? line.start_ms : 0;
-              const text = "text" in line ? line.text : "";
-              const isTentative = "is_final" in line ? !line.is_final : false;
-              const key =
-                "meeting_id" in line
-                  ? `${line.meeting_id}-${line.start_ms}-${index}`
-                  : `cap-${"line_id" in line ? line.line_id : 0}-${index}`;
-              return (
-                <TranscriptLine
-                  key={key}
-                  startMs={start}
-                  speaker={speaker}
-                  text={text}
-                  isSpeakerChange={isChange}
-                  isTentative={isTentative}
-                  animateIn={index === lines.length - 1}
-                />
-              );
-            });
-          })()}
+        <div className="transcript-wrap">
+          <div
+            className="transcript-panel"
+            ref={listRef}
+            onScroll={handleScroll}
+            aria-live="polite"
+            aria-label={t("listen.statusOverlay.expandTranscript")}
+          >
+            {(() => {
+              // Loaded scroll-back history prepended to the live tail
+              // (captions when present, else segments).
+              const lines = displayLines;
+              if (lines.length === 0) {
+                return (
+                  <div className="transcript-empty">
+                    {t("listen.statusOverlay.transcriptEmpty")}
+                  </div>
+                );
+              }
+              // A final caption shows the name of the persisted row that
+              // covers it, not its live stamp.
+              const nameOf = (
+                l: StreamCaptionEventMirror | ListenTranscriptEventMirror,
+              ) =>
+                "line_id" in l && l.is_final
+                  ? (persistedSpeaker(segments, l.start_ms) ?? l.speaker)
+                  : (l.speaker ?? "");
+              return lines.map((line, index) => {
+                const prev = lines[index - 1];
+                const speaker = nameOf(line);
+                const currSp = speaker.trim();
+                const prevSp = prev ? nameOf(prev).trim() : "";
+                const isChange =
+                  index === 0 ||
+                  (currSp.length === 0 && prevSp.length === 0
+                    ? false
+                    : currSp !== prevSp);
+                const start = "start_ms" in line ? line.start_ms : 0;
+                const text = "text" in line ? line.text : "";
+                const isTentative = "is_final" in line ? !line.is_final : false;
+                // Stable identity (no array index): trimming the head of the
+                // buffer must not re-key — and thus remount — every row.
+                const key = lineKey(line);
+                return (
+                  <TranscriptRow
+                    key={key}
+                    startMs={start}
+                    speaker={speaker}
+                    text={text}
+                    isSpeakerChange={isChange}
+                    isTentative={isTentative}
+                    animateIn={index === lines.length - 1}
+                  />
+                );
+              });
+            })()}
+          </div>
+          {showJumpToLatest && (
+            <button
+              type="button"
+              className="jump-latest"
+              onClick={jumpToLatest}
+            >
+              <ArrowDown size={14} aria-hidden="true" />
+              <span>{t("listen.statusOverlay.jumpToLatest")}</span>
+            </button>
+          )}
         </div>
       )}
       <div className="status-pill" onDoubleClick={handlePillDoubleClick}>

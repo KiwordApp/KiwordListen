@@ -848,6 +848,7 @@
       "expandTranscript": "展开转写",
       "collapseTranscript": "收起转写",
       "transcriptEmpty": "正在聆听…转写内容将显示在这里",
+      "jumpToLatest": "回到最新",
       "meetingDetected": "检测到会议",
       "startTranscription": "开始转写",
       "dismiss": "忽略",

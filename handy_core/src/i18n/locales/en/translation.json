@@ -851,6 +851,7 @@
       "expandTranscript": "Expand transcript",
       "collapseTranscript": "Collapse transcript",
       "transcriptEmpty": "Listening… transcript will appear here",
+      "jumpToLatest": "Jump to latest",
       "meetingDetected": "Meeting detected",
       "startTranscription": "Start transcription",
       "dismiss": "Dismiss",
