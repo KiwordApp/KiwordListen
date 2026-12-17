@@ -8,6 +8,7 @@ pub mod caption_lines;
 pub mod claude_connect;
 pub mod commands;
 pub mod contacts;
+pub mod import;
 pub(crate) mod line_split;
 pub mod loopback_silence;
 pub mod mixer;

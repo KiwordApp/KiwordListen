@@ -641,6 +641,43 @@ impl StorageManager {
         }))
     }
 
+    /// A page of stored segments strictly older than `before_start_ms`,
+    /// oldest first. The SQL walks newest-first so `LIMIT` keeps the rows
+    /// nearest the cursor, then the page is reversed into display order.
+    /// Powers the status overlay's scroll-back history (FR-5).
+    pub fn meeting_segments_before(
+        &self,
+        id: i64,
+        before_start_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<StoredSegment>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT seg.id, seg.speaker_name, seg.legacy_label, seg.start_ms, seg.end_ms,
+                    seg.text, seg.chapter_title, seg.is_overlapping
+             FROM resolved_listen_segments seg
+             WHERE seg.meeting_id = ?1 AND seg.start_ms < ?2
+             ORDER BY seg.start_ms DESC
+             LIMIT ?3",
+        )?;
+        let mut segments = stmt
+            .query_map(rusqlite::params![id, before_start_ms, limit], |row| {
+                Ok(StoredSegment {
+                    id: row.get(0)?,
+                    speaker_name: row.get(1)?,
+                    speaker_label: row.get(2)?,
+                    start_ms: row.get(3)?,
+                    end_ms: row.get(4)?,
+                    text: row.get(5)?,
+                    chapter_title: row.get(6)?,
+                    is_overlapping: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        segments.reverse();
+        Ok(segments)
+    }
+
     /// Set or clear the user scratchpad of a meeting (FR-5): the highest-
     /// weight semantic anchor typed live during the session. `None` clears
     /// it. Unknown meeting ids are an explicit error, never a silent no-op.
@@ -1708,6 +1745,41 @@ mod tests {
         assert_eq!(starts, vec![2000, 4000, 9000]);
         assert!(detail.segments.iter().all(|s| s.speaker_name.is_none()));
         assert_eq!(mgr.get_meeting(999).unwrap(), None);
+    }
+
+    /// Scroll-back paging for the status overlay (FR-5): a page holds the
+    /// rows nearest the cursor, strictly older than it, returned oldest first
+    /// so the frontend can prepend them in display order.
+    #[test]
+    fn meeting_segments_before_pages_back_from_a_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        for start in [1000, 2000, 3000, 4000, 5000] {
+            mgr.append_meeting_segment(id, &segment(&format!("line {start}"), start))
+                .unwrap();
+        }
+        // Another meeting must never leak into the page.
+        let other = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        mgr.append_meeting_segment(other, &segment("foreign", 3500))
+            .unwrap();
+
+        let starts = |rows: Vec<StoredSegment>| -> Vec<i64> {
+            rows.into_iter().map(|s| s.start_ms).collect()
+        };
+
+        // Everything strictly older than the cursor, in display order.
+        assert_eq!(
+            starts(mgr.meeting_segments_before(id, 4000, 10).unwrap()),
+            vec![1000, 2000, 3000]
+        );
+        // A limited page keeps the rows nearest the cursor, still oldest first.
+        assert_eq!(
+            starts(mgr.meeting_segments_before(id, 5000, 2).unwrap()),
+            vec![3000, 4000]
+        );
+        // Nothing older than the first row.
+        assert!(mgr.meeting_segments_before(id, 1000, 10).unwrap().is_empty());
     }
 
     #[test]

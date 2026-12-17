@@ -6,9 +6,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Loader2, Pause, Play, Square } from "lucide-react";
+import { FileAudio, Loader2, Pause, Play, Square } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import { captureSourceLabel } from "@listen/ui/utils/captureSource";
 import { commands, events } from "@/bindings";
 import type {
@@ -37,7 +38,7 @@ import type { RecordTabId } from "@listen/features/record/RecordTabs";
 // Actions mapping 1:1 onto the lifecycle commands; `pending` gates every
 // control so a double click cannot fire a second command while the first
 // is still in flight (each success releases the gate via a state event).
-type PendingAction = "start" | "pause" | "resume" | "stop" | "cancel";
+type PendingAction = "start" | "import" | "pause" | "resume" | "stop" | "cancel";
 
 interface MeetingModuleProps {
   /** Called once per completed session so ListenApp can route to History. */
@@ -484,6 +485,56 @@ export function MeetingModule({
     // Pending releases when the Recording event arrives.
   };
 
+  // Import a recorded audio file as an offline session (openspec:
+  // add-listen-audio-import): the backend decodes the WAV and drives it
+  // through the same pipeline a Meeting uses, so progress and the outcome
+  // arrive on the existing session-state event exactly like a live session.
+  const onImport = async () => {
+    if (busy) return;
+    setError(null);
+    setModelMissing(false);
+    // Gate the controls while the native picker is open too, so a second
+    // click cannot slip a start in behind the dialog.
+    setPending("import");
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: [
+        { name: t("listen.meeting.importFilter"), extensions: ["wav"] },
+      ],
+    });
+    if (typeof picked !== "string") {
+      setPending(null);
+      return;
+    }
+    // A session cannot transcribe without a downloaded model; probe up front
+    // so a missing model is surfaced as actionable guidance (same as onStart).
+    const models = await commands.getAvailableModels();
+    if (models.status === "ok" && !models.data.some((m) => m.is_downloaded)) {
+      setPending(null);
+      setModelMissing(true);
+      return;
+    }
+    const res = await commands.startListenImportSession(picked);
+    if (res.status === "error") {
+      setPending(null);
+      if (res.error.includes("no downloaded transcription model")) {
+        setModelMissing(true);
+      } else {
+        setError(`${t("listen.meeting.importError")} (${res.error})`);
+      }
+      return;
+    }
+    setTranscripts([]);
+    setCaptions([]);
+    setTranscriptError(null);
+    setLoopbackSilent(false);
+    setTab("transcript");
+    setMeetingId(null);
+    historyCutoffRef.current = 0;
+    // Pending releases when the Recording event arrives.
+  };
+
   const onPause = () =>
     void act("pause", "listen.meeting.pauseError", () =>
       commands.pauseListenSession(),
@@ -725,7 +776,9 @@ export function MeetingModule({
               </div>
             )}
             <div className="mt-6 flex items-center gap-2">
-              {state === "recording" ? (
+              {/* An import is not live capture, so pausing it is meaningless
+                  (and would strand the decoder); offer stop/discard only. */}
+              {activeMode === "import" ? null : state === "recording" ? (
                 <KiwordButton
                   variant="secondary"
                   onClick={onPause}
@@ -860,6 +913,23 @@ export function MeetingModule({
                   />
                 )}
                 {t("listen.capture.start")}
+              </KiwordButton>
+              <KiwordButton
+                variant="outline"
+                className="w-full"
+                onClick={() => void onImport()}
+                disabled={busy}
+                aria-busy={pending === "import"}
+              >
+                {pending === "import" ? (
+                  <Loader2
+                    className="h-4 w-4 animate-spin"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <FileAudio className="h-4 w-4" aria-hidden="true" />
+                )}
+                {t("listen.meeting.import")}
               </KiwordButton>
             </div>
           </KiwordCard>

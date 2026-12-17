@@ -728,6 +728,54 @@ mod tests {
         assert!(near.iter().all(|&s| s == 0.0));
     }
 
+    // Faster-than-realtime feeding must never lose a tap frame (the offline
+    // import case, task 2.3). The mixer applies backpressure on the tap
+    // channel, so even when the worker drains on its own thread slower than
+    // the feed produces, every frame still arrives and the worker's ring
+    // never develops a gap. The consumer asserts the frames form one
+    // contiguous run: a dropped frame would leave a jump in `start_sample`.
+    #[test]
+    fn tap_backpressure_never_drops_a_frame_under_fast_feeding() {
+        let (tx, rx) = sync_channel::<MixerTapFrame>(TAP_CHANNEL_FRAMES);
+        let mut mixer = TrackMixer::new();
+        mixer.set_tap(tx);
+        // Far-only epoch (no mic): a straight pass-through, so every fed
+        // 30 ms chunk advances the mixer and traces one tap frame.
+        let _ = mixer.track_ended(TrackId::Mic);
+
+        let consumer = std::thread::spawn(move || {
+            let mut frames: Vec<(u64, u64)> = Vec::new();
+            while let Ok(frame) = rx.recv() {
+                frames.push((frame.start_sample, frame.near.len() as u64));
+            }
+            frames
+        });
+
+        // 300 x 30 ms fed as fast as the loop runs (far faster than realtime).
+        let chunks: u64 = 300;
+        for ms in (0..chunks * 30).step_by(30) {
+            let _ = mixer.push(TrackId::Loopback, &marked(ms, 0.5));
+        }
+        let _ = mixer.flush();
+        drop(mixer); // closes the tap channel; the consumer then finishes
+
+        let frames = consumer.join().unwrap();
+        assert!(!frames.is_empty(), "the worker must receive the fed frames");
+        let covered: u64 = frames.iter().map(|(_, len)| *len).sum();
+        assert_eq!(
+            covered,
+            chunks * 480,
+            "every fed sample must reach the worker exactly once"
+        );
+        for pair in frames.windows(2) {
+            assert_eq!(
+                pair[0].0 + pair[0].1,
+                pair[1].0,
+                "tap frames must be contiguous; a dropped frame leaves a gap"
+            );
+        }
+    }
+
     // Pause/resume starts a fresh capture epoch: a new mixer taps a new
     // worker while the session clock (capture_start_ms) keeps running, so
     // the new epoch's coverage starts at the resume point, its VAD re-arms,

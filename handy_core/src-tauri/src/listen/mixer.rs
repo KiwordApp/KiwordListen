@@ -290,9 +290,16 @@ pub(crate) struct TrackMixer {
     pending_base: u64,
     /// Read-only tap for the speaker-attribution worker (`None` when the
     /// session runs without one): per-side raw samples keyed on the unified
-    /// timeline, handed over a bounded channel that never blocks mixing.
+    /// timeline, handed over a bounded channel with backpressure. Sends
+    /// block when the worker lags, so no frame is ever dropped and the
+    /// side-tap ring never develops a gap — which is what lets a
+    /// faster-than-realtime import keep its speaker labels. Live capture
+    /// never fills the channel (the worker runs well ahead of realtime), so
+    /// this only paces an offline feed.
     tap: Option<SyncSender<MixerTapFrame>>,
-    /// Tap frames dropped because the consumer fell behind.
+    /// Tap frames not delivered because the worker is gone (channel
+    /// disconnected: no side tap for this session kind, or a torn-down
+    /// epoch).
     tap_dropped: u64,
 }
 
@@ -440,8 +447,11 @@ impl TrackMixer {
         }
         // Speaker-attribution tap: a read-only copy of each side's raw
         // (pre-AGC) samples over the exact span just mixed, keyed on the
-        // unified timeline. `try_send` never blocks the mixing pump; a full
-        // channel only drops the frame and counts it.
+        // unified timeline. `send` applies backpressure: with a live worker
+        // it never blocks (the worker runs well ahead of realtime), and on a
+        // faster-than-realtime offline feed it paces mixing to the worker so
+        // no frame is dropped and the side-tap ring stays gap-free. A
+        // disconnected receiver (no worker) fails fast and is counted.
         if let Some(tap) = self.tap.as_ref() {
             let mut frame = MixerTapFrame {
                 start_sample: cursor,
@@ -460,7 +470,7 @@ impl TrackMixer {
                 let dst = if i == 0 { &mut frame.near } else { &mut frame.far };
                 dst[off..off + i1 - i0].copy_from_slice(&t.buf[i0..i1]);
             }
-            if tap.try_send(frame).is_err() {
+            if tap.send(frame).is_err() {
                 self.tap_dropped += 1;
             }
         }
@@ -504,7 +514,7 @@ impl TrackMixer {
     /// One-line diagnostics summary for the session's periodic mixer log:
     /// the output cursor plus each track's late drops, re-anchors, padded
     /// silence (stall grace timeouts in `advance`, capture gaps in `ingest`)
-    /// and dropped tap frames.
+    /// and tap frames left undelivered (no live side-tap worker).
     pub fn stats(&self) -> String {
         let [mic, lb] = &self.tracks;
         let secs = |samples: u64| samples as f64 / MIX_SAMPLE_RATE as f64;
