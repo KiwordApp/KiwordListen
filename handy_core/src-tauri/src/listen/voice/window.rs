@@ -134,6 +134,28 @@ impl WindowClusterer {
         self.closest(embedding).map(|(id, score)| (format!("s{id}"), score))
     }
 
+    /// The resolved cluster's voiceprint: the unit-normalized sum of its
+    /// windows' embeddings (design D9). `None` for an unknown key or a
+    /// degenerate cluster with no direction.
+    pub fn centroid(&self, key: &str) -> Option<Vec<f32>> {
+        let id = self.resolve_index(key)?;
+        let sum = &self.clusters[id].sum;
+        (sum.iter().map(|x| x * x).sum::<f32>() > 0.0).then(|| super::profiles::unit_normalized(sum))
+    }
+
+    /// Key and unit-normalized voiceprint of every surviving cluster, in key
+    /// order (design D9). Written once at stop so later meetings can match
+    /// these clusters; merged-away and directionless clusters are absent.
+    pub fn centroids(&self) -> Vec<(String, Vec<f32>)> {
+        self.clusters.iter().enumerate()
+            .filter(|(_, cluster)| cluster.merged_into.is_none())
+            .filter_map(|(id, cluster)| {
+                let squared: f32 = cluster.sum.iter().map(|x| x * x).sum();
+                (squared > 0.0).then(|| (format!("s{id}"), super::profiles::unit_normalized(&cluster.sum)))
+            })
+            .collect()
+    }
+
     pub fn alive_count(&self) -> usize {
         self.clusters.len() - self.merges
     }
@@ -433,6 +455,49 @@ mod tests {
         feed(&mut c, &[0.0, 0.0, 1.0], 3);
         feed(&mut c, &[0.0, -1.0, 0.0], 3);
         assert_eq!(c.clusters.len() - c.merges, 2);
+    }
+
+    #[test]
+    fn centroid_exposes_a_unit_voiceprint_close_to_its_windows() {
+        let mut c = WindowClusterer::new(8, WindowThresholds::default());
+        let a = [0.6, 0.8, 0.0];
+        feed(&mut c, &a, 3);
+        let centroid = c.centroid("s0").expect("a born cluster has a centroid");
+        assert!(cosine_similarity(&centroid, &a) >= c.thresholds.join);
+        let norm = centroid.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6, "centroid must be unit length");
+        assert!(c.centroid("s9").is_none(), "unknown keys have no centroid");
+    }
+
+    #[test]
+    fn surviving_clusters_persist_one_unit_voiceprint_each_and_drop_merged_keys() {
+        use crate::listen::storage::StorageManager;
+        use crate::listen::voice::profiles;
+
+        // Two online births at cosine 0.75 (above the merge threshold).
+        let thresholds = WindowThresholds { join: 0.85, ..WindowThresholds::default() };
+        let a = [1.0, 0.0, 0.0];
+        let b = [0.75, (1.0_f32 - 0.75 * 0.75).sqrt(), 0.0];
+        let mut c = WindowClusterer::new(8, thresholds);
+        feed(&mut c, &a, 3);
+        feed(&mut c, &b, 3);
+        c.merge_pass();
+        assert_eq!(c.merges, 1);
+
+        let centroids = c.centroids();
+        assert_eq!(centroids.len(), 1, "the merged-away key is gone");
+        assert_eq!(centroids[0].0, "s0");
+
+        // Round-trip through the real schema: one unit row per surviving cluster.
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = storage.create_active_meeting("meeting", "centroids", 0).unwrap();
+        profiles::save_meeting_centroids(&storage.conn(), meeting, &centroids).unwrap();
+        let stored = profiles::meeting_centroids(&storage.conn(), meeting).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].0, "s0");
+        let norm = stored[0].1.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6, "stored voiceprints are unit length");
     }
 
     #[test]

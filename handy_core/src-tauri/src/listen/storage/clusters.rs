@@ -1,9 +1,10 @@
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use specta::Type;
 
 use super::{naming, SegmentInput, StorageManager};
+use crate::listen::voice::profiles;
 
 #[derive(Debug, Serialize, Type)]
 pub struct MeetingSpeaker {
@@ -59,7 +60,8 @@ impl Cluster {
     ) -> Result<()> {
         conn.execute("UPDATE meeting_speakers SET speaker_id=?3, name_source=?4, bound_score=?5
             WHERE meeting_id=?1 AND cluster_key=?2", params![meeting, key, person, source, score])?;
-        sync_binding(conn, meeting, key)
+        sync_binding(conn, meeting, key)?;
+        enroll_binding(conn, meeting, key, person, source)
     }
 
     /// Take a cluster's person away. `lock` records that a user did it, so the
@@ -69,6 +71,19 @@ impl Cluster {
             name_source=?3 WHERE meeting_id=?1 AND cluster_key=?2",
             params![meeting, key, lock.then_some("manual")])?;
         sync_binding(conn, meeting, key)
+    }
+
+    /// The surviving cluster of `meeting` already bound to `person`, if any (D7).
+    pub(crate) fn bound_key(conn: &Connection, meeting: i64, person: i64) -> Result<Option<String>> {
+        Ok(conn
+            .query_row(
+                "SELECT cluster_key FROM meeting_speakers
+                 WHERE meeting_id = ?1 AND speaker_id = ?2 AND merged_into IS NULL
+                 ORDER BY display_index LIMIT 1",
+                params![meeting, person],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub(crate) fn write_segment(
@@ -115,6 +130,33 @@ impl StorageManager {
 
     pub(crate) fn meeting_speaker(&self, meeting: i64, key: &str) -> Result<MeetingSpeaker> {
         Cluster::lookup(&self.lock_conn(), meeting, key)
+    }
+
+    /// The meeting's far clusters still waiting for a name (design D4/D5):
+    /// unbound, not merged, and not locked by the user (`manual` with no person
+    /// means the user took the name away and the automatic passes leave it).
+    pub(crate) fn unnamed_far_clusters(&self, meeting: i64) -> Result<Vec<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT cluster_key FROM meeting_speakers
+             WHERE meeting_id = ?1 AND side = 'far' AND speaker_id IS NULL AND merged_into IS NULL
+               AND (name_source IS NULL OR name_source = 'uia')
+             ORDER BY display_index",
+        )?;
+        let keys = stmt.query_map([meeting], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
+    /// The person whose stored voice profile matches `centroid`, if exactly one
+    /// clears the gate by the required margin (design D4).
+    pub(crate) fn match_voice_profile(&self, centroid: &[f32]) -> Result<Option<i64>> {
+        profiles::match_profile(&self.lock_conn(), centroid)
+    }
+
+    /// Bind a cluster to the person its voiceprint matched, with the `profile`
+    /// name source (design D5); that outranks a later UIA guess.
+    pub(crate) fn bind_by_profile(&self, meeting: i64, key: &str, person: i64) -> Result<()> {
+        self.transaction(|tx| bind_or_merge(tx, meeting, key, person, "profile"))
     }
 
     /// Name a cluster after a person: an existing one when `name` is their name or alias,
@@ -203,11 +245,35 @@ impl StorageManager {
     }
 }
 
+/// Point a cluster at a person, folding it into an already-bound cluster of that
+/// same person when the meeting has one, so a voice never leaves two speakers
+/// (design D7). `retro` bindings never enroll, so this cannot recurse.
+fn bind_or_merge(conn: &Connection, meeting: i64, key: &str, person: i64, source: &str) -> Result<()> {
+    match Cluster::bound_key(conn, meeting, person)? {
+        Some(existing) if existing != key => merge_keys(conn, meeting, key, &existing),
+        _ => Cluster::bind(conn, meeting, key, person, source, None),
+    }
+}
+
 fn sync_binding(conn: &Connection, meeting: i64, key: &str) -> Result<()> {
     let c = Cluster::lookup(conn, meeting, key)?;
     let label = c.speaker_id.is_none().then_some(&c.display_name);
     conn.execute("UPDATE segments SET speaker_id=?3, speaker_label=?4
         WHERE meeting_id=?1 AND cluster_key=?2", params![meeting, key, c.speaker_id, label])?;
+    Ok(())
+}
+
+/// Teach the person's voice from a binding the user made or a profile matched
+/// (design D3). A live meeting has no stored voiceprint yet, so this is a
+/// no-op until the stop-time sweep enrolls it; roster guesses (`uia`) never
+/// enroll.
+fn enroll_binding(conn: &Connection, meeting: i64, key: &str, person: i64, source: &str) -> Result<()> {
+    if !matches!(source, "manual" | "profile") {
+        return Ok(());
+    }
+    if let Some(centroid) = profiles::stored_centroid(conn, meeting, key)? {
+        profiles::enroll(conn, person, &centroid)?;
+    }
     Ok(())
 }
 
@@ -231,4 +297,88 @@ fn merge_keys(conn: &Connection, meeting: i64, from: &str, into: &str) -> Result
         bound_score=NULL WHERE meeting_id=?1 AND (cluster_key=?2 OR merged_into=?2)", keys)?;
     conn.execute("UPDATE segments SET cluster_key=?3 WHERE meeting_id=?1 AND cluster_key=?2", keys)?;
     sync_binding(conn, meeting, &into.cluster_key)
+}
+
+/// Bind every unbound cluster, in any meeting, whose stored voiceprint matches a
+/// profile of the active model (design D6). Called whenever a profile is created
+/// or updated; clusters that already carry a person are left untouched. A `retro`
+/// binding never enrolls, so this cannot recurse back into the update that ran it.
+pub(crate) fn retro_bind(conn: &Connection) -> Result<()> {
+    let rows: Vec<(i64, String, Vec<u8>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT c.meeting_id, c.cluster_key, c.centroid
+             FROM meeting_speaker_centroids c
+             JOIN meeting_speakers ms ON ms.meeting_id = c.meeting_id AND ms.cluster_key = c.cluster_key
+             WHERE c.model_id = ?1 AND ms.speaker_id IS NULL AND ms.merged_into IS NULL
+               AND (ms.name_source IS NULL OR ms.name_source = 'uia')",
+        )?;
+        let rows = stmt
+            .query_map([profiles::PROFILE_MODEL_ID], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for (meeting, key, bytes) in rows {
+        if let Some(person) = profiles::match_profile(conn, &profiles::decode_centroid(&bytes))? {
+            bind_or_merge(conn, meeting, &key, person, "retro")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A late profile match to a person already bound in the meeting folds the
+    /// two clusters into one speaker and relabels the rows written under the
+    /// later key (design D7).
+    #[test]
+    fn a_profile_match_to_an_existing_person_merges_and_relabels() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = storage.create_active_meeting("meeting", "merge", 0).unwrap();
+        let john = storage.ensure_speaker("John Chen").unwrap();
+        storage
+            .transaction(|tx| {
+                Cluster::ensure(tx, meeting, "s0", 1)?;
+                Cluster::ensure(tx, meeting, "s1", 2)?;
+                Cluster::bind(tx, meeting, "s0", john, "manual", None)
+            })
+            .unwrap();
+
+        // A row already written under the later (still unnamed) key.
+        let later = Cluster::lookup(&storage.conn(), meeting, "s1").unwrap();
+        let input = SegmentInput {
+            speaker_id: None,
+            start_ms: 0,
+            end_ms: 1000,
+            text: "hello".into(),
+            chapter_title: None,
+            is_overlapping: false,
+        };
+        let id = storage
+            .transaction(|tx| Cluster::write_segment(tx, meeting, &input, Some(&later), None))
+            .unwrap();
+
+        // The voiceprint matches John, who already speaks as s0.
+        storage.bind_by_profile(meeting, "s1", john).unwrap();
+
+        let survivors = storage.list_meeting_speakers(meeting).unwrap();
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].cluster_key, "s0");
+        let redirected = storage.meeting_speaker(meeting, "s1").unwrap();
+        assert_eq!(
+            (redirected.cluster_key.as_str(), redirected.speaker_id),
+            ("s0", Some(john))
+        );
+        let (key, speaker): (Option<String>, Option<i64>) = storage
+            .conn()
+            .query_row("SELECT cluster_key, speaker_id FROM segments WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((key.as_deref(), speaker), (Some("s0"), Some(john)));
+    }
 }

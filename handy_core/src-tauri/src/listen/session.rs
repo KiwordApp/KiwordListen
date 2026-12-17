@@ -44,6 +44,7 @@ use super::voice::identity::{
     dominant_side, log_shadow_line, CampplusEmbedder, IdentityConfig, LineRequest, ProbeRequest,
     SpeakerIdentity, LINE_TIMEOUT,
 };
+use super::voice::profiles;
 use super::voice::window::{LINE_PRE_MARGIN_MS, LINE_POST_MARGIN_MS};
 
 mod auto_names;
@@ -79,11 +80,12 @@ const LIVE_LABEL_TICK: Duration = Duration::from_millis(250);
 /// How often the collector re-scores the unnamed voice clusters against the UIA mic state.
 const AUTO_NAME_TICK: Duration = Duration::from_secs(10);
 
-/// Live scoring starts once this much audio has been heard. With only one or two voices known,
-/// a shared room account looks like a unique name and would be bound just to be revoked when
-/// the next voice appears. Bindings are backfilled, so waiting costs nothing in the stored
-/// transcript, and the final pass at stop does not wait.
-const AUTO_NAME_WARMUP_MS: u64 = 180_000;
+/// How much audio the UIA-evidence auto-naming waits out before scoring starts. With only
+/// one or two voices known, a shared room account looks like a unique name and would be
+/// bound just to be revoked when the next voice appears; a short wait lets a few voices
+/// arrive first. Profile matching ignores this gate (D5), so a known voice is named from
+/// the first tick, and the final pass at stop does not wait either.
+const AUTO_NAME_WARMUP_MS: u64 = 30_000;
 
 /// Sustained non-speech that closes an open segment (natural turn-taking
 /// pause). Tuned down from 800 ms so caption latency stays below a few
@@ -1907,6 +1909,14 @@ fn spawn_collector(
                     continue;
                 }
                 _ = naming_tick.tick(), if on => {
+                    // Cross-meeting recognition runs from the first tick: a voice
+                    // that matches a stored profile is named without waiting for the
+                    // UIA warm-up (design D4/D5).
+                    if let Some(engine) = &identity {
+                        auto_names::bind_profile_matches(&storage, app.as_ref(), meeting_id, |key| {
+                            engine.cluster_centroid(Side::Far, key)
+                        });
+                    }
                     if newest_end_ms >= AUTO_NAME_WARMUP_MS {
                         let events = speaker_events.lock().await.clone();
                         auto_names::run(&storage, app.as_ref(), meeting_id, &events, newest_end_ms);
@@ -2111,6 +2121,24 @@ fn spawn_collector(
                 voice.finish(result.as_ref());
                 if voice.needs_retry() {
                     segments.lock().await.voice = Some(voice);
+                }
+                // Persist the meeting's voiceprints once, then teach every bound
+                // speaker's profile from them (D1/D3), so later meetings can
+                // match these clusters and retro-associate the recorded ones.
+                if let Some(diarization) = result.as_ref() {
+                    // Final naming pass (D4/D5): the last tick can be up to
+                    // AUTO_NAME_TICK old and the merge at stop can move a key, so
+                    // match the surviving clusters once more before persisting.
+                    auto_names::bind_profile_matches(&storage, app.as_ref(), meeting_id, |key| {
+                        diarization.centroid(Side::Far, key)
+                    });
+                    let centroids = diarization.centroids(Side::Far);
+                    if let Err(e) = storage.transaction(|tx| {
+                        profiles::save_meeting_centroids(tx, meeting_id, &centroids)?;
+                        profiles::enroll_meeting_bindings(tx, meeting_id)
+                    }) {
+                        log::warn!("persisting meeting voiceprints failed: {e:#}");
+                    }
                 }
             }
             if let Some(result) = result {
