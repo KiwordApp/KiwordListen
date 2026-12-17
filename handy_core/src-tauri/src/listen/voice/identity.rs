@@ -176,6 +176,18 @@ impl Diarization {
     pub(crate) fn side(&self, side: Side) -> &WindowClusterer {
         &self.clusters[side_index(side)]
     }
+
+    /// A resolved cluster's voiceprint on this side (design D9); the same key
+    /// the `meeting_speakers` rows use, redirecting through any merge.
+    pub(crate) fn centroid(&self, side: Side, key: &str) -> Option<Vec<f32>> {
+        self.side(side).centroid(key)
+    }
+
+    /// Every surviving cluster's key and voiceprint on this side (design D9),
+    /// written once at stop to persist the meeting's voiceprints.
+    pub(crate) fn centroids(&self, side: Side) -> Vec<(String, Vec<f32>)> {
+        self.side(side).centroids()
+    }
 }
 
 pub(crate) fn log_shadow_line(start: u64, end: u64, label: Option<&LineLabel>, uia: Option<&str>) {
@@ -437,6 +449,7 @@ enum LineLog {
 enum Job {
     Line { req: LineRequest, reply: SyncSender<LineLabel>, log: LineLog },
     Probe { req: ProbeRequest },
+    Centroid { side: Side, key: String, reply: SyncSender<Option<Vec<f32>>> },
     Finish,
 }
 
@@ -532,6 +545,11 @@ impl SpeakerIdentity {
                                 let label = core.probe_live(&req);
                                 live.lock().expect("live state poisoned")[i] = label;
                                 backlog.lock().expect("backlog poisoned").complete();
+                            }
+                            Job::Centroid { side, key, reply } => {
+                                // A read of the current clusterer; no backlog entry, so
+                                // it never counts as outstanding inference work.
+                                let _ = reply.send(core.diarization.centroid(side, &key));
                             }
                             Job::Finish => {
                                 core.finish();
@@ -671,6 +689,17 @@ impl SpeakerIdentity {
     /// Current debounced live label for a side (design D8), if any.
     pub(crate) fn live_label(&self, side: Side) -> Option<ProbeLabel> {
         self.live.lock().expect("live state poisoned")[side_index(side)].clone()
+    }
+
+    /// A resolved cluster's voiceprint on `side`, read from the worker thread
+    /// (design D5/D9). `None` when the worker is busy past the label timeout or
+    /// the cluster has no centroid yet.
+    pub(crate) fn cluster_centroid(&self, side: Side, key: &str) -> Option<Vec<f32>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(Job::Centroid { side, key: key.to_owned(), reply })
+            .ok()?;
+        rx.recv_timeout(LINE_TIMEOUT).ok().flatten()
     }
 
     /// Stop the worker (reclusters once) and wait for it to exit.

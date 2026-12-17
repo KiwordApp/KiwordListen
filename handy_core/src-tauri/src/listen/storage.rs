@@ -22,7 +22,7 @@ use tauri::AppHandle;
 mod clusters;
 mod naming;
 pub use clusters::MeetingSpeaker;
-pub(crate) use clusters::Cluster;
+pub(crate) use clusters::{retro_bind, Cluster};
 pub(crate) use naming::{MicSpanRow, RosterRow};
 pub use naming::SpeakerCandidate;
 
@@ -68,6 +68,21 @@ CREATE TABLE IF NOT EXISTS people (
     is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_people_self ON people(is_self) WHERE is_self = 1;
+
+-- voice_profiles: one voiceprint per person and embedding model, learned from
+-- the clusters they were named on. Keyed by person and model (not by capture
+-- side) so a mic-side enrollment matches a loopback cluster; `centroid` is the
+-- unit-normalized f32 little-endian vector, `sample_count` weights the running
+-- mean and caps at 50. Shared accounts (`kind = 'shared'`) have no single voice
+-- and are never enrolled. On-device only, never audio.
+CREATE TABLE IF NOT EXISTS voice_profiles (
+    person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    model_id TEXT NOT NULL,
+    centroid BLOB NOT NULL,
+    sample_count INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (person_id, model_id)
+);
 
 CREATE TABLE IF NOT EXISTS segments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,6 +130,20 @@ CREATE TABLE IF NOT EXISTS meeting_speakers (
     FOREIGN KEY (meeting_id, merged_into) REFERENCES meeting_speakers(meeting_id, cluster_key)
 );
 CREATE INDEX IF NOT EXISTS idx_meeting_speakers_person ON meeting_speakers(speaker_id);
+
+-- meeting_speaker_centroids: the persisted voiceprint of each in-meeting cluster,
+-- written once at stop for every cluster that has a centroid. A separate table
+-- (rather than columns on meeting_speakers) keeps the "one baseline, IF NOT
+-- EXISTS, no migration" convention: an existing listen.db picks it up untouched.
+CREATE TABLE IF NOT EXISTS meeting_speaker_centroids (
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    cluster_key TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    centroid BLOB NOT NULL,
+    PRIMARY KEY (meeting_id, cluster_key)
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_speaker_centroids_model
+    ON meeting_speaker_centroids(model_id);
 
 CREATE VIEW IF NOT EXISTS resolved_listen_segments AS
 SELECT s.id, s.meeting_id, s.start_ms, s.end_ms, s.text, s.chapter_title, s.is_overlapping,
@@ -1315,6 +1344,8 @@ mod tests {
             "meeting_participants",
             "segments",
             "segments_fts",
+            "voice_profiles",
+            "meeting_speaker_centroids",
         ] {
             let n: i64 = conn
                 .query_row(
