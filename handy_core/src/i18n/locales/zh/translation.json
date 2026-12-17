@@ -758,6 +758,8 @@
       "offline": "目录暂不可用",
       "clear": "清除搜索",
       "back": "返回",
+      "details": "详情",
+      "preview": "技能预览",
       "detect": "重新检测客户端",
       "unavailable": "请先安装客户端",
       "mcp": "请在 Agent 中验证 Kiword Listen 的 MCP 工具是否可用。",

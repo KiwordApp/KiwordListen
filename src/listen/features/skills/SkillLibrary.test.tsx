@@ -133,6 +133,7 @@ test("a history user can recover from offline refresh, install and copy a scoped
     expect(host.textContent).toContain("No matching skills");
     await click("Back");
     await click("Meeting recap");
+    await click("Details");
     await click("View prompt");
     expect(host.querySelector("pre")?.textContent).toBe("Summarize decisions.");
     await click("Copy prompt");
@@ -274,9 +275,13 @@ async function clickButton(host: Element, text: string) {
 
 async function openSkill(host: Element, name = "Skill A") {
   const row = Array.from(host.querySelectorAll<HTMLButtonElement>(".skill-row"))
-    .find((button) => button.querySelector("strong")?.textContent === name);
+    .find((button) =>
+      button.querySelector("strong")?.textContent?.startsWith(name),
+    );
   expect(row).toBeDefined();
   await act(async () => row!.click());
+  // The row opens a preview card; the full detail view is one step further.
+  await clickButton(host, "Details");
 }
 
 test("Claude Code installation is available when no clients are detected", async () => {

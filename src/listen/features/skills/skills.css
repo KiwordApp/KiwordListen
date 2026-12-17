@@ -137,6 +137,26 @@
 .skill-row-state:empty {
   display: none;
 }
+/* Installed pill sits next to the skill name so the state is obvious at a
+   glance; a plain status word in the row tail was too easy to miss. */
+.skill-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.skill-row-copy strong .skill-badge {
+  margin-inline-start: 8px;
+}
+.skill-badge-installed {
+  color: var(--kw-color-success);
+  background: color-mix(in srgb, var(--kw-color-success) 15%, transparent);
+}
 .skill-detail,
 .skill-editor {
   max-width: 800px;

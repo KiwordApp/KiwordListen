@@ -758,6 +758,8 @@
       "offline": "Catalog unavailable",
       "clear": "Clear search",
       "back": "Back",
+      "details": "Details",
+      "preview": "Skill preview",
       "detect": "Check clients again",
       "unavailable": "Install this client first",
       "mcp": "Verify the Kiword Listen MCP tools in your agent.",

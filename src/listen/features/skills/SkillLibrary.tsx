@@ -40,6 +40,7 @@ export function SkillLibrary({
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
   const [selected, setSelected] = useState("");
+  const [preview, setPreview] = useState("");
   const [target, setTarget] = useState<Agent>();
   const [confirmed, confirm] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -112,6 +113,32 @@ export function SkillLibrary({
         !!available(a),
     ) ?? [];
   const agent = target && agents.includes(target) ? target : agents[0];
+  // A skill counts as installed when either client holds an intact, managed
+  // copy. The catalog "intact" list only tracks Codex, so Claude Code
+  // registrations are checked separately.
+  const installedFor = (id: string) => {
+    const state = data?.registrations?.[id];
+    return (
+      !!data?.intact.includes(id) ||
+      !!state?.codexIntact ||
+      !!state?.claudeCodeIntact
+    );
+  };
+  // Preview card: a lightweight popover with a one-click install/update that
+  // targets the first available client, plus a link into the full detail view.
+  const previewSkill = preview
+    ? source.find((s) => s.id === preview)
+    : undefined;
+  const previewAgents = (previewSkill?.agents ?? []).filter(
+    (a): a is Agent =>
+      (a === "codex" || a === "claude" || a === "claude-code") &&
+      !!available(a),
+  );
+  const previewAgent = previewAgents.includes("codex")
+    ? "codex"
+    : previewAgents[0];
+  const previewInstalled = !!preview && installedFor(preview);
+  const previewUpdate = !!preview && !!data?.updates.includes(preview);
   const needsProbe = agent === "claude-code" && !!current?.mcp.length && !settings;
   useEffect(() => {
     if (!needsProbe || ccMcp !== undefined) return;
@@ -165,6 +192,13 @@ export function SkillLibrary({
       invoke("manage_listen_skill", { id: selected, action: op }),
     );
   }
+  // Quick install/update from the preview card targets the user's preferred
+  // available client without opening the full detail view.
+  function previewAction(op: string) {
+    return run(op, () =>
+      invoke("manage_listen_skill", { id: preview, action: op }),
+    );
+  }
   const historical = (s: Skill) =>
     s.group !== "during" &&
     s.mcp.some((m) =>
@@ -195,7 +229,7 @@ export function SkillLibrary({
       (!recording || (historical(s) && (all || recommended(s)))) &&
       (!filter ||
         (filter === "installed"
-          ? data?.intact.includes(s.id)
+          ? installedFor(s.id)
           : filter === "update"
             ? data?.updates.includes(s.id)
             : !!data?.records.claude_exports[s.id])) &&
@@ -603,12 +637,17 @@ export function SkillLibrary({
                     .map((s) => (
                       <button
                         key={s.id}
-                        onClick={() => select(s.id)}
+                        onClick={() => setPreview(s.id)}
                         className="skill-row"
                       >
                         <div className="skill-row-copy">
                           <strong className="text-sm">
                             {s.name}
+                            {installedFor(s.id) && (
+                              <span className="skill-badge skill-badge-installed">
+                                {label("installed")}
+                              </span>
+                            )}
                             {data?.updates.includes(s.id) && (
                               // Chat-list style dot: marks a skill with a newer
                               // catalog version so the user opens it to update.
@@ -628,7 +667,6 @@ export function SkillLibrary({
                           {s.agents.join(" · ")}
                         </span>
                         <span className="skill-row-state">
-                          {data?.intact.includes(s.id) && label("installed")}{" "}
                           {data?.records.claude_exports[s.id] &&
                             label("exported")}{" "}
                           {!listed.some((l) => l.id === s.id) &&
@@ -642,6 +680,73 @@ export function SkillLibrary({
             ),
           )}
         </>
+      )}
+      {/* Row click opens this lightweight preview: it shows what the skill
+          does and installs it in one click, while "Details" keeps the full
+          management view (client choice, MCP, exports, resets). */}
+      {previewSkill && (
+        <Modal
+          isOpen
+          label={label("preview")}
+          onClose={() => setPreview("")}
+          className="w-[30rem] max-w-[92vw] p-6"
+        >
+          <div className="space-y-2">
+            <h4 className="font-kw-display pr-6 text-lg font-semibold text-kw-text-primary">
+              {previewSkill.name}
+            </h4>
+            <p className="text-sm leading-relaxed text-kw-text-secondary">
+              {previewSkill.description}
+            </p>
+            <p className="text-xs text-kw-text-muted">
+              {previewSkill.version} · {previewSkill.agents.join(" · ")}
+            </p>
+            {previewInstalled && (
+              <span className="skill-badge skill-badge-installed">
+                {label("installed")}
+              </span>
+            )}
+          </div>
+          <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+            {btn(
+              "details",
+              () => {
+                select(preview);
+                setPreview("");
+              },
+              false,
+              "outline",
+            )}
+            {previewAgent && (
+              <KiwordButton
+                disabled={
+                  previewAgent !== "claude" && previewInstalled && !previewUpdate
+                }
+                onClick={() =>
+                  void previewAction(
+                    previewAgent === "codex"
+                      ? "install"
+                      : previewAgent === "claude-code"
+                        ? "install-claude-code"
+                        : "export",
+                  )
+                }
+              >
+                {label(
+                  previewAgent === "claude"
+                    ? "export"
+                    : previewInstalled
+                      ? previewUpdate
+                        ? "update"
+                        : "installed"
+                      : recording
+                        ? "installContinue"
+                        : "install",
+                )}
+              </KiwordButton>
+            )}
+          </div>
+        </Modal>
       )}
       {(busy || (!data?.cache && refreshing)) && (
         <p role="status">{label("working")}</p>
