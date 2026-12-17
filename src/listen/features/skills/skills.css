@@ -111,6 +111,16 @@
   font-size: 15px;
   font-weight: 620;
 }
+/* Chat-list style unread dot marking a skill with an available update. */
+.skill-update-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-inline-start: 8px;
+  border-radius: 50%;
+  background: var(--kw-color-primary-600);
+  vertical-align: middle;
+}
 .skill-row-copy p {
   margin-top: 3px;
   color: var(--kw-text-secondary);
@@ -126,6 +136,26 @@
 }
 .skill-row-state:empty {
   display: none;
+}
+/* Installed pill sits next to the skill name so the state is obvious at a
+   glance; a plain status word in the row tail was too easy to miss. */
+.skill-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.skill-row-copy strong .skill-badge {
+  margin-inline-start: 8px;
+}
+.skill-badge-installed {
+  color: var(--kw-color-success);
+  background: color-mix(in srgb, var(--kw-color-success) 15%, transparent);
 }
 .skill-detail,
 .skill-editor {
@@ -172,15 +202,24 @@
   font-size: 14px;
   font-weight: 600;
 }
+/* Skill detail inputs and the custom-skill editor reuse the catalog filter
+   control chrome (bg + border + radius) so they read as inputs instead of
+   blending into the page background. Radio buttons keep their native look. */
+.skill-detail :is(input:not([type="radio"]), textarea),
 .skill-editor :is(input, textarea) {
   margin-top: 6px;
   font-weight: 400;
   line-height: 1.65;
+  color-scheme: var(--kw-native-scheme);
   color: var(--kw-text-primary);
   background: var(--kw-bg-input);
+  border: 1px solid var(--kw-border-strong);
+  border-radius: 0.5rem;
+  padding: 0.55rem 0.75rem;
 }
+.skill-detail textarea,
 .skill-editor textarea {
-  min-height: clamp(220px, 40vh, 520px);
+  min-height: clamp(120px, 30vh, 520px);
 }
 @container (max-width:550px) {
   .skill-sync time {

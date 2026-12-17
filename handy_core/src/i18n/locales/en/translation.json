@@ -758,6 +758,8 @@
       "offline": "Catalog unavailable",
       "clear": "Clear search",
       "back": "Back",
+      "details": "Details",
+      "preview": "Skill preview",
       "detect": "Check clients again",
       "unavailable": "Install this client first",
       "mcp": "Verify the Kiword Listen MCP tools in your agent.",
@@ -796,6 +798,20 @@
       "during": "During the meeting",
       "after": "After the meeting",
       "across": "Across meetings",
+      "group": {
+        "interview": {
+          "before": "Before the interview",
+          "during": "During the interview",
+          "after": "After the interview",
+          "across": "Across interviews"
+        },
+        "learning": {
+          "before": "Before studying",
+          "during": "While studying",
+          "after": "Review",
+          "across": "Across materials"
+        }
+      },
       "prompt": "Use {{skill}} to carry out its workflow for recording ID {{id}}. Use get_meeting_overview and get_transcript_segment as needed. If tools are unavailable, tell me. If the ID cannot be found, ask me to check it in Listen. Ask for permission before accessing other recordings."
     },
     "capture": {
@@ -816,6 +832,7 @@
       "meeting": "Microphone + app audio",
       "lecture": "App audio only",
       "dictation": "Microphone only",
+      "import": "Imported audio file",
       "meetingHint": "Online meetings",
       "lectureHint": "Lectures and videos",
       "dictationHint": "In-person meetings or dictation",
@@ -832,9 +849,11 @@
       "modeMeeting": "Meeting",
       "modeLecture": "Lecture",
       "modeDictation": "Dictation",
+      "modeImport": "Imported",
       "expandTranscript": "Expand transcript",
       "collapseTranscript": "Collapse transcript",
       "transcriptEmpty": "Listening… transcript will appear here",
+      "jumpToLatest": "Jump to latest",
       "meetingDetected": "Meeting detected",
       "startTranscription": "Start transcription",
       "dismiss": "Dismiss",
@@ -898,6 +917,9 @@
       "finalizing": "Finishing up… your transcript is being saved.",
       "processLoadError": "Failed to list applications.",
       "startError": "Failed to start the session.",
+      "import": "Import audio file",
+      "importFilter": "WAV audio",
+      "importError": "Failed to import the audio file.",
       "modelMissingTitle": "No speech model installed",
       "modelMissingHint": "Download a model before starting a session.",
       "modelMissingAction": "Open model settings",

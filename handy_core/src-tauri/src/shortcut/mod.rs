@@ -667,6 +667,10 @@ pub fn change_overlay_position_setting(app: AppHandle, position: String) -> Resu
     // Update overlay position without recreating window
     crate::utils::update_overlay_position(&app);
 
+    // Keep the Listen status overlay on the same Top/Bottom edge while a
+    // session is live (it shares the recording overlay's position setting).
+    crate::listen::status_overlay::update_status_overlay_position(&app);
+
     Ok(())
 }
 

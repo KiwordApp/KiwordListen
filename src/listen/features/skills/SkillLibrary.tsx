@@ -6,6 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { KiwordButton } from "../../ui/components/KiwordButton";
 import { Modal } from "../../ui/components/Modal";
+import { cn } from "../../ui/utils/cn";
 import { McpSettingsModule } from "../mcp-settings/McpSettingsModule";
 
 import type { McpStatusSnapshot, Skill, SkillRecord } from "@/bindings";
@@ -21,6 +22,8 @@ import {
 type UpdateReport = { updated: string[]; failed: { id: string; message: string }[] };
 type ResetReport = { backups: string[] };
 type McpLabel = ReturnType<typeof claudeCodeMcpLabel>;
+// Trail mark for filter options whose group contains an available update.
+const UPDATE_MARKER = " ●";
 
 export function SkillLibrary({
   recording,
@@ -37,6 +40,7 @@ export function SkillLibrary({
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
   const [selected, setSelected] = useState("");
+  const [preview, setPreview] = useState("");
   const [target, setTarget] = useState<Agent>();
   const [confirmed, confirm] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -71,6 +75,11 @@ export function SkillLibrary({
     void warmSkillCatalog();
   }, []);
   const listed = data?.cache?.catalog.skills ?? [];
+  // A category is marked in the filter when any of its skills has an update.
+  const categoryHasUpdate = (category: string) =>
+    (data?.updates ?? []).some(
+      (id) => listed.find((s) => s.id === id)?.category === category,
+    );
   const customSkills = (data as (typeof data & { customSkills?: Array<{ id: string; description: string; body: string }> }))?.customSkills ?? [];
   const customEntries: Skill[] = customSkills.map((s) => ({
     id: s.id, name: `/${s.id}`, description: s.description, version: "local",
@@ -104,6 +113,32 @@ export function SkillLibrary({
         !!available(a),
     ) ?? [];
   const agent = target && agents.includes(target) ? target : agents[0];
+  // A skill counts as installed when either client holds an intact, managed
+  // copy. The catalog "intact" list only tracks Codex, so Claude Code
+  // registrations are checked separately.
+  const installedFor = (id: string) => {
+    const state = data?.registrations?.[id];
+    return (
+      !!data?.intact.includes(id) ||
+      !!state?.codexIntact ||
+      !!state?.claudeCodeIntact
+    );
+  };
+  // Preview card: a lightweight popover with a one-click install/update that
+  // targets the first available client, plus a link into the full detail view.
+  const previewSkill = preview
+    ? source.find((s) => s.id === preview)
+    : undefined;
+  const previewAgents = (previewSkill?.agents ?? []).filter(
+    (a): a is Agent =>
+      (a === "codex" || a === "claude" || a === "claude-code") &&
+      !!available(a),
+  );
+  const previewAgent = previewAgents.includes("codex")
+    ? "codex"
+    : previewAgents[0];
+  const previewInstalled = !!preview && installedFor(preview);
+  const previewUpdate = !!preview && !!data?.updates.includes(preview);
   const needsProbe = agent === "claude-code" && !!current?.mcp.length && !settings;
   useEffect(() => {
     if (!needsProbe || ccMcp !== undefined) return;
@@ -157,6 +192,13 @@ export function SkillLibrary({
       invoke("manage_listen_skill", { id: selected, action: op }),
     );
   }
+  // Quick install/update from the preview card targets the user's preferred
+  // available client without opening the full detail view.
+  function previewAction(op: string) {
+    return run(op, () =>
+      invoke("manage_listen_skill", { id: preview, action: op }),
+    );
+  }
   const historical = (s: Skill) =>
     s.group !== "during" &&
     s.mcp.some((m) =>
@@ -169,13 +211,25 @@ export function SkillLibrary({
     recording?.mode === "lecture"
       ? s.category === "learning"
       : s.category === "meeting" && s.group === "after";
+  // Lifecycle labels read naturally per scene: an interview shows "After the
+  // interview" and study shows "Review" instead of the meeting wording. A
+  // missing override falls back to the shared, scene-neutral label.
+  const groupHeading = (key: string) => {
+    const [scene, stage] = key.split("/");
+    const phase = t(`listen.skills.group.${scene}.${stage}`, {
+      defaultValue: t("listen.skills." + stage, { defaultValue: stage }),
+    });
+    return category
+      ? phase
+      : `${t("listen.skills." + scene, { defaultValue: scene })} · ${phase}`;
+  };
   const filtered = source.filter(
     (s) =>
       (!category || category === s.category) &&
       (!recording || (historical(s) && (all || recommended(s)))) &&
       (!filter ||
         (filter === "installed"
-          ? data?.intact.includes(s.id)
+          ? installedFor(s.id)
           : filter === "update"
             ? data?.updates.includes(s.id)
             : !!data?.records.claude_exports[s.id])) &&
@@ -196,10 +250,20 @@ export function SkillLibrary({
         <SkillLibrary />
       </>
     );
-  const btn = (key: string, fn: () => void, disabled = false) => (
+  const btn = (
+    key: string,
+    fn: () => void,
+    disabled = false,
+    variant: "ghost" | "outline" = "ghost",
+  ) => (
     <KiwordButton
-      variant="ghost"
-      className="text-kw-text-primary hover:bg-kw-bg-hover"
+      variant={variant}
+      className={cn(
+        "text-kw-text-primary hover:bg-kw-bg-hover",
+        // Outline buttons ship transparent; fill them so detail actions read
+        // as buttons instead of blending into the page background.
+        variant === "outline" && "bg-kw-bg-card",
+      )}
       aria-pressed={
         key === "browse" && !recording
           ? !mine
@@ -281,7 +345,7 @@ export function SkillLibrary({
             setEditing(false);
             setMine(true);
             setSelected(customId);
-          }), !!busy)}
+          }), !!busy, "outline")}
         </div>
       ) : current ? (
         <div className="skill-detail space-y-4">
@@ -291,7 +355,7 @@ export function SkillLibrary({
               {current.name}
             </h3>
             <p className="text-base leading-relaxed">{current.description}</p>
-            {custom && <>{<p>{label("customSource")}</p>}{btn("editCustom", () => { setCustomId(custom.id); setCustomDescription(custom.description); setCustomBody(custom.body); setEditing(true); })}</>}
+            {custom && <>{<p>{label("customSource")}</p>}{btn("editCustom", () => { setCustomId(custom.id); setCustomDescription(custom.description); setCustomBody(custom.body); setEditing(true); }, false, "outline")}</>}
             {custom && listed.some((s) => s.id === custom.id) && <p role="status">{label("customCollision")}</p>}
           </div>
           {recording && current.group === "across" && <p>{label("consent")}</p>}
@@ -353,9 +417,10 @@ export function SkillLibrary({
               installed ? "update" : recording ? "installContinue" : "install",
               () => void action("install"),
               !!busy,
+              "outline",
             )}
           {agent === "codex" && catalogued && installed && reg?.codex && reg.codexLinked === false &&
-            btn("migrateSkill", () => void action("install"), !!busy)}
+            btn("migrateSkill", () => void action("install"), !!busy, "outline")}
           {agent === "codex" && (data?.records.codex[selected] || (custom && reg?.codex)) &&
             btn(
               "uninstall",
@@ -370,6 +435,7 @@ export function SkillLibrary({
                   data?.newZips.includes(selected) ? "newZip" : "export",
                   () => void action("export"),
                   !!busy,
+                  "outline",
                 )}
               {exported && (
                 <p>
@@ -377,8 +443,8 @@ export function SkillLibrary({
                 </p>
               )}
               {exported &&
-                btn("removeExport", () => setRemoving(true), !!busy)}
-              {recording && btn("enabled", () => confirm(true))}
+                btn("removeExport", () => setRemoving(true), !!busy, "outline")}
+              {recording && btn("enabled", () => confirm(true), false, "outline")}
             </>
           )}
           {agent === "claude-code" && (
@@ -391,6 +457,7 @@ export function SkillLibrary({
                   ccInstalled || ccRegistered ? "update" : recording ? "installContinue" : "install",
                   () => void action("install-claude-code"),
                   !!busy,
+                  "outline",
                 )}
               {ccRegistered &&
                 btn(
@@ -399,7 +466,7 @@ export function SkillLibrary({
                   !!busy || !(ccInstalled || reg?.claudeCodeLinked),
                 )}
               {catalogued && ccInstalled && reg?.claudeCodeLinked === false &&
-                btn("migrateSkill", () => void action("install-claude-code"), !!busy)}
+                btn("migrateSkill", () => void action("install-claude-code"), !!busy, "outline")}
             </>
           )}
           {canReset && btn("reset", () => setResetting(true), !!busy)}
@@ -428,6 +495,7 @@ export function SkillLibrary({
                         await invoke("open_listen_skill_agent", { agent });
                     }),
                   !!busy,
+                  "outline",
                 )}
                 {copied && <p>{label("copied")}</p>}
               </>
@@ -528,6 +596,7 @@ export function SkillLibrary({
               {data?.cache?.catalog.categories.map((c) => (
                 <option key={c} value={c}>
                   {t("listen.skills." + c, { defaultValue: c })}
+                  {categoryHasUpdate(c) && UPDATE_MARKER}
                 </option>
               ))}
             </select>
@@ -560,11 +629,7 @@ export function SkillLibrary({
             (group) => (
               <div key={group} className="pt-5">
                 <h3 className="mb-3 text-sm font-semibold">
-                  {group
-                    .split("/")
-                    .slice(category ? 1 : 0)
-                    .map((k) => t("listen.skills." + k, { defaultValue: k }))
-                    .join(" · ")}
+                  {groupHeading(group)}
                 </h3>
                 <div className="skill-list">
                   {filtered
@@ -572,11 +637,28 @@ export function SkillLibrary({
                     .map((s) => (
                       <button
                         key={s.id}
-                        onClick={() => select(s.id)}
+                        onClick={() => setPreview(s.id)}
                         className="skill-row"
                       >
                         <div className="skill-row-copy">
-                          <strong className="text-sm">{s.name}</strong>
+                          <strong className="text-sm">
+                            {s.name}
+                            {installedFor(s.id) && (
+                              <span className="skill-badge skill-badge-installed">
+                                {label("installed")}
+                              </span>
+                            )}
+                            {data?.updates.includes(s.id) && (
+                              // Chat-list style dot: marks a skill with a newer
+                              // catalog version so the user opens it to update.
+                              <span
+                                className="skill-update-dot"
+                                role="img"
+                                aria-label={label("update")}
+                                title={label("update")}
+                              />
+                            )}
+                          </strong>
                           <p className="mt-1 line-clamp-2 text-sm opacity-70">
                             {s.description}
                           </p>
@@ -585,8 +667,6 @@ export function SkillLibrary({
                           {s.agents.join(" · ")}
                         </span>
                         <span className="skill-row-state">
-                          {data?.intact.includes(s.id) && label("installed")}{" "}
-                          {data?.updates.includes(s.id) && label("update")}{" "}
                           {data?.records.claude_exports[s.id] &&
                             label("exported")}{" "}
                           {!listed.some((l) => l.id === s.id) &&
@@ -600,6 +680,73 @@ export function SkillLibrary({
             ),
           )}
         </>
+      )}
+      {/* Row click opens this lightweight preview: it shows what the skill
+          does and installs it in one click, while "Details" keeps the full
+          management view (client choice, MCP, exports, resets). */}
+      {previewSkill && (
+        <Modal
+          isOpen
+          label={label("preview")}
+          onClose={() => setPreview("")}
+          className="w-[30rem] max-w-[92vw] p-6"
+        >
+          <div className="space-y-2">
+            <h4 className="font-kw-display pr-6 text-lg font-semibold text-kw-text-primary">
+              {previewSkill.name}
+            </h4>
+            <p className="text-sm leading-relaxed text-kw-text-secondary">
+              {previewSkill.description}
+            </p>
+            <p className="text-xs text-kw-text-muted">
+              {previewSkill.version} · {previewSkill.agents.join(" · ")}
+            </p>
+            {previewInstalled && (
+              <span className="skill-badge skill-badge-installed">
+                {label("installed")}
+              </span>
+            )}
+          </div>
+          <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+            {btn(
+              "details",
+              () => {
+                select(preview);
+                setPreview("");
+              },
+              false,
+              "outline",
+            )}
+            {previewAgent && (
+              <KiwordButton
+                disabled={
+                  previewAgent !== "claude" && previewInstalled && !previewUpdate
+                }
+                onClick={() =>
+                  void previewAction(
+                    previewAgent === "codex"
+                      ? "install"
+                      : previewAgent === "claude-code"
+                        ? "install-claude-code"
+                        : "export",
+                  )
+                }
+              >
+                {label(
+                  previewAgent === "claude"
+                    ? "export"
+                    : previewInstalled
+                      ? previewUpdate
+                        ? "update"
+                        : "installed"
+                      : recording
+                        ? "installContinue"
+                        : "install",
+                )}
+              </KiwordButton>
+            )}
+          </div>
+        </Modal>
       )}
       {(busy || (!data?.cache && refreshing)) && (
         <p role="status">{label("working")}</p>

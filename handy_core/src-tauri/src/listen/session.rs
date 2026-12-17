@@ -14,6 +14,7 @@
 // safe.
 
 use std::future::Future;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -85,6 +86,26 @@ const AUTO_NAME_TICK: Duration = Duration::from_secs(10);
 /// transcript, and the final pass at stop does not wait.
 const AUTO_NAME_WARMUP_MS: u64 = 180_000;
 
+/// Per-line attribution wait for an offline Import. Decoding runs far faster
+/// than realtime, so waiting only the live `LINE_TIMEOUT` (400 ms) would let
+/// the collector write rows before the engine answers and let its embedding
+/// backlog grow into the shed threshold, dropping labels the same audio would
+/// keep live. Wait long enough to always collect the engine's intended label
+/// (mirrors `listen/replay.rs`); a line the engine cannot label answers
+/// immediately, so this only bounds the slow path.
+const IMPORT_LINE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long the collector blocks on a line's label before writing an
+/// unattributed row: the interactive budget for a live session, the long
+/// offline wait for a faster-than-realtime Import.
+fn line_wait_for(import_feed: bool) -> Duration {
+    if import_feed {
+        IMPORT_LINE_WAIT
+    } else {
+        LINE_TIMEOUT
+    }
+}
+
 /// Sustained non-speech that closes an open segment (natural turn-taking
 /// pause). Tuned down from 800 ms so caption latency stays below a few
 /// seconds even for monologue lectures/podcasts where silence pauses
@@ -144,6 +165,10 @@ pub enum SessionMode {
     Meeting,
     Lecture,
     Dictation,
+    /// Offline import of a local audio file: the decoded file is fed as a
+    /// single far-side (loopback) track through the same pipeline a Meeting
+    /// uses, so voice clustering yields `Speaker N` with no live capture.
+    Import,
 }
 
 impl SessionMode {
@@ -154,6 +179,7 @@ impl SessionMode {
             SessionMode::Meeting => "meeting",
             SessionMode::Lecture => "lecture",
             SessionMode::Dictation => "dictation",
+            SessionMode::Import => "import",
         }
     }
 }
@@ -408,6 +434,92 @@ pub struct SessionManager {
     active: Mutex<Option<ActiveSession>>,
 }
 
+/// Audio-side dependencies a session start needs, built from the app's
+/// settings and the shared transcription manager. Shared by the live `start`
+/// and the offline import so both wire the pipeline identically.
+struct SessionDeps {
+    vad_factory: VadFactory,
+    transcriber: SegmentTranscriber,
+    post_processor: Option<PostProcessor>,
+    ensure_model: Option<ModelGate>,
+    streaming: Option<Arc<TranscriptionManager>>,
+}
+
+/// Build the audio-side closures a session start needs. The rest of the
+/// startup is app-independent and lives in `start_with`.
+fn session_deps(app: &AppHandle) -> SessionDeps {
+    let vad_factory: VadFactory = {
+        let app = app.clone();
+        Arc::new(move || {
+            let backend = get_settings(&app).vad_backend;
+            create_vad_detector(backend, &app)
+        })
+    };
+    // The pipeline runs the transcriber on the blocking pool, so this closure
+    // may call the engine synchronously (same mutex discipline as Handy's
+    // dictation path).
+    let tm = Arc::clone(app.state::<Arc<TranscriptionManager>>().inner());
+    // Kick off the model load if it has not happened yet (the dictation flow
+    // loads on first use; a Listen session may be the very first consumer).
+    // `transcribe` blocks until an in-flight load finishes, so the first
+    // segment just waits it out instead of failing with "Model is not loaded".
+    tm.initiate_model_load();
+    let transcriber: SegmentTranscriber = {
+        let tm = Arc::clone(&tm);
+        Arc::new(move |pcm: Vec<f32>| {
+            // Self-healing beyond the startup gate: the model can still end
+            // up unloaded mid-session (e.g. a manual unload racing the idle
+            // watcher). Reload synchronously so the segment transcribes
+            // instead of failing with "Model is not loaded".
+            if let Err(e) = tm.ensure_model_loaded() {
+                return Err(TranscribeError {
+                    message: format!("{e:#}"),
+                    retryable: true,
+                });
+            }
+            tm.transcribe(pcm).map_err(|e| TranscribeError {
+                message: format!("{e:#}"),
+                retryable: true,
+            })
+        })
+    };
+    // Text post-processing (correction/polishing) reuses Handy's dictation
+    // orchestration; a failed pass keeps the raw text inside
+    // `process_transcription_output`.
+    let post_processor: Option<PostProcessor> = if get_settings(app).post_process_enabled {
+        let app = app.clone();
+        Some(Arc::new(move |text: String| {
+            let app = app.clone();
+            Box::pin(async move {
+                let processed = process_transcription_output(&app, &text, true).await;
+                Ok(processed.final_text)
+            })
+        }))
+    } else {
+        None
+    };
+    let gate_tm = Arc::clone(&tm);
+    let ensure_model: ModelGate = Arc::new(move || gate_tm.ensure_model_loaded());
+    // Streaming models transcribe on Handy's live worker instead of the
+    // VAD-segmented pipeline: the session then gets real-time captions and
+    // persists exactly the committed lines, with no second pass over the same
+    // audio. Non-streaming models keep the segmented batch path.
+    //
+    // The capability is deliberately NOT read here: `initiate_model_load`
+    // above only kicks off a background load, so the selected model is still
+    // unknown at this point and the probe would always report "no streaming",
+    // silently pinning every session to the batch path. `start_with` re-checks
+    // after its model gate has loaded the engine.
+    let streaming = Some(Arc::clone(&tm));
+    SessionDeps {
+        vad_factory,
+        transcriber,
+        post_processor,
+        ensure_model: Some(ensure_model),
+        streaming,
+    }
+}
+
 // The first callers of these entry points are the Tauri commands (task 4.x);
 // until then the impl is intentionally unused from the binary's perspective.
 #[allow(dead_code)]
@@ -496,82 +608,16 @@ impl SessionManager {
         mode: SessionMode,
         process_id: Option<u32>,
     ) -> anyhow::Result<()> {
-        // Audio-side VAD/ASR/post-processing closures come from the app
-        // (settings + shared transcription manager); the rest of the
-        // startup is app-independent and lives in `start_with`.
-        let vad_factory: VadFactory = {
-            let app = app.clone();
-            Arc::new(move || {
-                let backend = get_settings(&app).vad_backend;
-                create_vad_detector(backend, &app)
-            })
-        };
-        // The pipeline runs the transcriber on the blocking pool, so this
-        // closure may call the engine synchronously (same mutex discipline
-        // as Handy's dictation path).
-        let tm = Arc::clone(app.state::<Arc<TranscriptionManager>>().inner());
-        // Kick off the model load if it has not happened yet (the
-        // dictation flow loads on first use; a Listen session may be the
-        // very first consumer). `transcribe` blocks until an in-flight
-        // load finishes, so the first segment just waits it out instead
-        // of failing with "Model is not loaded".
-        tm.initiate_model_load();
-        let transcriber: SegmentTranscriber = {
-            let tm = Arc::clone(&tm);
-            Arc::new(move |pcm: Vec<f32>| {
-                // Self-healing beyond the startup gate: the model can still
-                // end up unloaded mid-session (e.g. a manual unload racing
-                // the idle watcher). Reload synchronously so the segment
-                // transcribes instead of failing with "Model is not loaded".
-                if let Err(e) = tm.ensure_model_loaded() {
-                    return Err(TranscribeError {
-                        message: format!("{e:#}"),
-                        retryable: true,
-                    });
-                }
-                tm.transcribe(pcm).map_err(|e| TranscribeError {
-                    message: format!("{e:#}"),
-                    retryable: true,
-                })
-            })
-        };
-        // Text post-processing (correction/polishing) reuses Handy's dictation
-        // orchestration; a failed pass keeps the raw text inside
-        // `process_transcription_output`.
-        let post_processor: Option<PostProcessor> = if get_settings(app).post_process_enabled {
-            let app = app.clone();
-            Some(Arc::new(move |text: String| {
-                let app = app.clone();
-                Box::pin(async move {
-                    let processed = process_transcription_output(&app, &text, true).await;
-                    Ok(processed.final_text)
-                })
-            }))
-        } else {
-            None
-        };
-        let gate_tm = Arc::clone(&tm);
-        let ensure_model: ModelGate = Arc::new(move || gate_tm.ensure_model_loaded());
-        // Streaming models transcribe on Handy's live worker instead of the
-        // VAD-segmented pipeline: the session then gets real-time captions and
-        // persists exactly the committed lines, with no second pass over the
-        // same audio. Non-streaming models keep the segmented batch path.
-        //
-        // The capability is deliberately NOT read here: `initiate_model_load`
-        // above only kicks off a background load, so the selected model is
-        // still unknown at this point and the probe would always report "no
-        // streaming", silently pinning every session to the batch path.
-        // `start_with` re-checks after its model gate has loaded the engine.
-        let streaming = Some(Arc::clone(&tm));
+        let deps = session_deps(app);
         self.start_with(
             Some(app),
             mode,
             process_id,
-            vad_factory,
-            transcriber,
-            post_processor,
-            Some(ensure_model),
-            streaming,
+            deps.vad_factory,
+            deps.transcriber,
+            deps.post_processor,
+            deps.ensure_model,
+            deps.streaming,
         )
         .await?;
 
@@ -579,6 +625,65 @@ impl SessionManager {
         // transcription engine while a session is recording.
         crate::shortcut::suspend_all_shortcuts(app);
         super::status_overlay::set_session_state(app, SessionState::Recording, Some(mode));
+        Ok(())
+    }
+
+    /// Start an offline Import session from a 16 kHz mono 16-bit PCM WAV and
+    /// drive it to completion in the background. The file is opened and
+    /// validated before the session starts, so an unsupported file is rejected
+    /// here with the shared format message and leaves no meeting behind. On
+    /// success the decoded samples stream into the pipeline as the lone
+    /// far-side (loopback) track and, once the file is drained, the session is
+    /// stopped so the meeting persists exactly like a finished live one. The
+    /// existing session-state events carry progress (`Recording` ->
+    /// `Finalizing` -> `Done`), so no separate import event surface is needed.
+    pub async fn start_import(&self, app: &AppHandle, path: &Path) -> anyhow::Result<()> {
+        let reader = super::import::open_import_wav(path)?;
+        let deps = session_deps(app);
+        let sender = self
+            .start_import_with(
+                Some(app),
+                deps.vad_factory,
+                deps.transcriber,
+                deps.post_processor,
+                deps.ensure_model,
+                deps.streaming,
+            )
+            .await?;
+        // FR-6/P6: hold Handy's dictation shortcuts while the import records,
+        // exactly as a live session does; `stop` restores them.
+        crate::shortcut::suspend_all_shortcuts(app);
+        super::status_overlay::set_session_state(
+            app,
+            SessionState::Recording,
+            Some(SessionMode::Import),
+        );
+
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            // Decode on the blocking pool. The bounded track channel applies
+            // backpressure up to the pipeline's ASR rate, and the mixer's
+            // rendezvous tap keeps every frame, so speaker labels survive the
+            // faster-than-realtime feed.
+            let fed = tauri::async_runtime::spawn_blocking(move || {
+                super::import::feed_import(reader, &sender)
+            })
+            .await;
+            match fed {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => log::warn!("listen import feed ended early: {e:#}"),
+                Err(e) => log::error!("listen import feed task panicked: {e}"),
+            }
+            // The file is drained (or the feed bailed): stop the session so it
+            // finalizes and persists. A user stop/cancel may already have moved
+            // the state on, so only stop a still-live session.
+            let manager = app.state::<SessionManager>();
+            if matches!(manager.state(), SessionState::Recording | SessionState::Paused) {
+                if let Err(e) = manager.stop(&app).await {
+                    log::error!("listen import stop failed: {e:#}");
+                }
+            }
+        });
         Ok(())
     }
 
@@ -596,6 +701,67 @@ impl SessionManager {
         post_processor: Option<PostProcessor>,
         ensure_model: Option<ModelGate>,
         streaming_candidate: Option<Arc<TranscriptionManager>>,
+    ) -> anyhow::Result<()> {
+        self.start_session_with(
+            app,
+            mode,
+            process_id,
+            vad_factory,
+            transcriber,
+            post_processor,
+            ensure_model,
+            streaming_candidate,
+            None,
+        )
+        .await
+    }
+
+    /// Start an offline Import session fed by an externally decoded file.
+    /// Returns the sender the importer pushes decoded 16 kHz PCM chunks into:
+    /// they enter the pipeline as the lone far-side (loopback) track, so the
+    /// meeting gets the same side tap, far-side `Speaker N` clusters and
+    /// collector as a live Meeting, just with no live capture. The caller
+    /// drops the sender and then `stop`s the session when the file is drained.
+    async fn start_import_with(
+        &self,
+        app: Option<&AppHandle>,
+        vad_factory: VadFactory,
+        transcriber: SegmentTranscriber,
+        post_processor: Option<PostProcessor>,
+        ensure_model: Option<ModelGate>,
+        streaming_candidate: Option<Arc<TranscriptionManager>>,
+    ) -> anyhow::Result<mpsc::Sender<AudioChunk>> {
+        let (loopback_tx, loopback_rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
+        self.start_session_with(
+            app,
+            SessionMode::Import,
+            None,
+            vad_factory,
+            transcriber,
+            post_processor,
+            ensure_model,
+            streaming_candidate,
+            Some(loopback_rx),
+        )
+        .await?;
+        Ok(loopback_tx)
+    }
+
+    /// Shared startup for every mode: live capture when `import_loopback` is
+    /// `None`, or a file-fed Import when it carries the decoded far-side
+    /// receiver.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_session_with(
+        &self,
+        app: Option<&AppHandle>,
+        mode: SessionMode,
+        process_id: Option<u32>,
+        vad_factory: VadFactory,
+        transcriber: SegmentTranscriber,
+        post_processor: Option<PostProcessor>,
+        ensure_model: Option<ModelGate>,
+        streaming_candidate: Option<Arc<TranscriptionManager>>,
+        import_loopback: Option<mpsc::Receiver<AudioChunk>>,
     ) -> anyhow::Result<()> {
         // A finished session leaves only an empty husk in the slot (`stop`
         // drained the pipeline, collector, pumps and observers), so reclaim
@@ -642,7 +808,18 @@ impl SessionManager {
         let streaming = streaming_candidate.filter(|tm| tm.model_supports_streaming());
         // No lock is held across the awaits below; the engine itself rejects
         // double-starts, and the slot is re-checked before insertion.
-        let (loopback_tx, loopback_rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
+        //
+        // Import is fed by the decoded file, not the capture engine, so its
+        // loopback channel comes from the caller (`start_import_with`). Every
+        // live mode creates its own loopback channel for the engine to fill.
+        let import_feed = import_loopback.is_some();
+        let (loopback_tx, loopback_rx) = match import_loopback {
+            Some(rx) => (None, rx),
+            None => {
+                let (tx, rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
+                (Some(tx), rx)
+            }
+        };
         let (mic_tx, mic_rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
         let (pipeline_tx, pipeline_rx) =
             mpsc::channel::<PipelineEvent>(SEGMENT_CHANNEL_CAPACITY);
@@ -652,19 +829,26 @@ impl SessionManager {
             // Dictation joins the target app's loopback track only when the
             // user picked one; without a process it stays mic-only.
             SessionMode::Dictation => process_id.is_some(),
+            // Import feeds the decoded file as its far-side (loopback) track;
+            // that channel is supplied above, never a live capture.
+            SessionMode::Import => import_feed,
         };
         let use_mic = matches!(mode, SessionMode::Meeting | SessionMode::Dictation);
         // One session-relative clock for every track of this session: each
         // capture epoch's first frame calibrates against it. Resume restarts
         // skip this call, so their timestamps continue across the pause gap.
         self.engine.begin_session();
-        if use_loopback {
+        if import_feed {
+            // File-fed Import: no live capture and no process id; the importer
+            // owns the loopback sender. The mic side is closed below, so the
+            // mixer treats it as ended and passes the far side through.
+        } else if use_loopback {
             // Unreachable for dictation: `use_loopback` implies a pid there.
             let pid = process_id.ok_or_else(|| {
                 anyhow::anyhow!("{mode:?} mode requires the target app's process id")
             })?;
             self.engine
-                .start_process_capture(pid, loopback_tx)
+                .start_process_capture(pid, loopback_tx.expect("live loopback keeps its sender"))
                 .await
                 .map_err(|e| e.context("failed to start loopback capture track"))?;
         } else {
@@ -712,7 +896,11 @@ impl SessionManager {
         // mic and loopback tracks into ONE stream before the pipeline (FR1);
         // the pipeline then owns a single segmenter. Sessions with one active
         // track keep their single track unchanged (FR4).
-        let mix = use_loopback && use_mic;
+        //
+        // Import always runs the mix path with only the far side live, so it
+        // gets the same side tap, far-side clusters and collector as a Meeting
+        // (the near/mic side is closed, so the mixer passes far through).
+        let mix = import_feed || (use_loopback && use_mic);
         // Mic gate exists only for mixed sessions (Meeting): that is where
         // a meeting app's in-app mute can auto-suspend the mic track.
         let mic_gate = mix.then(|| Arc::new(MicGate::default()));
@@ -826,6 +1014,7 @@ impl SessionManager {
             Arc::clone(&side_tap),
             identity,
             attribution_mode,
+            line_wait_for(import_feed),
             pipeline_rx,
         );
         let pumps = match &pipeline {
@@ -1023,6 +1212,8 @@ impl SessionManager {
             // Mirror `start_with`: dictation only rejoins the loopback
             // track when the session was started with a picked process.
             SessionMode::Dictation => process_id.is_some(),
+            // Import is never resumed through this path (no capture tracks).
+            SessionMode::Import => false,
         };
         let use_mic = matches!(mode, SessionMode::Meeting | SessionMode::Dictation);
         if use_loopback {
@@ -1693,13 +1884,20 @@ fn spawn_observer_tasks(
     tasks
 }
 
-/// Builds the speaker-identity engine for a Meeting session when attribution
-/// is enabled (design D10, task 4.5). Returns `None` for other modes, the
-/// `off` setting, app-less (test) sessions, or when the bundled model fails
-/// to load or self-check — the session then behaves exactly like `off`
+/// Modes that run the speaker-identity engine: live Meeting and the offline
+/// file Import (both attribute a far-side voice to `Speaker N`). Lecture and
+/// Dictation have no speaker concept.
+fn mode_supports_attribution(mode: SessionMode) -> bool {
+    matches!(mode, SessionMode::Meeting | SessionMode::Import)
+}
+
+/// Builds the speaker-identity engine for a session whose mode supports
+/// attribution (design D10, task 4.5). Returns `None` for the other modes,
+/// the `off` setting, app-less (test) sessions, or when the bundled model
+/// fails to load or self-check — the session then behaves exactly like `off`
 /// (design D9; the automatic fallback and user notice is task 4.6).
 fn build_identity(app: Option<&AppHandle>, mode: SessionMode, attribution: SpeakerAttributionMode) -> Option<SpeakerIdentity> {
-    let app = app.filter(|_| mode == SessionMode::Meeting)?;
+    let app = app.filter(|_| mode_supports_attribution(mode))?;
     if attribution == SpeakerAttributionMode::Off {
         return None;
     }
@@ -1880,6 +2078,7 @@ fn spawn_collector(
     side_tap: Arc<Mutex<Option<SideTap>>>,
     identity: Option<Arc<SpeakerIdentity>>,
     attribution_mode: SpeakerAttributionMode,
+    line_wait: Duration,
     mut pipeline_rx: mpsc::Receiver<PipelineEvent>,
 ) -> tokio::task::JoinHandle<()> {
     let unknown_id = storage.unknown_speaker_id();
@@ -1939,7 +2138,7 @@ fn spawn_collector(
                         let ticket = identity.as_ref().and_then(|engine| {
                             request.and_then(|req| engine.shadow_line(req, speaker_name.clone()))
                         });
-                        let label = ticket.and_then(|ticket| identity.as_ref()?.wait_label(ticket, LINE_TIMEOUT));
+                        let label = ticket.and_then(|ticket| identity.as_ref()?.wait_label(ticket, line_wait));
                         let voice_line = on && far && ticket.is_some() && !segment.text.trim().is_empty();
                         if !voice_line || label.is_none() {
                             input.speaker_id = Some(uia_speaker_id(&storage, speaker_name.as_deref()));
@@ -2405,6 +2604,17 @@ mod tests {
         assert_eq!(next_state(St::Done, Ev::Pause), None);
         assert_eq!(next_state(St::Done, Ev::Stop), None);
         assert_eq!(next_state(St::Done, Ev::Cancel), None);
+    }
+
+    #[test]
+    fn attribution_runs_for_meeting_and_import_only() {
+        use super::{SessionMode, mode_supports_attribution};
+        assert!(mode_supports_attribution(SessionMode::Meeting));
+        assert!(mode_supports_attribution(SessionMode::Import));
+        assert!(!mode_supports_attribution(SessionMode::Lecture));
+        assert!(!mode_supports_attribution(SessionMode::Dictation));
+        // Storage strings stay lowercase for the `meetings.mode` column.
+        assert_eq!(SessionMode::Import.as_str(), "import");
     }
 
     /// Session-level lifecycle tests driven by a fake capture engine (no
@@ -2975,6 +3185,87 @@ mod tests {
             assert_eq!(meetings[0].mode, "meeting");
             assert_eq!(meetings[0].ended_at, None);
             assert_eq!(meetings[0].segment_count, 0);
+        }
+
+        /// Attribution wait (task 2.3): a faster-than-realtime import uses the
+        /// long offline budget so the collector never writes a row before the
+        /// engine answers, while live sessions keep the interactive budget.
+        #[test]
+        fn import_waits_longer_than_live_for_a_line_label() {
+            assert_eq!(super::super::line_wait_for(true), super::super::IMPORT_LINE_WAIT);
+            assert_eq!(super::super::line_wait_for(false), super::super::LINE_TIMEOUT);
+            assert!(super::super::IMPORT_LINE_WAIT > super::super::LINE_TIMEOUT);
+        }
+
+        /// Import wiring (task 1.3): the file-fed path starts no live capture,
+        /// records under the `import` mode, and persists sessions fed on its
+        /// far-side (loopback) track exactly like a Meeting.
+        #[tokio::test]
+        async fn start_import_feeds_a_file_track_without_capture() {
+            let engine = FakeEngine::new();
+            let (manager, _dir) = manager_with(&engine);
+            let (vad_factory, transcriber) = pipeline_deps();
+            let loopback = manager
+                .start_import_with(None, vad_factory, transcriber, None, None, None)
+                .await
+                .unwrap();
+
+            assert_eq!(manager.state(), SessionState::Recording);
+            assert_eq!(manager.mode(), Some(SessionMode::Import));
+            // No live capture track: the decoded file owns the far side.
+            assert_eq!(engine.process_starts.load(Ordering::SeqCst), 0);
+            assert_eq!(engine.mic_starts.load(Ordering::SeqCst), 0);
+            let meetings = manager.storage.list_meetings().unwrap();
+            assert_eq!(meetings.len(), 1);
+            assert_eq!(meetings[0].mode, "import");
+
+            // 31 s of decoded audio on the far side: two 12 s force cuts while
+            // recording, plus the stop-time flush of the trailing 7 s.
+            for s in 0..31u64 {
+                loopback
+                    .send(AudioChunk {
+                        capture_start_ms: s * 1000,
+                        pcm_data: vec![0.0; 16_000],
+                        sample_rate: 16_000,
+                        channels: 1,
+                    })
+                    .await
+                    .unwrap();
+            }
+            drop(loopback);
+            wait_for_segment_count(&manager.storage, 1).await;
+
+            manager.stop_with().await.unwrap();
+            assert_eq!(manager.state(), SessionState::Done);
+        }
+
+        /// Single-session rule (task 5.2): an import started while a live
+        /// session is active is refused, and the live session keeps running
+        /// untouched (same meeting row, still recording).
+        #[tokio::test]
+        async fn an_import_is_refused_while_a_live_session_runs() {
+            let engine = FakeEngine::new();
+            let (manager, _dir) = manager_with(&engine);
+            start_meeting(&manager).await;
+            let meeting_id = manager.storage.list_meetings().unwrap()[0].id;
+
+            let (vad_factory, transcriber) = pipeline_deps();
+            let err = manager
+                .start_import_with(None, vad_factory, transcriber, None, None, None)
+                .await
+                .err()
+                .expect("an import must be refused while a session is live");
+            assert!(err.to_string().contains("already running"), "{err:#}");
+
+            // The live session is unaffected: still recording the same row,
+            // and no orphan import meeting was created.
+            assert_eq!(manager.state(), SessionState::Recording);
+            assert_eq!(manager.mode(), Some(SessionMode::Meeting));
+            let meetings = manager.storage.list_meetings().unwrap();
+            assert_eq!(meetings.len(), 1);
+            assert_eq!(meetings[0].id, meeting_id);
+            assert_eq!(meetings[0].ended_at, None);
+            assert_eq!(meetings[0].mode, "meeting");
         }
 
         /// Live persistence (FR-2) plus stop completion: an accepted final

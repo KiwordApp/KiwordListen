@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter, State};
 use super::contacts::{ContactEntry, ContactProvider};
 use crate::adapters::meeting_detection::win_monitor::MeetingDetectedEvent;
 use super::processes::{ensure_process_eligible, list_capture_processes, CaptureProcess};
-use super::session::{SessionManager, SessionMode};
+use super::session::{ListenTranscriptEvent, SessionManager, SessionMode};
 use super::status_overlay::ListenSessionStateEvent;
 use super::storage::{
     MeetingDetail, MeetingSpeaker, MeetingSummary, MergePreview, PersonDetail, PersonOverview,
@@ -119,6 +119,38 @@ pub fn get_listen_meeting(
     meeting_id: i64,
 ) -> Result<Option<MeetingDetail>, String> {
     storage.get_meeting(meeting_id).map_err(|e| e.to_string())
+}
+
+/// Upper bound on a scroll-back page, clamped at the IPC boundary so a bad
+/// caller can never ask the database for an unbounded slice.
+const TRANSCRIPT_PAGE_MAX: u32 = 500;
+
+/// A page of persisted segments immediately older than `before_start_ms`,
+/// oldest first. Shaped like the live `ListenTranscriptEvent` so the status
+/// overlay can merge stored history and live lines into one list (FR-5).
+#[tauri::command]
+#[specta::specta]
+pub fn get_listen_transcript_page(
+    storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64,
+    before_start_ms: i64,
+    limit: u32,
+) -> Result<Vec<ListenTranscriptEvent>, String> {
+    let limit = limit.clamp(1, TRANSCRIPT_PAGE_MAX);
+    storage
+        .meeting_segments_before(meeting_id, before_start_ms, limit)
+        .map_err(|e| e.to_string())
+        .map(|rows| {
+            rows.into_iter()
+                .map(|s| ListenTranscriptEvent {
+                    meeting_id,
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    text: s.text,
+                    speaker: s.speaker_name.or(s.speaker_label),
+                })
+                .collect()
+        })
 }
 
 #[tauri::command]
@@ -444,6 +476,28 @@ pub async fn start_listen_session(
         .map_err(|e| e.to_string())
 }
 
+/// Start an offline import session from a local WAV. The file is validated
+/// (16 kHz mono 16-bit PCM) before the session starts, so an unsupported file
+/// is rejected with the shared format message and leaves no meeting behind.
+/// Progress and outcome arrive through the existing `ListenSessionStateEvent`
+/// (`Recording` while the file streams in, then `Finalizing`/`Done`), so the
+/// meeting UI keeps its single source of truth.
+#[tauri::command]
+#[specta::specta]
+pub async fn start_listen_import_session(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+    file_path: String,
+) -> Result<(), String> {
+    if file_path.trim().is_empty() {
+        return Err("no audio file selected".to_string());
+    }
+    manager
+        .start_import(&app, std::path::Path::new(&file_path))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn pause_listen_session(
@@ -488,7 +542,10 @@ pub async fn cancel_listen_session(
 /// duplicated in the frontend.
 #[tauri::command]
 #[specta::specta]
-pub fn get_listen_session_state(manager: State<'_, SessionManager>) -> ListenSessionStateEvent {
+pub fn get_listen_session_state(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+) -> ListenSessionStateEvent {
     let mic_gate = manager.mic_gate_state();
     let (overlay_visible, capture_source, mic_unavailable) = manager.overlay_details();
     ListenSessionStateEvent {
@@ -499,6 +556,7 @@ pub fn get_listen_session_state(manager: State<'_, SessionManager>) -> ListenSes
         mode: manager.mode(),
         mic_gated: mic_gate.map(|(gated, _)| gated),
         mic_auto_suspended: mic_gate.filter(|(gated, _)| *gated).map(|(_, auto)| auto),
+        overlay_position: crate::settings::get_settings(&app).overlay_position,
     }
 }
 

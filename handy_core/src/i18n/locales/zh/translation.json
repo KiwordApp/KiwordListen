@@ -758,6 +758,8 @@
       "offline": "目录暂不可用",
       "clear": "清除搜索",
       "back": "返回",
+      "details": "详情",
+      "preview": "技能预览",
       "detect": "重新检测客户端",
       "unavailable": "请先安装客户端",
       "mcp": "请在 Agent 中验证 Kiword Listen 的 MCP 工具是否可用。",
@@ -793,6 +795,20 @@
       "during": "会中",
       "after": "会后",
       "across": "跨会议",
+      "group": {
+        "interview": {
+          "before": "面试前",
+          "during": "面试中",
+          "after": "面试后",
+          "across": "多轮面试"
+        },
+        "learning": {
+          "before": "学习前",
+          "during": "学习中",
+          "after": "复习",
+          "across": "跨资料"
+        }
+      },
       "prompt": "请使用 {{skill}} 完成其工作流，处理录音 ID {{id}}。按需调用 get_meeting_overview 和 get_transcript_segment。如果工具不可用，请告诉我。如果找不到该 ID，请让我回 Listen 核对。访问其他录音前须先征得我的同意。"
     },
     "capture": {
@@ -813,6 +829,7 @@
       "meeting": "麦克风 + 应用声音",
       "lecture": "仅应用声音",
       "dictation": "仅麦克风",
+      "import": "导入的音频文件",
       "meetingHint": "线上会议",
       "lectureHint": "课程、视频",
       "dictationHint": "现场会议或个人听写",
@@ -829,9 +846,11 @@
       "modeMeeting": "会议",
       "modeLecture": "讲座",
       "modeDictation": "听写",
+      "modeImport": "导入",
       "expandTranscript": "展开转写",
       "collapseTranscript": "收起转写",
       "transcriptEmpty": "正在聆听…转写内容将显示在这里",
+      "jumpToLatest": "回到最新",
       "meetingDetected": "检测到会议",
       "startTranscription": "开始转写",
       "dismiss": "忽略",
@@ -895,6 +914,9 @@
       "finalizing": "正在收尾…转写内容保存中。",
       "processLoadError": "获取应用列表失败。",
       "startError": "启动会话失败。",
+      "import": "导入音频文件",
+      "importFilter": "WAV 音频",
+      "importError": "导入音频文件失败。",
       "modelMissingTitle": "尚未安装语音模型",
       "modelMissingHint": "请先下载一个语音模型，然后再开始会话。",
       "modelMissingAction": "前往模型设置",

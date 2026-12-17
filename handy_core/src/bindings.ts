@@ -935,6 +935,19 @@ async getListenMeeting(meetingId: number) : Promise<Result<MeetingDetail | null,
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * A page of persisted segments immediately older than `before_start_ms`,
+ * oldest first. Shaped like the live `ListenTranscriptEvent` so the status
+ * overlay can merge stored history and live lines into one list (FR-5).
+ */
+async getListenTranscriptPage(meetingId: number, beforeStartMs: number, limit: number) : Promise<Result<ListenTranscriptEvent[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_listen_transcript_page", { meetingId, beforeStartMs, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async searchListenMeetings(query: string) : Promise<Result<MeetingSummary[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("search_listen_meetings", { query }) };
@@ -1322,6 +1335,22 @@ async startListenSession(mode: SessionMode, processId: number | null) : Promise<
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Start an offline import session from a local WAV. The file is validated
+ * (16 kHz mono 16-bit PCM) before the session starts, so an unsupported file
+ * is rejected with the shared format message and leaves no meeting behind.
+ * Progress and outcome arrive through the existing `ListenSessionStateEvent`
+ * (`Recording` while the file streams in, then `Finalizing`/`Done`), so the
+ * meeting UI keeps its single source of truth.
+ */
+async startListenImportSession(filePath: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("start_listen_import_session", { filePath }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async pauseListenSession() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("pause_listen_session") };
@@ -1381,8 +1410,9 @@ async setListenMicGate(gated: boolean) : Promise<Result<null, string>> {
 },
 /**
  * Toggle the overlay between the compact Pill and the expanded transcript
- * panel. The bottom edge stays anchored, so the window grows upward
- * (design D2, FR-2/FR-8).
+ * panel. The pill's edge stays anchored and the panel grows away from it —
+ * upward when the pill sits at the Bottom edge, downward at the Top —
+ * spanning the full work-area height (design D2, FR-2/FR-8).
  */
 async setListenStatusOverlayExpanded(expanded: boolean) : Promise<void> {
     await TAURI_INVOKE("set_listen_status_overlay_expanded", { expanded });
@@ -1766,7 +1796,12 @@ mic_gated?: boolean | null;
 /**
  * True when `mic_gated` came from meeting self-mute auto-suspension.
  */
-mic_auto_suspended?: boolean | null }
+mic_auto_suspended?: boolean | null; 
+/**
+ * Current Top/Bottom overlay edge. The webview lays the pill against
+ * this edge and grows the expanded panel away from it.
+ */
+overlay_position: OverlayPosition }
 /**
  * Live "who is talking right now" broadcast (FR-5 live view). Speaker
  * attribution is decoupled from the transcript timeline, so the overlay
@@ -1977,7 +2012,13 @@ uncovered_bindings: string[];
  * warning banner appears and explains why recording refused.
  */
 recorder_blocked: boolean }
-export type SessionMode = "meeting" | "lecture" | "dictation"
+export type SessionMode = "meeting" | "lecture" | "dictation" | 
+/**
+ * Offline import of a local audio file: the decoded file is fed as a
+ * single far-side (loopback) track through the same pipeline a Meeting
+ * uses, so voice clustering yields `Speaker N` with no live capture.
+ */
+"import"
 export type SessionState = "idle" | "recording" | "paused" | "finalizing" | "done"
 /**
  * How the transcribe shortcut's key events drive a recording.
