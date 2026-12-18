@@ -147,6 +147,20 @@ impl StorageManager {
         Ok(keys)
     }
 
+    /// Every surviving far cluster of `meeting`, named or not (design D1): the keys
+    /// whose live voiceprints the naming tick persists, so a naming made while the
+    /// meeting records can enroll that voice right away.
+    pub(crate) fn far_cluster_keys(&self, meeting: i64) -> Result<Vec<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT cluster_key FROM meeting_speakers
+             WHERE meeting_id = ?1 AND side = 'far' AND merged_into IS NULL
+             ORDER BY display_index",
+        )?;
+        let keys = stmt.query_map([meeting], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
     /// The person whose stored voice profile matches `centroid`, if exactly one
     /// clears the gate by the required margin (design D4).
     pub(crate) fn match_voice_profile(&self, centroid: &[f32]) -> Result<Option<i64>> {
@@ -179,14 +193,17 @@ impl StorageManager {
         })
     }
 
-    /// Accept an automatic name as it is; the automatic naming never touches it again.
+    /// Accept an automatic name as it is. Binding it as `manual` turns the guess
+    /// into a confirmed sample, which takes the person's profile over from the
+    /// unconfirmed voiceprint it seeded (design D4); the automatic naming never
+    /// touches a confirmed cluster again.
     pub fn confirm_meeting_speaker(&self, meeting: i64, key: &str) -> Result<()> {
         self.transaction(|tx| {
             let cluster = Cluster::lookup(tx, meeting, key)?;
-            ensure!(cluster.speaker_id.is_some(), "{} has no name to confirm", cluster.display_name);
-            tx.execute("UPDATE meeting_speakers SET name_source='manual', bound_score=NULL
-                WHERE meeting_id=?1 AND cluster_key=?2", params![meeting, cluster.cluster_key])?;
-            Ok(())
+            let Some(person) = cluster.speaker_id else {
+                anyhow::bail!("{} has no name to confirm", cluster.display_name);
+            };
+            Cluster::bind(tx, meeting, &cluster.cluster_key, person, "manual", None)
         })
     }
 
@@ -263,16 +280,17 @@ fn sync_binding(conn: &Connection, meeting: i64, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Teach the person's voice from a binding the user made or a profile matched
-/// (design D3). A live meeting has no stored voiceprint yet, so this is a
-/// no-op until the stop-time sweep enrolls it; roster guesses (`uia`) never
-/// enroll.
+/// Teach the person's voice from a binding the user made, a profile matched, or
+/// an automatic guess (design D2/D3/D4). A live meeting has no stored voiceprint
+/// until the naming tick persists one, so this is a no-op until then: a `manual`
+/// or `profile` binding enrolls a confirmed sample, a `uia` guess a low-weight
+/// seed. A `retro` binding never enrolls, so the retroactive pass cannot recurse.
 fn enroll_binding(conn: &Connection, meeting: i64, key: &str, person: i64, source: &str) -> Result<()> {
-    if !matches!(source, "manual" | "profile") {
+    if !matches!(source, "manual" | "profile" | "uia") {
         return Ok(());
     }
     if let Some(centroid) = profiles::stored_centroid(conn, meeting, key)? {
-        profiles::enroll(conn, person, &centroid)?;
+        profiles::enroll(conn, person, &centroid, profiles::Enrollment::from_source(source))?;
     }
     Ok(())
 }
@@ -380,5 +398,111 @@ mod tests {
             })
             .unwrap();
         assert_eq!((key.as_deref(), speaker), (Some("s0"), Some(john)));
+    }
+
+    /// An automatic (`uia`) name seeds an unconfirmed profile, while a `retro`
+    /// binding is not an enrollment at all (design D3/D4).
+    #[test]
+    fn an_automatic_name_seeds_an_unconfirmed_profile_and_retro_never_enrolls() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = storage.create_active_meeting("meeting", "seed", 0).unwrap();
+        let john = storage.ensure_speaker("John Chen").unwrap();
+        storage
+            .transaction(|tx| Cluster::ensure(tx, meeting, "s0", 1).map(|_| ()))
+            .unwrap();
+        let voice = profiles::unit_normalized(&[0.6, 0.8]);
+        storage
+            .transaction(|tx| profiles::save_meeting_centroids(tx, meeting, &[("s0".into(), voice)]))
+            .unwrap();
+
+        // The automatic naming binds with `uia`, which seeds an unconfirmed profile.
+        storage.transaction(|tx| Cluster::bind(tx, meeting, "s0", john, "uia", Some(0.9))).unwrap();
+        let seeded = profiles::all_profiles(&storage.conn()).unwrap();
+        assert_eq!((seeded.len(), seeded[0].person_id, seeded[0].sample_count), (1, john, 0));
+
+        // A retro binding never enrolls: it neither creates nor changes a profile.
+        let dana = storage.ensure_speaker("Dana").unwrap();
+        storage.transaction(|tx| Cluster::bind(tx, meeting, "s0", dana, "retro", None)).unwrap();
+        let after = profiles::all_profiles(&storage.conn()).unwrap();
+        assert_eq!((after.len(), after[0].person_id, after[0].sample_count), (1, john, 0));
+    }
+
+    /// Confirming an automatic name turns the guess into a confirmed sample: the
+    /// count rises from 0 to 1 and the cluster's voiceprint replaces the seed
+    /// (design D4).
+    #[test]
+    fn confirming_an_automatic_name_confirms_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = storage.create_active_meeting("meeting", "confirm", 0).unwrap();
+        let john = storage.ensure_speaker("John Chen").unwrap();
+        storage
+            .transaction(|tx| Cluster::ensure(tx, meeting, "s0", 1).map(|_| ()))
+            .unwrap();
+        let voice = profiles::unit_normalized(&[0.6, 0.8]);
+        storage
+            .transaction(|tx| {
+                profiles::save_meeting_centroids(tx, meeting, &[("s0".into(), voice.clone())])
+            })
+            .unwrap();
+        storage.transaction(|tx| Cluster::bind(tx, meeting, "s0", john, "uia", Some(0.9))).unwrap();
+        assert_eq!(profiles::all_profiles(&storage.conn()).unwrap()[0].sample_count, 0);
+
+        storage.confirm_meeting_speaker(meeting, "s0").unwrap();
+
+        let confirmed = profiles::all_profiles(&storage.conn()).unwrap();
+        assert_eq!((confirmed[0].person_id, confirmed[0].sample_count), (john, 1));
+        for (a, b) in confirmed[0].centroid.iter().zip(&voice) {
+            assert!((a - b).abs() < 1e-6);
+        }
+        let speaker = storage.meeting_speaker(meeting, "s0").unwrap();
+        assert_eq!(speaker.name_source.as_deref(), Some("manual"));
+    }
+
+    /// End to end: an automatic guess seeds a profile that matches the voice in a
+    /// later meeting yet backfills nothing earlier; a user naming the cluster makes
+    /// it a confirmed sample that does backfill (design D2/D3/D4).
+    #[test]
+    fn a_guess_matches_later_but_backfills_nothing_until_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let john = storage.ensure_speaker("John Chen").unwrap();
+        let voice = profiles::unit_normalized(&[0.6, 0.8]);
+
+        // An earlier meeting holds this voice unnamed, with its voiceprint stored.
+        let earlier = storage.create_active_meeting("meeting", "earlier", 0).unwrap();
+        storage.transaction(|tx| Cluster::ensure(tx, earlier, "s0", 1).map(|_| ())).unwrap();
+        storage
+            .transaction(|tx| {
+                profiles::save_meeting_centroids(tx, earlier, &[("s0".into(), voice.clone())])
+            })
+            .unwrap();
+
+        // A meeting names the voice only automatically: the guess seeds a profile.
+        let guess_meeting = storage.create_active_meeting("meeting", "guess", 0).unwrap();
+        storage.transaction(|tx| Cluster::ensure(tx, guess_meeting, "s0", 1).map(|_| ())).unwrap();
+        storage
+            .transaction(|tx| {
+                profiles::save_meeting_centroids(tx, guess_meeting, &[("s0".into(), voice.clone())])
+            })
+            .unwrap();
+        storage.transaction(|tx| Cluster::bind(tx, guess_meeting, "s0", john, "uia", Some(0.9))).unwrap();
+
+        // The guess is matchable going forward...
+        assert_eq!(storage.match_voice_profile(&voice).unwrap(), Some(john));
+        // ...but it never relabels the earlier recorded cluster.
+        let earlier_speaker = storage.meeting_speaker(earlier, "s0").unwrap();
+        assert!(earlier_speaker.speaker_id.is_none());
+        assert!(earlier_speaker.name_source.is_none());
+
+        // A user confirms the name, which backfills the earlier cluster by retro.
+        storage.confirm_meeting_speaker(guess_meeting, "s0").unwrap();
+        assert_eq!(profiles::all_profiles(&storage.conn()).unwrap()[0].sample_count, 1);
+        let backfilled = storage.meeting_speaker(earlier, "s0").unwrap();
+        assert_eq!(
+            (backfilled.speaker_id, backfilled.name_source.as_deref()),
+            (Some(john), Some("retro"))
+        );
     }
 }

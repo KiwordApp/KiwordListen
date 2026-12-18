@@ -2110,8 +2110,13 @@ fn spawn_collector(
                 _ = naming_tick.tick(), if on => {
                     // Cross-meeting recognition runs from the first tick: a voice
                     // that matches a stored profile is named without waiting for the
-                    // UIA warm-up (design D4/D5).
+                    // UIA warm-up (design D4/D5). The live voiceprints are
+                    // persisted first, so naming a cluster mid-meeting enrolls that
+                    // voice right away instead of at stop (design D1).
                     if let Some(engine) = &identity {
+                        auto_names::persist_live_centroids(&storage, meeting_id, |key| {
+                            engine.cluster_centroid(Side::Far, key)
+                        });
                         auto_names::bind_profile_matches(&storage, app.as_ref(), meeting_id, |key| {
                             engine.cluster_centroid(Side::Far, key)
                         });

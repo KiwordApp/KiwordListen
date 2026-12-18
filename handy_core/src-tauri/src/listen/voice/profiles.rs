@@ -150,10 +150,35 @@ pub(crate) fn stored_centroid(
         .optional()?)
 }
 
+/// Whether an enrollment is a name a person confirmed or only an automatic
+/// (UIA) guess: a guess seeds a profile at low weight so the voice is matchable
+/// right away without being trusted as a confirmed sample (design D2).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Enrollment {
+    Confirmed,
+    Guess,
+}
+
+impl Enrollment {
+    /// `uia` is the only automatic source; every other enrollment is confirmed.
+    pub(crate) fn from_source(source: &str) -> Self {
+        if source == "uia" {
+            Self::Guess
+        } else {
+            Self::Confirmed
+        }
+    }
+}
+
 /// Fold a cluster's voiceprint into `person`'s profile of the active model,
-/// creating it on the first enrollment (design D3). People of `kind = 'shared'`
-/// (a room account) have no single voice and are skipped.
-pub(crate) fn enroll(conn: &rusqlite::Connection, person: i64, centroid: &[f32]) -> anyhow::Result<()> {
+/// creating it on the first enrollment (design D2/D3). A confirmed sample blends
+/// at the profile's current weight and grows the count toward [`MAX_SAMPLES`]; a
+/// guess only seeds an unconfirmed profile (`sample_count` stays `0`) and never
+/// touches one a person has confirmed. People of `kind = 'shared'` (a room
+/// account) have no single voice and are skipped.
+pub(crate) fn enroll(
+    conn: &rusqlite::Connection, person: i64, centroid: &[f32], kind: Enrollment,
+) -> anyhow::Result<()> {
     let shared: bool =
         conn.query_row("SELECT kind = 'shared' FROM people WHERE id = ?1", [person], |row| row.get(0))?;
     if shared {
@@ -171,8 +196,23 @@ pub(crate) fn enroll(conn: &rusqlite::Connection, person: i64, centroid: &[f32])
         )
         .optional()?;
     let (centroid, count) = match existing {
-        Some((old, count)) => (blend(&old, count, centroid), (count + 1).min(MAX_SAMPLES)),
-        None => (unit_normalized(centroid), 1),
+        Some((old, count)) if kind == Enrollment::Confirmed => {
+            (blend(&old, count, centroid), (count + 1).min(MAX_SAMPLES))
+        }
+        // A guess seeds an unconfirmed profile (the count stays 0) and leaves a
+        // confirmed one untouched; re-guessing the same voice overwrites the seed
+        // instead of accumulating weight (design D2).
+        Some((old, count)) => {
+            if count > 0 {
+                (old, count)
+            } else {
+                (unit_normalized(centroid), 0)
+            }
+        }
+        None => match kind {
+            Enrollment::Confirmed => (unit_normalized(centroid), 1),
+            Enrollment::Guess => (unit_normalized(centroid), 0),
+        },
     };
     conn.execute(
         "INSERT INTO voice_profiles (person_id, model_id, centroid, sample_count, updated_at)
@@ -188,9 +228,11 @@ pub(crate) fn enroll(conn: &rusqlite::Connection, person: i64, centroid: &[f32])
             chrono::Utc::now().timestamp_millis()
         ],
     )?;
-    // A profile just changed, so recorded clusters this voice matches are named
-    // retroactively (design D6).
-    crate::listen::storage::retro_bind(conn)?;
+    // Only a confirmed name changes a profile, so recorded clusters this voice
+    // matches are named retroactively (design D3/D6). A guess never backfills.
+    if kind == Enrollment::Confirmed {
+        crate::listen::storage::retro_bind(conn)?;
+    }
     Ok(())
 }
 
@@ -218,25 +260,26 @@ pub(crate) fn match_profile(
     Ok(best_match(&all_profiles(conn)?, centroid).map(|profile| profile.person_id))
 }
 
-/// Enroll every cluster of `meeting` bound by a user or a profile match, once
-/// its voiceprint is persisted (design D3). Runs at stop, so clusters named
-/// during the meeting (before their centroid existed) join their person's
-/// profile; roster guesses (`uia`) are not trusted enough to teach a voice.
+/// Enroll every cluster of `meeting` bound by a user, a profile match, or an
+/// automatic guess, once its voiceprint is persisted (design D2/D3). Runs at
+/// stop, so clusters named during the meeting (before their centroid existed)
+/// join their person's profile: a `manual` or `profile` binding as a confirmed
+/// sample, an automatic (`uia`) one as a low-weight guess.
 pub(crate) fn enroll_meeting_bindings(conn: &rusqlite::Connection, meeting: i64) -> anyhow::Result<()> {
-    let rows: Vec<(i64, String)> = {
+    let rows: Vec<(i64, String, String)> = {
         let mut stmt = conn.prepare(
-            "SELECT speaker_id, cluster_key FROM meeting_speakers
+            "SELECT speaker_id, cluster_key, name_source FROM meeting_speakers
              WHERE meeting_id = ?1 AND speaker_id IS NOT NULL AND merged_into IS NULL
-               AND name_source IN ('manual', 'profile')",
+               AND name_source IN ('manual', 'profile', 'uia')",
         )?;
         let rows = stmt
-            .query_map([meeting], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([meeting], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         rows
     };
-    for (person, key) in rows {
+    for (person, key, source) in rows {
         if let Some(centroid) = stored_centroid(conn, meeting, &key)? {
-            enroll(conn, person, &centroid)?;
+            enroll(conn, person, &centroid, Enrollment::from_source(&source))?;
         }
     }
     Ok(())
@@ -329,8 +372,8 @@ mod tests {
         conn.execute("UPDATE people SET kind='shared' WHERE id=?1", [room]).unwrap();
 
         // Two orthogonal voices average to 45 degrees and count as two samples.
-        enroll(&conn, john, &[1.0, 0.0]).unwrap();
-        enroll(&conn, john, &[0.0, 1.0]).unwrap();
+        enroll(&conn, john, &[1.0, 0.0], Enrollment::Confirmed).unwrap();
+        enroll(&conn, john, &[0.0, 1.0], Enrollment::Confirmed).unwrap();
         let stored = all_profiles(&conn).unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!((stored[0].person_id, stored[0].sample_count), (john, 2));
@@ -338,13 +381,38 @@ mod tests {
 
         // The running count stops at the cap instead of drifting with the sample total.
         for _ in 0..100 {
-            enroll(&conn, john, &[1.0, 0.0]).unwrap();
+            enroll(&conn, john, &[1.0, 0.0], Enrollment::Confirmed).unwrap();
         }
         assert_eq!(all_profiles(&conn).unwrap()[0].sample_count, MAX_SAMPLES);
 
         // A shared account has no single voice: it never gets a profile.
-        enroll(&conn, room, &[1.0, 0.0]).unwrap();
+        enroll(&conn, room, &[1.0, 0.0], Enrollment::Confirmed).unwrap();
         assert_eq!(all_profiles(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_guess_seeds_a_profile_and_never_moves_a_confirmed_one() {
+        let (_dir, storage) = storage();
+        let john = storage.ensure_speaker("John Chen").unwrap();
+        let conn = storage.conn();
+
+        // A guess seeds an unconfirmed profile: matchable, but counting zero samples.
+        enroll(&conn, john, &[1.0, 0.0], Enrollment::Guess).unwrap();
+        let seeded = all_profiles(&conn).unwrap();
+        assert_eq!((seeded.len(), seeded[0].person_id, seeded[0].sample_count), (1, john, 0));
+
+        // Re-guessing the same person keeps one profile, still unconfirmed.
+        enroll(&conn, john, &[0.0, 1.0], Enrollment::Guess).unwrap();
+        let reguessed = all_profiles(&conn).unwrap();
+        assert_eq!((reguessed.len(), reguessed[0].sample_count), (1, 0));
+
+        // A confirmed name takes the profile over and locks it against guesses.
+        enroll(&conn, john, &[1.0, 0.0], Enrollment::Confirmed).unwrap();
+        assert_eq!(all_profiles(&conn).unwrap()[0].sample_count, 1);
+        let confirmed = all_profiles(&conn).unwrap()[0].centroid.clone();
+        enroll(&conn, john, &[0.0, 1.0], Enrollment::Guess).unwrap();
+        let after = all_profiles(&conn).unwrap()[0].clone();
+        assert_eq!((after.sample_count, after.centroid), (1, confirmed));
     }
 
     #[test]
@@ -397,7 +465,7 @@ mod tests {
         // Naming John in a later meeting enrolls his voice, which retro-binds the
         // earlier unbound cluster (design D6).
         let john = storage.ensure_speaker("John Chen").unwrap();
-        enroll(&storage.conn(), john, &john_voice).unwrap();
+        enroll(&storage.conn(), john, &john_voice, Enrollment::Confirmed).unwrap();
 
         let s0 = storage.meeting_speaker(earlier, "s0").unwrap();
         assert_eq!(
@@ -409,6 +477,29 @@ mod tests {
             (s1.speaker_id, s1.name_source.as_deref(), s1.display_name.as_str()),
             (Some(dana), Some("manual"), "Dana")
         );
+    }
+
+    /// A guess seeds a profile that matches the voice from then on, but it never
+    /// associates a cluster that is already recorded (design D3).
+    #[test]
+    fn a_guess_enrollment_never_backfills_an_earlier_cluster() {
+        use crate::listen::storage::Cluster;
+
+        let (_dir, storage) = storage();
+        let earlier = storage.create_active_meeting("meeting", "earlier", 0).unwrap();
+        storage.transaction(|tx| Cluster::ensure(tx, earlier, "s0", 1).map(|_| ())).unwrap();
+        let john_voice = unit_normalized(&[0.6, 0.8]);
+        save_meeting_centroids(&storage.conn(), earlier, &[("s0".into(), john_voice.clone())]).unwrap();
+
+        let john = storage.ensure_speaker("John Chen").unwrap();
+        enroll(&storage.conn(), john, &john_voice, Enrollment::Guess).unwrap();
+
+        let s0 = storage.meeting_speaker(earlier, "s0").unwrap();
+        assert!(s0.speaker_id.is_none());
+        assert!(s0.name_source.is_none());
+        assert_eq!(s0.display_name, "Speaker 1");
+        // The guess is still matchable going forward.
+        assert_eq!(match_profile(&storage.conn(), &john_voice).unwrap(), Some(john));
     }
 
     /// The end-to-end flow across three meetings: naming a person teaches their
