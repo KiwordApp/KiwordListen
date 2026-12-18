@@ -1425,6 +1425,15 @@ async setListenStatusOverlayVisible(visible: boolean) : Promise<Result<null, str
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Report the overlay's interactive region (CSS pixels relative to the
+ * overlay viewport) so the click-through poll keeps exactly this area
+ * interactive. An empty rectangle clears it, handing the whole window back to
+ * the click-through default.
+ */
+async setListenStatusOverlayHitRect(x: number, y: number, width: number, height: number) : Promise<void> {
+    await TAURI_INVOKE("set_listen_status_overlay_hit_rect", { x, y, width, height });
+},
 async dismissMeetingPrompt(providerId: string, processId: number) : Promise<void> {
     await TAURI_INVOKE("dismiss_meeting_prompt", { providerId, processId });
 },

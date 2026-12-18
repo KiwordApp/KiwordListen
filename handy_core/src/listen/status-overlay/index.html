@@ -37,7 +37,11 @@
         height: 100%;
         display: flex;
         flex-direction: column;
-        align-items: center;
+        /* Right-align the content, not center it. Both the collapsed (352px)
+           and expanded (500px) windows share the same right edge, so pinning
+           the pill to that edge keeps it visually stationary when the panel
+           expands — centering it would slide it left as the window widens. */
+        align-items: flex-end;
         justify-content: flex-end;
         gap: 8px;
       }
@@ -61,9 +65,9 @@
         display: flex;
       }
 
-      /* Floating "jump to latest" affordance: shown only while the reader is
-         scrolled up and fresh content is arriving (FR-4), so new lines never
-         yank the view back down. */
+      /* Floating "jump to latest" affordance: an icon-only (arrow) button
+         shown only while the reader is scrolled up and fresh content is
+         arriving (FR-4), so new lines never yank the view back down. */
       .jump-latest {
         position: absolute;
         left: 50%;
@@ -72,17 +76,14 @@
         z-index: 2;
         display: inline-flex;
         align-items: center;
-        gap: 6px;
+        justify-content: center;
+        width: 30px;
         height: 30px;
-        padding: 0 14px;
+        padding: 0;
         border: none;
         border-radius: var(--kw-radius-full);
         background: var(--kw-color-primary-500);
         color: var(--kw-color-white);
-        font-family: var(--kw-font-body);
-        font-size: 12px;
-        font-weight: 600;
-        white-space: nowrap;
         cursor: pointer;
         box-shadow: var(--kw-shadow-lg);
         transition: background 0.15s ease;
@@ -128,9 +129,10 @@
         font-weight: 500;
         box-shadow: var(--kw-shadow-lg);
         /* Width policy: grow with the marquee up to a comfortable readability
-           ceiling, after which the marquee truncates. The min-width ensures
-           the chrome row never collapses awkwardly even without text. */
-        min-width: 196px;
+           ceiling, after which the marquee truncates. With the state label
+           reduced to an icon, the pill hugs its chrome instead of reserving
+           space for a text word. */
+        min-width: 0;
         max-width: 600px;
         width: max-content;
         white-space: nowrap;

@@ -100,6 +100,19 @@ interface MeetingEndedEventMirror {
 const setListenStatusOverlayExpanded = (expanded: boolean): Promise<void> =>
   invoke("set_listen_status_overlay_expanded", { expanded });
 
+// Reports the overlay's interactive region (CSS px, relative to the overlay
+// viewport) so the native click-through poll keeps only that area
+// mouse-interactive; the rest of the transparent window passes clicks through
+// (bindings.ts setListenStatusOverlayHitRect). Hand-written invoke, same
+// bundle-isolation rationale as the mirrored types above.
+const setListenStatusOverlayHitRect = (
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): Promise<void> =>
+  invoke("set_listen_status_overlay_hit_rect", { x, y, width, height });
+
 // Session / dismissal commands used by the meeting prompt card (task 3.2).
 // Hand-written for the same bundle-isolation reason; parameter names are
 // camelCased per the generated bindings (e.g. startListenSession).
@@ -647,18 +660,44 @@ const StatusOverlay: React.FC = () => {
     [],
   );
 
-  // Idle/done fall through to "starting": the pill is hidden in terminal
-  // states, so that branch only renders in the start-up gap between the
-  // Start click and the Recording event.
-  const label =
-    state === "recording"
-      ? t("listen.statusOverlay.recording")
-      : state === "paused"
-        ? t("listen.statusOverlay.paused")
-        : state === "finalizing"
-          ? t("listen.statusOverlay.finalizing")
-          : t("listen.statusOverlay.starting");
+  // Keep the native click-through hit region aligned with the visible
+  // interactive content. The window is transparent but still a real OS window,
+  // so without this its empty margins swallow clicks meant for whatever sits
+  // behind it (the right-aligned window is far wider/taller than the pill).
+  // The selector spans the collapsed pill, the expanded transcript panel and
+  // the meeting prompt card; every layout change is driven by a re-render, so
+  // measuring after each render covers content-driven width changes too. The
+  // dedupe key keeps the invoke off the hot streaming path.
+  const hitRectRef = useRef("");
+  useEffect(() => {
+    const nodes = document.querySelectorAll(
+      ".status-pill, .transcript-panel, .prompt-card",
+    );
+    let left = Infinity;
+    let top = Infinity;
+    let right = -Infinity;
+    let bottom = -Infinity;
+    nodes.forEach((node) => {
+      const rect = node.getBoundingClientRect();
+      left = Math.min(left, rect.left);
+      top = Math.min(top, rect.top);
+      right = Math.max(right, rect.right);
+      bottom = Math.max(bottom, rect.bottom);
+    });
+    const x = nodes.length > 0 ? left : 0;
+    const y = nodes.length > 0 ? top : 0;
+    const width = nodes.length > 0 ? right - left : 0;
+    const height = nodes.length > 0 ? bottom - top : 0;
+    const key = `${x},${y},${width},${height}`;
+    if (key === hitRectRef.current) return;
+    hitRectRef.current = key;
+    void setListenStatusOverlayHitRect(x, y, width, height).catch(() => {});
+  });
 
+  // Idle/done fall through to no label: the pill is hidden in terminal
+  // states, and the state itself is conveyed by the colored status dot
+  // (Recording/Paused/Finalizing/Stalled) rather than a text word — only a
+  // real warning (transcription failed / loopback silent) still shows text.
   const expandLabel = expanded
     ? t("listen.statusOverlay.collapseTranscript")
     : t("listen.statusOverlay.expandTranscript");
@@ -803,10 +842,11 @@ const StatusOverlay: React.FC = () => {
             <button
               type="button"
               className="jump-latest"
+              aria-label={t("listen.statusOverlay.jumpToLatest")}
+              title={t("listen.statusOverlay.jumpToLatest")}
               onClick={jumpToLatest}
             >
-              <ArrowDown size={14} aria-hidden="true" />
-              <span>{t("listen.statusOverlay.jumpToLatest")}</span>
+              <ArrowDown size={16} aria-hidden="true" />
             </button>
           )}
         </div>
@@ -826,13 +866,9 @@ const StatusOverlay: React.FC = () => {
           <span
             className={`status-dot ${state}${audioStalled ? " stalled" : ""}`}
           />
-          <span className="status-label">
-            {audioStalled
-              ? t("listen.statusOverlay.audioStalled")
-              : warning
-                ? t(warning)
-                : label}
-          </span>
+          {/* No state word: the dot's color/pulse carries the state. Only a
+              real warning keeps its text so failures stay legible. */}
+          {warning && <span className="status-label">{t(warning)}</span>}
           {state !== "finalizing" && (
             <span className="status-time">{formatElapsed(elapsed)}</span>
           )}

@@ -824,6 +824,7 @@ pub fn run(cli_args: CliArgs) {
             listen::commands::set_listen_mic_gate,
             listen::status_overlay::set_listen_status_overlay_expanded,
             listen::status_overlay::set_listen_status_overlay_visible,
+            listen::status_overlay::set_listen_status_overlay_hit_rect,
             listen::commands::dismiss_meeting_prompt,
             listen::commands::get_pending_meeting_prompt,
             listen::commands::change_auto_detect_meetings_setting,

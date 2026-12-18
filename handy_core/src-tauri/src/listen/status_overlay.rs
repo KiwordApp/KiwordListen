@@ -11,7 +11,9 @@
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{AppHandle, Manager, WebviewWindowBuilder, WebviewWindow};
 // Trait import makes the derived `.emit` method available (same as upstream events).
 use tauri_specta::Event;
@@ -78,6 +80,91 @@ fn current_form() -> OverlayForm {
 
 fn set_form(form: OverlayForm) {
     FORM.store(form.to_u8(), Ordering::Relaxed);
+}
+
+/// The overlay's interactive region in CSS pixels relative to the webview
+/// viewport, reported by the frontend as its pill/panel/card move or resize.
+/// Everything outside it must stay click-through so the transparent window
+/// never swallows clicks meant for whatever sits behind it. `None` until the
+/// first report, in which case the poll leaves the window interactive (the
+/// safe pre-fix behaviour) rather than risk a dead pill.
+#[derive(Clone, Copy)]
+struct HitRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+static HIT_RECT: Mutex<Option<HitRect>> = Mutex::new(None);
+
+/// Click-through hit-test poll interval. Fast enough that the pill reacts to a
+/// click as soon as the cursor reaches it, cheap enough to run continuously
+/// (one cursor read plus one window-position read per tick).
+const HIT_TEST_POLL_MS: u64 = 16;
+
+/// Last ignore-cursor value applied to the window, so the poll only calls the
+/// platform API on transitions instead of every tick.
+static IGNORE_CURSOR_APPLIED: AtomicBool = AtomicBool::new(false);
+
+/// Makes the overlay click-through except over its interactive region.
+///
+/// A transparent window is still a real OS window: on Windows (and macOS) it
+/// keeps capturing the mouse across its whole rectangle even where the pixels
+/// are transparent. Without this, the empty margins around the pill — the
+/// right-aligned window is much wider/taller than the pill — swallow clicks on
+/// whatever is behind them (FR-7 follow-up: the bottom-right corner became
+/// unclickable). The window therefore ignores cursor events by default and
+/// this poll re-enables them only while the cursor is inside the region the
+/// webview reported.
+fn start_click_through_poll(app_handle: &AppHandle) {
+    let app = app_handle.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(HIT_TEST_POLL_MS));
+        let Some(window) = app.get_webview_window(STATUS_OVERLAY_LABEL) else {
+            continue;
+        };
+        let ignore = click_through_decision(&app, &window);
+        if ignore != IGNORE_CURSOR_APPLIED.load(Ordering::Relaxed) {
+            IGNORE_CURSOR_APPLIED.store(ignore, Ordering::Relaxed);
+            if let Err(error) = window.set_ignore_cursor_events(ignore) {
+                log::debug!("status overlay click-through toggle failed: {error}");
+            }
+        }
+    });
+}
+
+/// Whether the overlay should currently ignore cursor events: `true` unless
+/// the cursor sits inside the interactive region reported by the webview.
+fn click_through_decision(app_handle: &AppHandle, window: &WebviewWindow) -> bool {
+    let Some(rect) = *HIT_RECT.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    let Some((cursor_x, cursor_y)) = crate::input::get_cursor_position(app_handle) else {
+        return false;
+    };
+    let Ok(position) = window.outer_position() else {
+        return false;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    // enigo reports physical coordinates on Windows but logical ones on
+    // macOS/Linux (see `overlay::get_monitor_with_cursor`), while window
+    // positions are always physical. Fold both into the cursor's space.
+    #[cfg(target_os = "windows")]
+    let (origin_x, origin_y, unit) = (position.x as f64, position.y as f64, scale);
+    #[cfg(not(target_os = "windows"))]
+    let (origin_x, origin_y, unit) = (
+        position.x as f64 / scale,
+        position.y as f64 / scale,
+        1.0,
+    );
+    let left = origin_x + rect.x * unit;
+    let top = origin_y + rect.y * unit;
+    let inside = (cursor_x as f64) >= left
+        && (cursor_x as f64) < left + rect.width * unit
+        && (cursor_y as f64) >= top
+        && (cursor_y as f64) < top + rect.height * unit;
+    !inside
 }
 
 /// Logical size for the given form (design D1).
@@ -153,7 +240,12 @@ pub fn create_status_overlay(app_handle: &AppHandle) {
     }
 
     match builder.build() {
-        Ok(_) => log::debug!("Listen status overlay window created (hidden)"),
+        Ok(_) => {
+            // Keep the transparent margins click-through; the poll hands the
+            // cursor back to the webview while it is over the pill/panel/card.
+            start_click_through_poll(app_handle);
+            log::debug!("Listen status overlay window created (hidden)");
+        }
         Err(e) => log::error!("Failed to create Listen status overlay window: {e}"),
     }
 }
@@ -259,6 +351,22 @@ pub fn set_listen_status_overlay_expanded(app_handle: AppHandle, expanded: bool)
         // full-height expanded panel), so no separate set_size here.
         let _ = reposition_status_overlay(&window);
     }
+}
+
+/// Report the overlay's interactive region (CSS pixels relative to the
+/// overlay viewport) so the click-through poll keeps exactly this area
+/// interactive. An empty rectangle clears it, handing the whole window back to
+/// the click-through default.
+#[tauri::command]
+#[specta::specta]
+pub fn set_listen_status_overlay_hit_rect(x: f64, y: f64, width: f64, height: f64) {
+    let rect = (width > 0.0 && height > 0.0).then_some(HitRect {
+        x,
+        y,
+        width,
+        height,
+    });
+    *HIT_RECT.lock().unwrap_or_else(|e| e.into_inner()) = rect;
 }
 
 /// Compute the native rectangle entirely in the target monitor's physical
