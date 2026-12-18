@@ -725,6 +725,7 @@
     },
     "app": {
       "nav": {
+        "home": "Home",
         "meeting": "Зустріч",
         "lecture": "Лекція",
         "dictation": "Диктування",

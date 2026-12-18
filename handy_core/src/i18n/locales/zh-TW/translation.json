@@ -725,6 +725,7 @@
     },
     "app": {
       "nav": {
+        "home": "首頁",
         "meeting": "會議",
         "lecture": "講座",
         "dictation": "聽寫",

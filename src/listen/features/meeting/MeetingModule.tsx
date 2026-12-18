@@ -41,8 +41,10 @@ import type { RecordTabId } from "@listen/features/record/RecordTabs";
 type PendingAction = "start" | "import" | "pause" | "resume" | "stop" | "cancel";
 
 interface MeetingModuleProps {
-  /** Called once per completed session so ListenApp can route to History. */
-  onSessionComplete?: () => void;
+  /** Called once per completed session with its meeting id so ListenApp can
+   *  open that meeting's transcript. `null` when the session never revealed an
+   *  id (nothing persisted), which falls back to the History list. */
+  onSessionComplete?: (meetingId: number | null) => void;
   /** Opens Settings → Models so the user can download a speech model. */
   onOpenModelSettings?: () => void;
 }
@@ -161,12 +163,13 @@ export function MeetingModule({
       const prev = prevStateRef.current;
       prevStateRef.current = event.payload.state;
 
-      // Fire History navigation iff the transition was
+      // Fire the completion hand-off iff the transition was
       // finalizing → done. Anything else (a remount with state already
       // `done`, idle → recording, cancel → idle, …) must NOT redirect
-      // so users can start a second meeting without a loop.
+      // so users can start a second meeting without a loop. The meeting id
+      // lets ListenApp open the finished transcript instead of the list.
       if (prev === "finalizing" && event.payload.state === "done") {
-        onSessionComplete?.();
+        onSessionComplete?.(meetingId);
       }
 
       // Terminal states end the roster stream; drop the stale label so a
@@ -183,7 +186,7 @@ export function MeetingModule({
     return () => {
       void unlisten.then((unlistenFn) => unlistenFn());
     };
-  }, [onSessionComplete]);
+  }, [onSessionComplete, meetingId]);
 
   // Prime prevStateRef from the initial fetch so a remount mid-finalizing
   // still routes correctly. Must run AFTER the init fetch resolves, so we

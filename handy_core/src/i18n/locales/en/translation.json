@@ -865,6 +865,7 @@
     },
     "app": {
       "nav": {
+        "home": "Home",
         "meeting": "Meeting",
         "lecture": "Lecture",
         "dictation": "Dictation",

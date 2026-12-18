@@ -862,6 +862,7 @@
     },
     "app": {
       "nav": {
+        "home": "首页",
         "meeting": "会议",
         "lecture": "讲座",
         "dictation": "听写",

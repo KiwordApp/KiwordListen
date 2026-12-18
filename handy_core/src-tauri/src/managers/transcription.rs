@@ -1920,11 +1920,26 @@ impl TranscriptionManager {
         lines: &LineAssembler,
         live_tail: &str,
     ) {
+        // The streaming path receives no decode prompt, so custom words are
+        // applied to every final line here — the same fuzzy post-correction
+        // `finalize_stream` runs on the aggregate. Correcting the text before
+        // emission keeps the UI caption and the persisted committed line
+        // identical, preserving Listen's "persist exactly what was shown".
+        let settings = get_settings(&self.app_handle);
         for line in finals {
+            let text = if settings.custom_words.is_empty() {
+                line.text
+            } else {
+                apply_custom_words(
+                    &line.text,
+                    &settings.custom_words,
+                    settings.word_correction_threshold,
+                )
+            };
             let _ = StreamCaptionEvent {
                 line_id: *next_line_id,
                 speaker: String::new(),
-                text: line.text.clone(),
+                text: text.clone(),
                 start_ms: base_epoch_ms + line.start_ms,
                 is_final: true,
             }
@@ -1932,7 +1947,7 @@ impl TranscriptionManager {
             self.router.emit_line(StreamCommittedLine {
                 start_ms: line.start_ms,
                 audio_ms: line.end_ms,
-                text: line.text,
+                text,
             });
             *next_line_id = next_line_id.saturating_add(1);
         }

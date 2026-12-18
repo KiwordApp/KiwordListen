@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import {
   BookUser,
   History,
+  House,
   Mic,
   Settings,
   type LucideIcon,
@@ -13,6 +14,7 @@ import {
 import { SECTIONS_CONFIG, type SidebarSection } from "@/components/Sidebar";
 import { useSettings } from "@/hooks/useSettings";
 import { HistoryModule } from "@listen/features/history/HistoryModule";
+import { HomeModule } from "@listen/features/home/HomeModule";
 import { MeetingModule } from "@listen/features/meeting/MeetingModule";
 import { McpSettingsModule } from "@listen/features/mcp-settings/McpSettingsModule";
 import { PeopleModule } from "@listen/features/people/PeopleModule";
@@ -27,6 +29,7 @@ import { cn } from "./utils/cn";
 // Meeting/Lecture/Dictation/History/People are in-app navigation modules,
 // not separate OS windows.
 export type ListenModule =
+  | "home"
   | "meeting"
   | "history"
   | "skills"
@@ -38,6 +41,7 @@ const NAV_ITEMS: ReadonlyArray<{
   icon: LucideIcon;
   labelKey: string;
 }> = [
+  { id: "home", icon: House, labelKey: "listen.app.nav.home" },
   { id: "meeting", icon: Mic, labelKey: "listen.app.nav.dictation" },
   { id: "history", icon: History, labelKey: "listen.app.nav.history" },
   { id: "people", icon: BookUser, labelKey: "listen.app.nav.people" },
@@ -106,7 +110,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
     const timer = window.setInterval(() => void checkSkillCatalog(), 30 * 60 * 1000);
     return () => window.clearInterval(timer);
   }, []);
-  const [active, setActive] = useState<ListenModule>("meeting");
+  const [active, setActive] = useState<ListenModule>("home");
   const [settingsSection, setSettingsSection] =
     useState<SidebarSection>("general");
   // A meeting the People page asked History to open (D7); consumed once History
@@ -145,7 +149,9 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
         ))}
       </nav>
       <main className="min-w-0 flex-1 overflow-hidden">
-        {active === "settings" ? (
+        {active === "home" ? (
+          <HomeModule />
+        ) : active === "settings" ? (
           <div className="flex h-full min-h-0 flex-col">
             <McpSettingsModule />
             <KiwordSettingsNav
@@ -160,9 +166,12 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             </div>
           </div>
         ) : active === "skills" ? <SkillLibrary /> : active === "meeting" ? (
-          // A completed session routes to History (design §State Model).
+          // A completed session opens its own transcript in History (design
+          // §State Model); without a meeting id it falls back to the list.
           <MeetingModule
-            onSessionComplete={() => setActive("history")}
+            onSessionComplete={(meetingId) =>
+              meetingId === null ? setActive("history") : openMeeting(meetingId)
+            }
             onOpenModelSettings={() => {
               setSettingsSection("models");
               setActive("settings");

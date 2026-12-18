@@ -725,6 +725,7 @@
     },
     "app": {
       "nav": {
+        "home": "Home",
         "meeting": "会議",
         "lecture": "講義",
         "dictation": "文字起こし入力",

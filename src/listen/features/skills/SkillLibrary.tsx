@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronRight, RefreshCw, Search } from "lucide-react";
+import { ArrowLeft, Check, ChevronRight, RefreshCw, Search } from "lucide-react";
 import "./skills.css";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -113,17 +113,18 @@ export function SkillLibrary({
         !!available(a),
     ) ?? [];
   const agent = target && agents.includes(target) ? target : agents[0];
-  // A skill counts as installed when either client holds an intact, managed
-  // copy. The catalog "intact" list only tracks Codex, so Claude Code
-  // registrations are checked separately.
-  const installedFor = (id: string) => {
-    const state = data?.registrations?.[id];
-    return (
-      !!data?.intact.includes(id) ||
-      !!state?.codexIntact ||
-      !!state?.claudeCodeIntact
-    );
-  };
+  // Installation state is tracked per client: Codex and Claude Code each hold
+  // an intact managed copy, while Claude Desktop is served by an exported ZIP.
+  const clientInstalled = (id: string, client: string) =>
+    client === "codex"
+      ? !!data?.intact.includes(id) || !!data?.registrations?.[id]?.codexIntact
+      : client === "claude-code"
+        ? !!data?.registrations?.[id]?.claudeCodeIntact
+        : client === "claude"
+          ? !!data?.records.claude_exports[id]
+          : false;
+  const installedFor = (id: string, clients: string[]) =>
+    clients.some((c) => clientInstalled(id, c));
   // Preview card: a lightweight popover with a one-click install/update that
   // targets the first available client, plus a link into the full detail view.
   const previewSkill = preview
@@ -137,7 +138,8 @@ export function SkillLibrary({
   const previewAgent = previewAgents.includes("codex")
     ? "codex"
     : previewAgents[0];
-  const previewInstalled = !!preview && installedFor(preview);
+  const previewAgentInstalled =
+    !!preview && !!previewAgent && clientInstalled(preview, previewAgent);
   const previewUpdate = !!preview && !!data?.updates.includes(preview);
   const needsProbe = agent === "claude-code" && !!current?.mcp.length && !settings;
   useEffect(() => {
@@ -229,7 +231,7 @@ export function SkillLibrary({
       (!recording || (historical(s) && (all || recommended(s)))) &&
       (!filter ||
         (filter === "installed"
-          ? installedFor(s.id)
+          ? installedFor(s.id, s.agents)
           : filter === "update"
             ? data?.updates.includes(s.id)
             : !!data?.records.claude_exports[s.id])) &&
@@ -643,11 +645,6 @@ export function SkillLibrary({
                         <div className="skill-row-copy">
                           <strong className="text-sm">
                             {s.name}
-                            {installedFor(s.id) && (
-                              <span className="skill-badge skill-badge-installed">
-                                {label("installed")}
-                              </span>
-                            )}
                             {data?.updates.includes(s.id) && (
                               // Chat-list style dot: marks a skill with a newer
                               // catalog version so the user opens it to update.
@@ -663,12 +660,28 @@ export function SkillLibrary({
                             {s.description}
                           </p>
                         </div>
-                        <span className="skill-client">
-                          {s.agents.join(" · ")}
+                        <span className="skill-clients justify-end">
+                          {s.agents.map((a) => (
+                            <span
+                              key={a}
+                              className={cn(
+                                "skill-client",
+                                clientInstalled(s.id, a) && "skill-client-on",
+                              )}
+                              title={label(
+                                clientInstalled(s.id, a)
+                                  ? "installed"
+                                  : "notInstalled",
+                              )}
+                            >
+                              {clientInstalled(s.id, a) && (
+                                <Check size={12} aria-hidden="true" />
+                              )}
+                              {a}
+                            </span>
+                          ))}
                         </span>
                         <span className="skill-row-state">
-                          {data?.records.claude_exports[s.id] &&
-                            label("exported")}{" "}
                           {!listed.some((l) => l.id === s.id) &&
                             label("removed")}
                         </span>
@@ -698,14 +711,28 @@ export function SkillLibrary({
             <p className="text-sm leading-relaxed text-kw-text-secondary">
               {previewSkill.description}
             </p>
-            <p className="text-xs text-kw-text-muted">
-              {previewSkill.version} · {previewSkill.agents.join(" · ")}
-            </p>
-            {previewInstalled && (
-              <span className="skill-badge skill-badge-installed">
-                {label("installed")}
-              </span>
-            )}
+            <p className="text-xs text-kw-text-muted">{previewSkill.version}</p>
+            <div className="skill-clients pt-1">
+              {previewSkill.agents.map((a) => (
+                <span
+                  key={a}
+                  className={cn(
+                    "skill-client",
+                    clientInstalled(previewSkill.id, a) && "skill-client-on",
+                  )}
+                  title={label(
+                    clientInstalled(previewSkill.id, a)
+                      ? "installed"
+                      : "notInstalled",
+                  )}
+                >
+                  {clientInstalled(previewSkill.id, a) && (
+                    <Check size={12} aria-hidden="true" />
+                  )}
+                  {a}
+                </span>
+              ))}
+            </div>
           </div>
           <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
             {btn(
@@ -720,7 +747,9 @@ export function SkillLibrary({
             {previewAgent && (
               <KiwordButton
                 disabled={
-                  previewAgent !== "claude" && previewInstalled && !previewUpdate
+                  previewAgent !== "claude" &&
+                  previewAgentInstalled &&
+                  !previewUpdate
                 }
                 onClick={() =>
                   void previewAction(
@@ -735,7 +764,7 @@ export function SkillLibrary({
                 {label(
                   previewAgent === "claude"
                     ? "export"
-                    : previewInstalled
+                    : previewAgentInstalled
                       ? previewUpdate
                         ? "update"
                         : "installed"

@@ -137,25 +137,20 @@
 .skill-row-state:empty {
   display: none;
 }
-/* Installed pill sits next to the skill name so the state is obvious at a
-   glance; a plain status word in the row tail was too easy to miss. */
-.skill-badge {
+/* Installation state is shown per client, so one skill can read as installed
+   for Codex but not for Claude Code at a glance. */
+.skill-clients {
   display: inline-flex;
   align-items: center;
-  padding: 0 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 18px;
-  vertical-align: middle;
-  white-space: nowrap;
+  gap: 8px;
+  flex-wrap: wrap;
 }
-.skill-row-copy strong .skill-badge {
-  margin-inline-start: 8px;
-}
-.skill-badge-installed {
+.skill-client-on {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   color: var(--kw-color-success);
-  background: color-mix(in srgb, var(--kw-color-success) 15%, transparent);
+  font-weight: 600;
 }
 .skill-detail,
 .skill-editor {
