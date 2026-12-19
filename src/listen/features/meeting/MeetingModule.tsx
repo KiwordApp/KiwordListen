@@ -40,6 +40,25 @@ import type { RecordTabId } from "@listen/features/record/RecordTabs";
 // is still in flight (each success releases the gate via a state event).
 type PendingAction = "start" | "import" | "pause" | "resume" | "stop" | "cancel";
 
+// The file picker offers every format the backend decoder accepts. A dropped
+// file of any type is still tried, so the filter only shapes the dialog.
+const IMPORT_EXTENSIONS = [
+  "mp3",
+  "m4a",
+  "aac",
+  "wav",
+  "flac",
+  "ogg",
+  "oga",
+  "opus",
+  "aif",
+  "aiff",
+  "mp4",
+  "m4v",
+  "mov",
+  "webm",
+];
+
 interface MeetingModuleProps {
   /** Called once per completed session with its meeting id so ListenApp can
    *  open that meeting's transcript. `null` when the session never revealed an
@@ -47,11 +66,21 @@ interface MeetingModuleProps {
   onSessionComplete?: (meetingId: number | null) => void;
   /** Opens Settings → Models so the user can download a speech model. */
   onOpenModelSettings?: () => void;
+  /** A file path dropped onto the app, to import as an offline session
+   *  (openspec: add-listen-audio-import). The shell sets it on a window drop
+   *  and the module consumes it once, the same one-shot hand-off History uses
+   *  for `openMeetingId`. */
+  pendingImportPath?: string | null;
+  /** Called once the pending import has been handled, so the shell can clear
+   *  it. */
+  onImportPathConsumed?: () => void;
 }
 
 export function MeetingModule({
   onSessionComplete,
   onOpenModelSettings,
+  pendingImportPath = null,
+  onImportPathConsumed,
 }: MeetingModuleProps) {
   const { t } = useTranslation();
 
@@ -488,14 +517,48 @@ export function MeetingModule({
     // Pending releases when the Recording event arrives.
   };
 
-  // Import a recorded audio file as an offline session (openspec:
-  // add-listen-audio-import): the backend decodes the WAV and drives it
-  // through the same pipeline a Meeting uses, so progress and the outcome
+  // Import a local audio or video file as an offline session (openspec:
+  // add-listen-audio-import): the backend decodes it to 16 kHz mono and drives
+  // it through the same pipeline a Meeting uses, so progress and the outcome
   // arrive on the existing session-state event exactly like a live session.
+  // The caller holds the pending gate.
+  const runImport = useCallback(
+    async (path: string) => {
+      setError(null);
+      setModelMissing(false);
+      setPending("import");
+      // A session cannot transcribe without a downloaded model; probe up front
+      // so a missing model is surfaced as actionable guidance (same as onStart).
+      const models = await commands.getAvailableModels();
+      if (models.status === "ok" && !models.data.some((m) => m.is_downloaded)) {
+        setPending(null);
+        setModelMissing(true);
+        return;
+      }
+      const res = await commands.startListenImportSession(path);
+      if (res.status === "error") {
+        setPending(null);
+        if (res.error.includes("no downloaded transcription model")) {
+          setModelMissing(true);
+        } else {
+          setError(`${t("listen.meeting.importError")} (${res.error})`);
+        }
+        return;
+      }
+      setTranscripts([]);
+      setCaptions([]);
+      setTranscriptError(null);
+      setLoopbackSilent(false);
+      setTab("transcript");
+      setMeetingId(null);
+      historyCutoffRef.current = 0;
+      // Pending releases when the Recording event arrives.
+    },
+    [t],
+  );
+
   const onImport = async () => {
     if (busy) return;
-    setError(null);
-    setModelMissing(false);
     // Gate the controls while the native picker is open too, so a second
     // click cannot slip a start in behind the dialog.
     setPending("import");
@@ -503,40 +566,32 @@ export function MeetingModule({
       multiple: false,
       directory: false,
       filters: [
-        { name: t("listen.meeting.importFilter"), extensions: ["wav"] },
+        {
+          name: t("listen.meeting.importFilter"),
+          extensions: IMPORT_EXTENSIONS,
+        },
       ],
     });
     if (typeof picked !== "string") {
       setPending(null);
       return;
     }
-    // A session cannot transcribe without a downloaded model; probe up front
-    // so a missing model is surfaced as actionable guidance (same as onStart).
-    const models = await commands.getAvailableModels();
-    if (models.status === "ok" && !models.data.some((m) => m.is_downloaded)) {
-      setPending(null);
-      setModelMissing(true);
-      return;
-    }
-    const res = await commands.startListenImportSession(picked);
-    if (res.status === "error") {
-      setPending(null);
-      if (res.error.includes("no downloaded transcription model")) {
-        setModelMissing(true);
-      } else {
-        setError(`${t("listen.meeting.importError")} (${res.error})`);
-      }
-      return;
-    }
-    setTranscripts([]);
-    setCaptions([]);
-    setTranscriptError(null);
-    setLoopbackSilent(false);
-    setTab("transcript");
-    setMeetingId(null);
-    historyCutoffRef.current = 0;
-    // Pending releases when the Recording event arrives.
+    await runImport(picked);
   };
+
+  // A file dropped onto the app imports through the same path as the picker.
+  // The shell hands the path over once; wait for the first session state (so
+  // the guards are meaningful), then consume it. A live or in-flight session
+  // owns the controls, so a drop then would only be rejected by the backend.
+  const onImportPathConsumedRef = useRef(onImportPathConsumed);
+  onImportPathConsumedRef.current = onImportPathConsumed;
+  useEffect(() => {
+    if (pendingImportPath === null) return;
+    if (session === null) return;
+    onImportPathConsumedRef.current?.();
+    if (pending !== null || activeState || state === "finalizing") return;
+    void runImport(pendingImportPath);
+  }, [pendingImportPath, session, pending, activeState, state, runImport]);
 
   const onPause = () =>
     void act("pause", "listen.meeting.pauseError", () =>

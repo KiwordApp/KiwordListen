@@ -465,7 +465,7 @@ fn session_deps(app: &AppHandle) -> SessionDeps {
     // loads on first use; a Listen session may be the very first consumer).
     // `transcribe` blocks until an in-flight load finishes, so the first
     // segment just waits it out instead of failing with "Model is not loaded".
-    tm.initiate_model_load();
+    tm.initiate_model_load(true);
     let transcriber: SegmentTranscriber = {
         let tm = Arc::clone(&tm);
         Arc::new(move |pcm: Vec<f32>| {
@@ -630,17 +630,17 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Start an offline Import session from a 16 kHz mono 16-bit PCM WAV and
-    /// drive it to completion in the background. The file is opened and
-    /// validated before the session starts, so an unsupported file is rejected
-    /// here with the shared format message and leaves no meeting behind. On
-    /// success the decoded samples stream into the pipeline as the lone
-    /// far-side (loopback) track and, once the file is drained, the session is
-    /// stopped so the meeting persists exactly like a finished live one. The
-    /// existing session-state events carry progress (`Recording` ->
+    /// Start an offline Import session from a local audio or video file and
+    /// drive it to completion in the background. The file is decoded to 16 kHz
+    /// mono before the session starts, so an unsupported or unreadable file is
+    /// rejected here with the shared decoder message and leaves no meeting
+    /// behind. On success the decoded samples stream into the pipeline as the
+    /// lone far-side (loopback) track and, once the file is drained, the
+    /// session is stopped so the meeting persists exactly like a finished live
+    /// one. The existing session-state events carry progress (`Recording` ->
     /// `Finalizing` -> `Done`), so no separate import event surface is needed.
     pub async fn start_import(&self, app: &AppHandle, path: &Path) -> anyhow::Result<()> {
-        let reader = super::import::open_import_wav(path)?;
+        let samples = super::import::decode_import(path)?;
         let deps = session_deps(app);
         let sender = self
             .start_import_with(
@@ -663,12 +663,12 @@ impl SessionManager {
 
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            // Decode on the blocking pool. The bounded track channel applies
+            // Feed on the blocking pool. The bounded track channel applies
             // backpressure up to the pipeline's ASR rate, and the mixer's
             // rendezvous tap keeps every frame, so speaker labels survive the
             // faster-than-realtime feed.
             let fed = tauri::async_runtime::spawn_blocking(move || {
-                super::import::feed_import(reader, &sender)
+                super::import::feed_import(samples, &sender)
             })
             .await;
             match fed {
