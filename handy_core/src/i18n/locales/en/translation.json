@@ -1260,6 +1260,8 @@
       "cancel": "Cancel",
       "back": "Back",
       "noSegments": "No transcript in this session.",
+      "export": "Export as Markdown",
+      "exportError": "Failed to export.",
       "speakers": {
         "title": "Speakers",
         "hint": "Name a speaker to link them to a person; the name then shows in every meeting with that person.",

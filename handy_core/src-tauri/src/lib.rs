@@ -841,6 +841,7 @@ pub fn run(cli_args: CliArgs) {
             notices::dismiss_overlay_notice,
             listen::commands::list_listen_meetings,
             listen::commands::get_listen_meeting,
+            listen::commands::save_listen_export_file,
             listen::commands::get_listen_transcript_page,
             listen::commands::search_listen_meetings,
             listen::commands::delete_listen_meeting,

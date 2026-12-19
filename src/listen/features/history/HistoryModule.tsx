@@ -4,9 +4,11 @@
 // (Transcript / My Note / AI Summary / Todo List) from features/record.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
+import { save } from "@tauri-apps/plugin-dialog";
 import { SkillLibrary } from "@listen/features/skills/SkillLibrary";
-import { ArrowLeft, Search, Trash2 } from "lucide-react";
+import { ArrowLeft, Download, Loader2, Search, Trash2 } from "lucide-react";
 import { commands } from "@/bindings";
 import type { MeetingDetail, MeetingSummary } from "@/bindings";
 import { Modal } from "@listen/ui/components/Modal";
@@ -43,15 +45,78 @@ function formatDuration(startMs: number, endMs: number | null): string {
   return h > 0 ? `${h}:${m}:${s}` : `${m}:${s}`;
 }
 
+// A meeting title becomes the export's file name, so characters Windows and
+// macOS forbid are replaced and an empty title still yields a usable name.
+function safeFileName(title: string): string {
+  const cleaned = title.replace(/[\\/:*?"<>|]/g, "_").trim();
+  return cleaned.length > 0 ? cleaned : "meeting";
+}
+
+// One meeting as a self-contained markdown document: metadata, then the AI
+// summary, transcript, user note and action items that exist. Headers are
+// translated so the file matches the app's current UI language.
+function buildMeetingMarkdown(detail: MeetingDetail, t: TFunction): string {
+  const lines: string[] = [`# ${detail.title}`, ""];
+  lines.push(
+    [
+      t(modeLabelKey(detail.mode)),
+      formatDateTime(detail.started_at),
+      formatDuration(detail.started_at, detail.ended_at),
+    ].join(" · "),
+    "",
+  );
+
+  const summary = detail.enhanced_summary ?? [];
+  if (summary.length > 0) {
+    lines.push(`## ${t("listen.record.tabs.aiSummary")}`, "");
+    for (const section of summary) {
+      lines.push(`### ${section.title}`, "", section.content, "");
+    }
+  }
+
+  if (detail.segments.length > 0) {
+    lines.push(`## ${t("listen.record.tabs.transcript")}`, "");
+    for (const seg of detail.segments) {
+      const speaker =
+        seg.speaker_name ??
+        seg.speaker_label ??
+        t("listen.history.unknownSpeaker");
+      lines.push(`**${speaker}** ${formatTimestamp(seg.start_ms)}`, "", seg.text, "");
+    }
+  }
+
+  const note = (detail.user_scratchpad ?? "").trim();
+  if (note.length > 0) {
+    lines.push(`## ${t("listen.record.tabs.myNote")}`, "", note, "");
+  }
+
+  const items = detail.action_items ?? [];
+  if (items.length > 0) {
+    lines.push(`## ${t("listen.record.tabs.todoList")}`, "");
+    for (const item of items) {
+      const box = item.status === "done" ? "x" : " ";
+      const assignee = item.assignee ? ` — ${item.assignee}` : "";
+      lines.push(`- [${box}] ${item.task}${assignee}`);
+    }
+    lines.push("");
+  }
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
 function MeetingList({
   meetings,
   hasQuery,
+  exportingId,
   onOpen,
+  onExport,
   onDelete,
 }: {
   meetings: MeetingSummary[] | null;
   hasQuery: boolean;
+  exportingId: number | null;
   onOpen: (meetingId: number) => void;
+  onExport: (meeting: MeetingSummary) => void;
   onDelete: (meeting: MeetingSummary) => void;
 }) {
   const { t } = useTranslation();
@@ -87,6 +152,21 @@ function MeetingList({
               {" · "}
               {t("listen.history.segmentsCount", { count: m.segment_count })}
             </span>
+          </KiwordButton>
+          <KiwordButton
+            variant="ghost"
+            size="icon"
+            onClick={() => onExport(m)}
+            disabled={exportingId !== null}
+            aria-label={t("listen.history.export")}
+            aria-busy={exportingId === m.id}
+            className="shrink-0"
+          >
+            {exportingId === m.id ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="h-4 w-4" aria-hidden="true" />
+            )}
           </KiwordButton>
           <KiwordButton
             variant="ghost"
@@ -204,6 +284,7 @@ export function HistoryModule({
   const [query, setQuery] = useState("");
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<MeetingSummary | null>(null);
+  const [exportingId, setExportingId] = useState<number | null>(null);
   const requestId = useRef(0);
 
   const refresh = useCallback(async (search: string) => {
@@ -266,6 +347,38 @@ export function HistoryModule({
     }
     if (detail?.id === deleteTarget.id) setDetail(null);
     void refresh(query);
+  };
+
+  // One meeting as a markdown file (FR-11): load the full detail, build the
+  // document, then let the user choose where the native save dialog writes it.
+  const exportMeeting = async (meeting: MeetingSummary) => {
+    if (exportingId !== null) return;
+    setExportingId(meeting.id);
+    try {
+      const res = await commands.getListenMeeting(meeting.id);
+      if (res.status === "error") {
+        setError(res.error);
+        return;
+      }
+      if (res.data === null) {
+        void refresh(query);
+        return;
+      }
+      const path = await save({
+        defaultPath: `${safeFileName(meeting.title)}.md`,
+        filters: [{ name: "Markdown", extensions: ["md"] }],
+      });
+      if (path === null) return;
+      const written = await commands.saveListenExportFile(
+        path,
+        buildMeetingMarkdown(res.data, t),
+      );
+      if (written.status === "error") {
+        setError(`${t("listen.history.exportError")} (${written.error})`);
+      }
+    } finally {
+      setExportingId(null);
+    }
   };
 
   return (
@@ -337,7 +450,9 @@ export function HistoryModule({
           <MeetingList
             meetings={meetings}
             hasQuery={query.trim().length > 0}
+            exportingId={exportingId}
             onOpen={(id) => void openDetail(id)}
+            onExport={(m) => void exportMeeting(m)}
             onDelete={setDeleteTarget}
           />
         )}

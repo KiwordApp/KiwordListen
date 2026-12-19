@@ -1073,6 +1073,20 @@ async getListenMeeting(meetingId: number) : Promise<Result<MeetingDetail | null,
 }
 },
 /**
+ * Writes the History export (markdown built on the frontend, so its headers
+ * follow the UI language) to the path the user picked in the native save
+ * dialog. Written through Rust because the fs plugin cannot reach a path
+ * outside the app data scope.
+ */
+async saveListenExportFile(path: string, contents: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("save_listen_export_file", { path, contents }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * A page of persisted segments immediately older than `before_start_ms`,
  * oldest first. Shaped like the live `ListenTranscriptEvent` so the status
  * overlay can merge stored history and live lines into one list (FR-5).

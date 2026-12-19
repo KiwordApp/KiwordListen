@@ -121,6 +121,16 @@ pub fn get_listen_meeting(
     storage.get_meeting(meeting_id).map_err(|e| e.to_string())
 }
 
+/// Writes the History export (markdown built on the frontend, so its headers
+/// follow the UI language) to the path the user picked in the native save
+/// dialog. Written through Rust because the fs plugin cannot reach a path
+/// outside the app data scope.
+#[tauri::command]
+#[specta::specta]
+pub fn save_listen_export_file(path: String, contents: String) -> Result<(), String> {
+    std::fs::write(&path, contents).map_err(|e| e.to_string())
+}
+
 /// Upper bound on a scroll-back page, clamped at the IPC boundary so a bad
 /// caller can never ask the database for an unbounded slice.
 const TRANSCRIPT_PAGE_MAX: u32 = 500;

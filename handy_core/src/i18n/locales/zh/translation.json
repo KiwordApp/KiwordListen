@@ -1257,6 +1257,8 @@
       "cancel": "取消",
       "back": "返回",
       "noSegments": "该会话没有转写内容。",
+      "export": "导出为 Markdown",
+      "exportError": "导出失败。",
       "speakers": {
         "title": "发言人",
         "hint": "给发言人命名后，同一个人在所有会议里都显示这个名字。",
