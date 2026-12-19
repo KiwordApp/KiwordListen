@@ -1163,7 +1163,7 @@ fn mic_activate() -> anyhow::Result<MicInput> {
     let config = device
         .default_input_config()
         .map_err(|e| anyhow!("failed to query the input device config: {e}"))?;
-    let in_rate = config.sample_rate().0;
+    let in_rate = config.sample_rate();
     let channels = config.channels();
 
     let (stream, consumer) = match config.sample_format() {
@@ -1188,17 +1188,17 @@ fn mic_activate() -> anyhow::Result<MicInput> {
 fn build_mic_stream<T>(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
-) -> Result<(cpal::Stream, Consumer<f32>), cpal::BuildStreamError>
+) -> Result<(cpal::Stream, Consumer<f32>), cpal::Error>
 where
     T: Sample + SizedSample + Copy + Send + 'static,
     f32: cpal::FromSample<T>,
 {
     let channels = config.channels() as usize;
-    let ring_capacity = config.sample_rate().0 as usize * channels * MIC_RING_SECONDS;
+    let ring_capacity = config.sample_rate() as usize * channels * MIC_RING_SECONDS;
     let (mut producer, consumer) = RingBuffer::new(ring_capacity);
 
     let stream = device.build_input_stream(
-        &config.clone().into(),
+        config.clone().into(),
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             let writable = producer.slots().min(data.len());
             if writable == 0 {

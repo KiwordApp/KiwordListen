@@ -476,9 +476,9 @@ pub async fn start_listen_session(
         .map_err(|e| e.to_string())
 }
 
-/// Start an offline import session from a local WAV. The file is validated
-/// (16 kHz mono 16-bit PCM) before the session starts, so an unsupported file
-/// is rejected with the shared format message and leaves no meeting behind.
+/// Start an offline import session from a local audio or video file. The file
+/// is decoded to 16 kHz mono before the session starts, so an unsupported file
+/// is rejected with the shared decoder message and leaves no meeting behind.
 /// Progress and outcome arrive through the existing `ListenSessionStateEvent`
 /// (`Recording` while the file streams in, then `Finalizing`/`Done`), so the
 /// meeting UI keeps its single source of truth.

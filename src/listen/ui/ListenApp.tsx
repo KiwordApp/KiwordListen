@@ -1,7 +1,7 @@
 import { SkillLibrary } from "@listen/features/skills/SkillLibrary";
 import { SkillsNavBadge } from "@listen/features/skills/SkillsNavBadge";
 import { checkSkillCatalog, warmSkillCatalog } from "@listen/features/skills/skillCatalogStore";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   BookUser,
@@ -20,6 +20,7 @@ import { McpSettingsModule } from "@listen/features/mcp-settings/McpSettingsModu
 import { PeopleModule } from "@listen/features/people/PeopleModule";
 import { KiwordButton } from "./components/KiwordButton";
 import { KiwordLogo } from "./components/icons/KiwordLogo";
+import { ListenDropOverlay } from "./components/ListenDropOverlay";
 import { cn } from "./utils/cn";
 
 // Top-level kiword shell (design §3.4 ①): the whole product is kiword. The
@@ -52,7 +53,18 @@ const NAV_ITEMS: ReadonlyArray<{
 interface ListenAppProps {
   /** Renders one settings section's content; owned by App.tsx because the
    *  debug section needs its onboarding-preview state. */
-  renderSettingsContent?: (section: SidebarSection) => ReactNode;
+  renderSettingsContent?: (
+    section: SidebarSection,
+    context: SettingsRenderContext,
+  ) => ReactNode;
+}
+
+/** Navigation the shell hands to the settings content it renders. */
+export interface SettingsRenderContext {
+  /** Move the Settings sub-navigation to another section. */
+  setSection: (section: SidebarSection) => void;
+  /** Leave Settings and open the History module. */
+  showHistory: () => void;
 }
 
 // Sub-navigation for the Settings module: same visual language as the
@@ -67,8 +79,8 @@ function KiwordSettingsNav({
   const { t } = useTranslation();
   const { settings } = useSettings();
 
-  // History is hidden on purpose: the Home module already owns transcription
-  // history, so a second history entry inside Settings was confusing. This is
+  // History is hidden on purpose: the kiword shell owns its own History
+  // module, so a second history entry inside Settings was confusing. This is
   // a kiword product decision, not an upstream bug — do not "restore" it.
   const sections = Object.entries(SECTIONS_CONFIG).filter(
     ([id, config]) => id !== "history" && config.enabled(settings),
@@ -116,11 +128,29 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
   // A meeting the People page asked History to open (D7); consumed once History
   // has switched to that detail.
   const [historyMeetingId, setHistoryMeetingId] = useState<number | null>(null);
+  // A file dropped onto the window, to import as an offline meeting. The
+  // Meeting module consumes it once (openspec: add-listen-audio-import).
+  const [pendingImportPath, setPendingImportPath] = useState<string | null>(
+    null,
+  );
 
   const openMeeting = (meetingId: number) => {
     setHistoryMeetingId(meetingId);
     setActive("history");
   };
+
+  // Stable so the drop overlay does not re-subscribe on every render.
+  const handleDropped = useCallback((paths: string[]) => {
+    // A session transcribes one file at a time, so the first dropped file
+    // starts the import; the rest are dropped.
+    const path = paths[0];
+    if (!path) return;
+    setPendingImportPath(path);
+    setActive("meeting");
+  }, []);
+
+  // Stable for the settings footer, which never needs to re-bind.
+  const showHistory = useCallback(() => setActive("history"), []);
 
   return (
     <div className="kiword-theme flex h-screen cursor-default select-none bg-kw-bg-page text-kw-text-primary">
@@ -162,7 +192,10 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
                 the embedded settings content and its footer; the nav above
                 already speaks kw tokens natively (design §2.3). */}
             <div className="kiword-legacy-override flex min-h-0 flex-1 flex-col">
-              {renderSettingsContent?.(settingsSection)}
+              {renderSettingsContent?.(settingsSection, {
+                setSection: setSettingsSection,
+                showHistory,
+              })}
             </div>
           </div>
         ) : active === "skills" ? <SkillLibrary /> : active === "meeting" ? (
@@ -176,6 +209,8 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
               setSettingsSection("models");
               setActive("settings");
             }}
+            pendingImportPath={pendingImportPath}
+            onImportPathConsumed={() => setPendingImportPath(null)}
           />
         ) : active === "history" ? (
           <HistoryModule
@@ -186,6 +221,9 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
           <PeopleModule onOpenMeeting={openMeeting} />
         ) : null}
       </main>
+      {/* A dropped file imports into a Listen meeting, not Handy's
+          transcription history (openspec: add-listen-audio-import). */}
+      <ListenDropOverlay onFiles={handleDropped} />
     </div>
   );
 }

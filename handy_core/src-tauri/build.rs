@@ -19,6 +19,14 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/Listen:$ORIGIN/../lib");
     }
 
+    // CPAL (handy-recorder's and rodio's) links two CoreAudio functions that
+    // only exist on macOS 14.2+. Weak-link the framework so Handy still
+    // launches on older macOS (minimumSystemVersion is 10.15).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,CoreAudio");
+        link_clang_rt_osx();
+    }
+
     // Stage transcribe-cpp's shared runtime libraries (and the dlopen'd ggml
     // backend modules) for the installer. Self-gates on the shared /
     // dynamic-backends posture used by Linux and Windows; it's a no-op for the
@@ -27,7 +35,7 @@ fn main() {
 
     // When ORT is dynamically linked (Windows CI sets ORT_LIB_LOCATION +
     // ORT_PREFER_DYNAMIC_LINK to a baseline ONNX Runtime), ship its onnxruntime.dll
-    // next to Handy.exe so the app loads our baseline build instead of statically
+    // next to Listen.exe so the app loads our baseline build instead of statically
     // embedding pyke's /arch:AVX2 one (which crashes at startup on pre-Haswell CPUs).
     stage_onnxruntime_dll();
 
@@ -46,10 +54,8 @@ fn main() {
             tauri_build::WindowsAttributes::new()
         };
 
-    tauri_build::try_build(
-        tauri_build::Attributes::new().windows_attributes(windows_attributes),
-    )
-    .expect("failed to run tauri-build");
+    tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows_attributes))
+        .expect("failed to run tauri-build");
 }
 
 /// Embed the application manifest into every link target (Windows only).
@@ -58,7 +64,7 @@ fn main() {
 /// windows-app-manifest.xml (a Common-Controls v6 dependency).
 ///
 /// Why we do it instead of tauri-build: the test harness exe links the same
-/// code as `handy.exe` and therefore statically imports `TaskDialogIndirect`,
+/// code as `Listen.exe` and therefore statically imports `TaskDialogIndirect`,
 /// which only comctl32 v6 exports. cargo's test binaries would get no
 /// RT_MANIFEST resource (tauri-build scopes its embedding to bins via
 /// `cargo:rustc-link-arg-bins`, and cargo has no linker-arg flavor reaching a
@@ -117,6 +123,79 @@ fn assert_staged_dll_size(source: &std::path::Path, staged: &std::path::Path) {
     );
 }
 
+/// Stage the dynamically linked ONNX Runtime DLL next to `Listen.exe` for
+/// Windows bundling.
+///
+/// No-op unless `ORT_PREFER_DYNAMIC_LINK` + `ORT_LIB_LOCATION` are set for a
+/// Windows target — i.e. the CI dynamic-link path. A plain static build (no env)
+/// skips this and keeps the ORT embedded by ort-sys, and non-Windows targets
+/// bundle their ORT elsewhere (see build.yml frameworks/deb.files steps), so they
+/// are ignored here.
+fn stage_onnxruntime_dll() {
+    use std::path::PathBuf;
+
+    println!("cargo:rerun-if-env-changed=ORT_LIB_LOCATION");
+    println!("cargo:rerun-if-env-changed=ORT_PREFER_DYNAMIC_LINK");
+
+    if std::env::var_os("ORT_PREFER_DYNAMIC_LINK").is_none() {
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let Some(lib_location) = std::env::var_os("ORT_LIB_LOCATION") else {
+        return;
+    };
+
+    let src = PathBuf::from(&lib_location).join("onnxruntime.dll");
+    if !src.exists() {
+        panic!(
+            "ORT_PREFER_DYNAMIC_LINK is set but {} does not exist; a dynamic ORT \
+             build must supply onnxruntime.dll to bundle",
+            src.display()
+        );
+    }
+
+    // transcribe-libs/ is already created by stage_transcribe_runtime_libs() on the
+    // Windows x86_64 dynamic-backends build and bundled by tauri.windows.conf.json;
+    // create it defensively so this is self-contained.
+    let dest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("transcribe-libs");
+    std::fs::create_dir_all(&dest_dir).expect("create transcribe-libs staging dir");
+    let staged = dest_dir.join("onnxruntime.dll");
+    std::fs::copy(&src, &staged).unwrap_or_else(|e| panic!("copy {}: {e}", src.display()));
+    assert_staged_dll_size(&src, &staged);
+    println!("cargo:warning=Staged onnxruntime.dll for Windows bundling");
+}
+
+/// Link clang's compiler runtime, which provides `__isPlatformVersionAtLeast`.
+///
+/// ggml-metal guards newer Metal APIs with `@available`. When the deployment
+/// target is older than the SDK (CI builds for macOS 11.0), clang lowers those
+/// checks to calls into `libclang_rt.osx.a`, which rustc does not link
+/// (`-nodefaultlibs`). ort-sys used to add it for its own static ONNX Runtime;
+/// without ORT, Handy has to. Local builds targeting the host macOS fold the
+/// checks away, which is why only CI hit the undefined symbol.
+fn link_clang_rt_osx() {
+    let output = std::process::Command::new("clang")
+        .arg("--print-resource-dir")
+        .output()
+        .expect("run `clang --print-resource-dir` to locate libclang_rt.osx.a");
+    assert!(
+        output.status.success(),
+        "`clang --print-resource-dir` failed; cannot locate libclang_rt.osx.a"
+    );
+    let resource_dir = String::from_utf8(output.stdout).expect("clang resource dir is UTF-8");
+    let darwin_dir = std::path::Path::new(resource_dir.trim()).join("lib/darwin");
+    assert!(
+        darwin_dir.join("libclang_rt.osx.a").exists(),
+        "libclang_rt.osx.a not found in {}",
+        darwin_dir.display()
+    );
+    println!("cargo:rustc-link-search=native={}", darwin_dir.display());
+    println!("cargo:rustc-link-lib=static=clang_rt.osx");
+}
+
 /// Stage the MSVC runtime DLLs into `transcribe-libs/` for app-local deployment.
 ///
 /// Handy's native stack links the VC++ runtime dynamically (/MD). Shipping the
@@ -159,10 +238,8 @@ fn stage_vc_runtime_dlls() {
                     || lower.starts_with("vcruntime140")
                     || lower.starts_with("vcomp140"));
             if wanted {
-                let staged = dest.join(&name);
-                std::fs::copy(&src, &staged)
+                std::fs::copy(&src, dest.join(&name))
                     .unwrap_or_else(|e| panic!("copy {}: {e}", src.display()));
-                assert_staged_dll_size(&src, &staged);
                 copied.push(lower);
             }
         }
@@ -182,52 +259,6 @@ fn stage_vc_runtime_dlls() {
         "cargo:warning=Staged {} VC++ runtime DLL(s) for app-local deployment",
         copied.len()
     );
-}
-
-/// Copy the dynamically-linked ONNX Runtime `onnxruntime.dll` into the
-/// `transcribe-libs/` staging dir so `tauri.windows.conf.json` bundles it beside
-/// `Handy.exe` (Windows resolves DLLs from the executable's directory).
-///
-/// No-op unless `ORT_PREFER_DYNAMIC_LINK` + `ORT_LIB_LOCATION` are set for a Windows
-/// target — i.e. the CI dynamic-link path. A plain static build (no env) skips this
-/// and keeps the embedded ORT, and non-Windows targets bundle their ORT elsewhere
-/// (see build.yml frameworks/deb.files steps), so they are ignored here.
-fn stage_onnxruntime_dll() {
-    use std::path::PathBuf;
-
-    println!("cargo:rerun-if-env-changed=ORT_LIB_LOCATION");
-    println!("cargo:rerun-if-env-changed=ORT_PREFER_DYNAMIC_LINK");
-
-    if std::env::var_os("ORT_PREFER_DYNAMIC_LINK").is_none() {
-        return;
-    }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
-    let Some(lib_location) = std::env::var_os("ORT_LIB_LOCATION") else {
-        return;
-    };
-
-    let src = PathBuf::from(&lib_location).join("onnxruntime.dll");
-    if !src.exists() {
-        panic!(
-            "ORT_PREFER_DYNAMIC_LINK is set but {} does not exist; a dynamic ORT \
-             build must supply onnxruntime.dll to bundle",
-            src.display()
-        );
-    }
-
-    // transcribe-libs/ is already created by stage_transcribe_runtime_libs() on the
-    // Windows x86_64 dynamic-backends build and bundled by tauri.windows.conf.json;
-    // create it defensively so this is self-contained.
-    let dest_dir =
-        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("transcribe-libs");
-    std::fs::create_dir_all(&dest_dir).expect("create transcribe-libs staging dir");
-    let staged = dest_dir.join("onnxruntime.dll");
-    std::fs::copy(&src, &staged)
-        .unwrap_or_else(|e| panic!("copy {}: {e}", src.display()));
-    assert_staged_dll_size(&src, &staged);
-    println!("cargo:warning=Staged onnxruntime.dll for Windows bundling");
 }
 
 /// Stage transcribe-cpp's shared runtime libraries into `transcribe-libs/` so the
@@ -364,7 +395,8 @@ fn split_versioned_so(name: &str) -> Option<(&str, usize)> {
 /// Generate tray menu translations from frontend locale files.
 ///
 /// Source of truth: src/i18n/locales/*/translation.json
-/// The English "tray" section defines the struct fields.
+/// The English "tray" section defines the struct fields, plus every
+/// `errors.*Title` for notice titles.
 fn generate_tray_translations() {
     use std::collections::BTreeMap;
     use std::fs;
@@ -392,7 +424,16 @@ fn generate_tray_translations() {
         let content = fs::read_to_string(&json_path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
 
-        if let Some(tray) = parsed.get("tray").cloned() {
+        if let Some(mut tray) = parsed.get("tray").cloned() {
+            let titles = parsed
+                .get("errors")
+                .and_then(|errors| errors.as_object())
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| key.ends_with("Title"));
+            for (key, title) in titles {
+                tray[key] = title.clone();
+            }
             translations.insert(lang, tray);
         }
     }

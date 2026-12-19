@@ -1,11 +1,15 @@
-use rubato::{FftFixedIn, Resampler};
+use rubato::audioadapter::Adapter;
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 use std::time::Duration;
 
 // Make this a constant you can tweak
 const RESAMPLER_CHUNK_SIZE: usize = 1024;
+// Frames per chunk are mono: every wrapped buffer carries a single channel.
+const RESAMPLER_CHANNELS: usize = 1;
 
 pub struct FrameResampler {
-    resampler: Option<FftFixedIn<f32>>,
+    resampler: Option<Fft<f32>>,
     chunk_in: usize,
     in_buf: Vec<f32>,
     frame_samples: usize,
@@ -27,8 +31,19 @@ impl FrameResampler {
         let chunk_in = RESAMPLER_CHUNK_SIZE;
 
         let resampler = (in_hz != out_hz).then(|| {
-            FftFixedIn::<f32>::new(in_hz, out_hz, chunk_in, 1, 1)
-                .expect("Failed to create resampler")
+            // A fixed-input FFT resampler with a single sub-chunk reproduces the
+            // previous `FftFixedIn::new(in_hz, out_hz, chunk_in, 1, 1)` setup,
+            // including its reported output delay.
+            Fft::<f32>::new_custom(
+                in_hz,
+                out_hz,
+                chunk_in,
+                1,
+                RESAMPLER_CHANNELS,
+                WindowFunction::BlackmanHarris2,
+                FixedSync::Input,
+            )
+            .expect("Failed to create resampler")
         });
 
         Self {
@@ -59,16 +74,17 @@ impl FrameResampler {
 
             if self.in_buf.len() == self.chunk_in {
                 // let start = std::time::Instant::now();
-                if let Ok(out) = self
-                    .resampler
-                    .as_mut()
-                    .unwrap()
-                    .process(&[&self.in_buf[..]], None)
-                {
+                let input = InterleavedSlice::new(
+                    &self.in_buf[..],
+                    RESAMPLER_CHANNELS,
+                    self.in_buf.len(),
+                )
+                .expect("input buffer holds exactly one chunk");
+                if let Ok(out) = self.resampler.as_mut().unwrap().process(&input, None) {
                     // let duration = start.elapsed();
                     // log::debug!("Resampler took: {:?}", duration);
-                    self.out_count += out[0].len();
-                    self.emit_frames(&out[0], &mut emit);
+                    self.out_count += out.frames();
+                    self.emit_frames(&out.take_data(), &mut emit);
                 }
                 self.in_buf.clear();
             }
@@ -79,14 +95,16 @@ impl FrameResampler {
         if self.resampler.is_some() {
             // Process any remaining input samples (padded internally).
             if !self.in_buf.is_empty() {
-                let result = self
-                    .resampler
-                    .as_mut()
-                    .unwrap()
-                    .process_partial(Some(&[&self.in_buf[..]]), None);
+                let frames = self.in_buf.len();
+                let input = InterleavedSlice::new(&self.in_buf[..], RESAMPLER_CHANNELS, frames)
+                    .expect("input buffer holds the pending tail");
+                let result = self.resampler.as_mut().unwrap().process(
+                    &input,
+                    Some(&Indexing::new().partial_len(frames)),
+                );
                 if let Ok(out) = result {
-                    self.out_count += out[0].len();
-                    self.emit_frames(&out[0], &mut emit);
+                    self.out_count += out.frames();
+                    self.emit_frames(&out.take_data(), &mut emit);
                 }
                 // Drop the consumed input: a full in_buf would satisfy the
                 // next push()'s chunk check immediately, re-processing this
@@ -103,16 +121,21 @@ impl FrameResampler {
                 let mut rounds = 0;
                 while self.out_count < expected && rounds < 8 {
                     rounds += 1;
-                    let result = self
-                        .resampler
-                        .as_mut()
-                        .unwrap()
-                        .process_partial::<&[f32]>(None, None);
+                    // An empty input with `partial_len(0)` feeds a silent chunk.
+                    let silence: [f32; 0] = [];
+                    let input = InterleavedSlice::new(&silence, RESAMPLER_CHANNELS, 0)
+                        .expect("empty silence buffer");
+                    let result = self.resampler.as_mut().unwrap().process(
+                        &input,
+                        Some(&Indexing::new().partial_len(0)),
+                    );
                     match result {
                         Ok(out) => {
-                            let take = (expected - self.out_count).min(out[0].len());
+                            let produced = out.frames();
+                            let take = (expected - self.out_count).min(produced);
                             self.out_count += take;
-                            self.emit_frames(&out[0][..take], &mut emit);
+                            let data = out.take_data();
+                            self.emit_frames(&data[..take], &mut emit);
                         }
                         Err(_) => break,
                     }
