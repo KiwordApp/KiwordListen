@@ -844,6 +844,8 @@ pub fn run(cli_args: CliArgs) {
             listen::commands::get_listen_transcript_page,
             listen::commands::search_listen_meetings,
             listen::commands::delete_listen_meeting,
+            listen::commands::save_listen_note_attachment,
+            listen::commands::resolve_listen_note_attachment,
             listen::commands::update_listen_meeting_scratchpad,
             listen::commands::update_listen_meeting_summary,
             listen::commands::list_listen_speakers,

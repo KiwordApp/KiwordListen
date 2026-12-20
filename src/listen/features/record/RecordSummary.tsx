@@ -226,6 +226,9 @@ export const RecordSummary = memo(function RecordSummary({
           key={editorKey}
           initialBlocks={initialBlocks}
           ariaLabel={t("listen.record.tabs.aiSummary")}
+          // Attachments belong to My Note only, so the summary never accepts
+          // a new image; existing references still render.
+          meetingId={null}
           onSettled={onSettled}
           onPendingChange={onPendingChange}
         />

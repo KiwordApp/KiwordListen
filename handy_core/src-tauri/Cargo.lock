@@ -2544,6 +2544,7 @@ dependencies = [
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "transcribe-cpp",
+ "uuid",
  "webkit2gtk-sys",
  "webview2-com",
  "whatlang",

@@ -27,7 +27,7 @@
 //   table by `item_key`, keeping each item's id stable across writes (D6)
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rmcp::{
@@ -862,9 +862,12 @@ impl ListenServer {
                        start/end times, attendee identities (personId, current display name, \
                        spoke, and person/shared kind, including silently present attendees), the \
                        user scratchpad, the AI-enhanced summary (as titled sections), AI action \
-                       items and the segment count. Returns an explicit error for unknown ids. \
-                       The raw transcript is NOT included; use get_transcript_segment for \
-                       speech slices."
+                       items and the segment count. Note images are local files: the scratchpad \
+                       is returned with their references resolved to absolute paths and an \
+                       attachments array lists the meeting's files (fileName and absolute path). \
+                       Only paths are returned, never image bytes. Returns an explicit error for \
+                       unknown ids. The raw transcript is NOT included; use get_transcript_segment \
+                       for speech slices."
     )]
     fn get_meeting_overview(
         &self,
@@ -903,6 +906,17 @@ impl ListenServer {
                 |row| row.get(0),
             )
             .map_err(query_err)?;
+
+        // Note images are local files next to the database: resolve the stored
+        // references to absolute paths and list the meeting's files, so the
+        // agent can read them itself. No image bytes cross the protocol.
+        let (scratchpad, attachments) = match attachment_root(&self.db_path) {
+            Some(root) => (
+                scratchpad.map(|note| resolve_note_attachments(&note, &root)),
+                list_meeting_attachments(&root, req.meeting_id),
+            ),
+            None => (scratchpad, Vec::new()),
+        };
 
         let summary = self.read_json_column::<Vec<SummarySection>>(
             &conn,
@@ -959,6 +973,7 @@ impl ListenServer {
                 "endedAt": ended_at,
                 "attendees": attendees,
                 "userScratchpad": scratchpad,
+                "attachments": attachments,
                 "enhancedSummary": summary,
                 "actionItems": action_items,
                 "segmentCount": segment_count,
@@ -1222,7 +1237,8 @@ impl ServerHandler for ListenServer {
         .with_instructions(
             "Access to the kiword Listen meeting database. Read tools: list_meetings \
              (meeting index, optionally by participant), get_meeting_overview (metadata, \
-             attendees, AI summary, action items, user scratchpad), get_transcript_segment \
+             attendees, AI summary, action items, user scratchpad with note-image references \
+             resolved to absolute local paths plus an attachments list), get_transcript_segment \
              (speech slices), search_meetings (FTS5 transcripts plus scratchpad/summary \
              search), get_live_transcript and get_active_participants (meeting in progress), \
              list_action_items (action items by assignee/requester/status/date across meetings) \
@@ -1334,6 +1350,76 @@ fn excerpt(text: &str, query: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// The attachment directory that sits next to `listen.db`. The app derives it
+/// from the same data root, so a portable relocation follows (design: the MCP
+/// server resolves references and lists files).
+fn attachment_root(db_path: &Path) -> Option<PathBuf> {
+    db_path.parent().map(|dir| dir.join("attachments"))
+}
+
+/// Rewrite every `attachments/<meeting_id>/<file>` reference in a note to its
+/// absolute path. The stored value is never touched, and a reference that
+/// would climb out of the attachments directory is left as written.
+fn resolve_note_attachments(note: &str, root: &Path) -> String {
+    // An image serializes as `![alt](attachments/<meeting_id>/<file>)`, so the
+    // destination's opening `](` is the marker; matching a bare `attachments/`
+    // would also rewrite an http(s) link that happens to contain the word.
+    const DEST_PREFIX: &str = "](attachments/";
+    // A reference ends at the first character that cannot be part of a path in
+    // a markdown destination, so `![alt](attachments/…)` stops at `)`.
+    fn is_reference_end(c: char) -> bool {
+        c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ']' | '}' | ',')
+    }
+
+    let mut out = String::with_capacity(note.len());
+    let mut rest = note;
+    while let Some(pos) = rest.find(DEST_PREFIX) {
+        out.push_str(&rest[..pos]);
+        out.push_str("](");
+        let after = &rest[pos + DEST_PREFIX.len()..];
+        let end = after.find(is_reference_end).unwrap_or(after.len());
+        let relative = &after[..end];
+        if relative.split('/').any(|segment| segment == "..") {
+            out.push_str("attachments/");
+            out.push_str(relative);
+        } else {
+            // Join segment by segment so the result uses the platform separator
+            // throughout; a plain `root.join(relative)` would keep the inner
+            // forward slashes of the reference on Windows.
+            let mut resolved = root.to_path_buf();
+            resolved.extend(relative.split('/').filter(|segment| !segment.is_empty()));
+            out.push_str(&resolved.to_string_lossy());
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every file in a meeting's attachment directory as `{ fileName, path }`,
+/// sorted by name. A missing directory reads as an empty list, so a meeting
+/// without attachments is not an error.
+fn list_meeting_attachments(root: &Path, meeting_id: i64) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(root.join(meeting_id.to_string())) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().map(|kind| kind.is_file()).unwrap_or(false))
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            serde_json::json!({
+                "fileName": path.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+                "path": path.to_string_lossy(),
+            })
+        })
+        .collect()
 }
 
 /// Map one `list_meetings` row to its JSON shape.
@@ -3334,6 +3420,68 @@ mod tests {
             .query_map([], |row| row.get::<_, String>(1)).expect("columns")
             .collect::<Result<_, _>>().expect("column names");
         assert!(columns.iter().all(|c| !c.contains("embed") && !c.contains("centroid")), "{columns:?}");
+    }
+
+    /// Like `seeded_db`, but inside its own directory, so the attachment root
+    /// this server derives from `db.parent()` belongs to this test alone.
+    fn seeded_db_in_own_dir(tag: &str, seed: impl FnOnce(&Connection)) -> (PathBuf, PathBuf) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "kiword-mcp-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("listen.db");
+        let conn = Connection::open(&path).expect("create temp db");
+        conn.execute_batch(SCHEMA_SQL).expect("apply schema");
+        seed(&conn);
+        (dir, path)
+    }
+
+    #[test]
+    fn overview_resolves_note_image_references_to_absolute_paths() {
+        let (dir, path) = seeded_db_in_own_dir("overview-attachments", |conn| {
+            let id = insert_meeting(conn, "meeting", 1, Some(2));
+            set_meeting_text(conn, "user_scratchpad", id, Some("![board](attachments/1/abc.png)"));
+        });
+        let stored = dir.join("attachments").join("1").join("abc.png");
+        std::fs::create_dir_all(stored.parent().unwrap()).expect("create attachment dir");
+        std::fs::write(&stored, b"png").expect("write attachment");
+
+        let server = ListenServer::new(path);
+        let overview = overview_json(&server, 1);
+
+        let note = overview["userScratchpad"].as_str().expect("note text");
+        assert!(note.contains(stored.to_string_lossy().as_ref()), "{note}");
+        assert!(!note.contains("](attachments/1/abc.png)"), "{note}");
+        assert_eq!(
+            overview["attachments"],
+            serde_json::json!([{ "fileName": "abc.png", "path": stored.to_string_lossy() }]),
+        );
+    }
+
+    #[test]
+    fn overview_reports_no_attachments_for_a_meeting_without_any() {
+        let (_dir, path) = seeded_db_in_own_dir("overview-no-attachments", |conn| {
+            insert_meeting(conn, "meeting", 1, Some(2));
+        });
+        let server = ListenServer::new(path);
+        let overview = overview_json(&server, 1);
+
+        assert_eq!(overview["attachments"], serde_json::json!([]));
+        assert_eq!(overview["userScratchpad"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn resolve_note_attachments_leaves_escaping_and_foreign_links_alone() {
+        let root = Path::new("/data/attachments");
+        for note in [
+            "![x](attachments/../../etc/passwd)",
+            "![x](https://example.com/attachments/a.png)",
+        ] {
+            assert_eq!(resolve_note_attachments(note, root), note);
+        }
     }
 }
 

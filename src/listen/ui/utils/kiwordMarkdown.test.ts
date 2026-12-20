@@ -43,4 +43,12 @@ describe("kiwordMarkdown codec", () => {
     expect(first).toBe(markdown);
     expect(second).toBe(first);
   });
+
+  test("an image reference survives a round trip unchanged", () => {
+    const reference = "attachments/12/9f3c0e2a-1b1a-4c3a-9d2e-8f6b5a4c3d2e.png";
+    const blocks = markdownToBlocks(`![whiteboard](${reference})`);
+    // The reference is parsed into an image block, so the schema accepts it.
+    expect(blocks.some((block) => block.type === "image")).toBe(true);
+    expect(blocksToMarkdown(blocks)).toContain(reference);
+  });
 });

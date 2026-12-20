@@ -1238,6 +1238,8 @@
       "notePlaceholder": "Start writing your notes…",
       "noteSaved": "Saved",
       "noteSaveError": "Failed to save.",
+      "noteImageUnsupported": "That file is not a supported image.",
+      "noteImageNeedsMeeting": "Images can be added once the meeting has started.",
       "summarySaved": "Saved",
       "summaryReloaded": "Reloaded",
       "summarySaveError": "Failed to save.",
