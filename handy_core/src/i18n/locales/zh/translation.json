@@ -1207,6 +1207,8 @@
       "importDropTitle": "拖放到此处进行导入",
       "importDropDescription": "它将作为一份新的会议字幕打开。",
       "importError": "导入音频文件失败。",
+      "importFormatsLabel": "支持的音频和视频格式",
+      "importFormats": "支持格式：{{formats}}",
       "modelMissingTitle": "尚未安装语音模型",
       "modelMissingHint": "请先下载一个语音模型，然后再开始会话。",
       "modelMissingAction": "前往模型设置",

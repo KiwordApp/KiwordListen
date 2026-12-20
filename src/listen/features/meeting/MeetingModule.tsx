@@ -6,7 +6,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { FileAudio, Loader2, Pause, Play, Square } from "lucide-react";
+import {
+  FileAudio,
+  HelpCircle,
+  Loader2,
+  Pause,
+  Play,
+  Square,
+} from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -96,6 +103,8 @@ export function MeetingModule({
   // Settings → Models instead of the backend's internal error string.
   const [modelMissing, setModelMissing] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  // Hover/focus tooltip listing the file formats the import decoder accepts.
+  const [showImportFormats, setShowImportFormats] = useState(false);
   const [micEnabled, setMicEnabled] = useState(true);
   const [appEnabled, setAppEnabled] = useState(true);
   const mode: SessionMode = appEnabled
@@ -149,6 +158,14 @@ export function MeetingModule({
   const activeState = state === "recording" || state === "paused";
   const activeMode =
     (activeState || state === "finalizing" ? session?.mode : mode) ?? mode;
+  // An import feeds the decoder far faster than real time, so the audio is
+  // fully decoded and segmented long before the single-engine ASR queue
+  // drains: the session flips to `Finalizing` while the last segments are
+  // still being transcribed. Keep the live transcript view (instead of the
+  // finalizing spinner) so those trailing lines stay visible until `done`.
+  // Live capture produces audio in real time, so its queue never backs up
+  // and it keeps the plain spinner.
+  const importFinalizing = state === "finalizing" && activeMode === "import";
   const busy = pending !== null || session === null;
   const requiresProcess = mode !== "dictation";
   const selected = requiresProcess
@@ -682,7 +699,7 @@ export function MeetingModule({
           </div>
         )}
 
-        {activeState ? (
+        {activeState || importFinalizing ? (
           <KiwordCard className="w-full max-w-4xl p-6">
             <div
               aria-live="polite"
@@ -833,6 +850,20 @@ export function MeetingModule({
                 </p>
               </div>
             )}
+            {importFinalizing ? (
+              // The import feed is already done and the backend is draining
+              // the ASR queue, so stop/discard no longer apply; show progress
+              // instead of dead controls while the last lines land.
+              <div className="mt-6 flex items-center gap-3" aria-live="polite">
+                <Loader2
+                  className="h-4 w-4 shrink-0 animate-spin text-kw-primary-500"
+                  aria-hidden="true"
+                />
+                <p className="text-sm text-kw-text-secondary">
+                  {t("listen.statusOverlay.finalizing")}
+                </p>
+              </div>
+            ) : (
             <div className="mt-6 flex items-center gap-2">
               {/* An import is not live capture, so pausing it is meaningless
                   (and would strand the decoder); offer stop/discard only. */}
@@ -895,6 +926,7 @@ export function MeetingModule({
                 {t("listen.meeting.discard")}
               </KiwordButton>
             </div>
+            )}
           </KiwordCard>
         ) : state === "finalizing" ? (
           <KiwordCard className="w-full max-w-xl p-6">
@@ -972,23 +1004,54 @@ export function MeetingModule({
                 )}
                 {t("listen.capture.start")}
               </KiwordButton>
-              <KiwordButton
-                variant="outline"
-                className="w-full"
-                onClick={() => void onImport()}
-                disabled={busy}
-                aria-busy={pending === "import"}
-              >
-                {pending === "import" ? (
-                  <Loader2
-                    className="h-4 w-4 animate-spin"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <FileAudio className="h-4 w-4" aria-hidden="true" />
-                )}
-                {t("listen.meeting.import")}
-              </KiwordButton>
+              <div className="flex items-center gap-2">
+                <KiwordButton
+                  variant="outline"
+                  className="flex-1"
+                  onClick={() => void onImport()}
+                  disabled={busy}
+                  aria-busy={pending === "import"}
+                >
+                  {pending === "import" ? (
+                    <Loader2
+                      className="h-4 w-4 animate-spin"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <FileAudio className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  {t("listen.meeting.import")}
+                </KiwordButton>
+                {/* The accepted formats are not obvious from the label, so a
+                    "?" reveals them on hover or keyboard focus. */}
+                <div className="relative">
+                  <KiwordButton
+                    variant="outline"
+                    size="icon"
+                    aria-label={t("listen.meeting.importFormatsLabel")}
+                    aria-describedby="listen-import-formats-hint"
+                    onMouseEnter={() => setShowImportFormats(true)}
+                    onMouseLeave={() => setShowImportFormats(false)}
+                    onFocus={() => setShowImportFormats(true)}
+                    onBlur={() => setShowImportFormats(false)}
+                  >
+                    <HelpCircle className="h-4 w-4" aria-hidden="true" />
+                  </KiwordButton>
+                  {showImportFormats && (
+                    <div
+                      id="listen-import-formats-hint"
+                      role="tooltip"
+                      className="absolute bottom-full right-0 z-20 mb-2 w-64 rounded-kw-md border border-kw-border bg-kw-bg-card p-3 text-xs text-kw-text-secondary shadow-kw-sm"
+                    >
+                      {t("listen.meeting.importFormats", {
+                        formats: IMPORT_EXTENSIONS.map((ext) =>
+                          ext.toUpperCase(),
+                        ).join(", "),
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           </KiwordCard>
         )}

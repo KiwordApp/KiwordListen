@@ -1210,6 +1210,8 @@
       "importDropTitle": "Drop to import",
       "importDropDescription": "It'll open as a new meeting transcript.",
       "importError": "Failed to import the audio file.",
+      "importFormatsLabel": "Supported audio and video formats",
+      "importFormats": "Supported formats: {{formats}}",
       "modelMissingTitle": "No speech model installed",
       "modelMissingHint": "Download a model before starting a session.",
       "modelMissingAction": "Open model settings",
