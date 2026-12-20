@@ -281,6 +281,9 @@ pub struct MeetingSummary {
 /// One stored segment as rendered in the detail view: display name resolved
 /// through the speakers table. `speaker_label` only carries historical
 /// joint labels from older builds; new rows always leave it NULL.
+/// `cluster_key` is the voice cluster the segment was attributed to, so a UI
+/// can offer naming that speaker right where the line is read; NULL for rows
+/// captured before clustering or with no attribution.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 pub struct StoredSegment {
     pub id: i64,
@@ -291,6 +294,7 @@ pub struct StoredSegment {
     pub text: String,
     pub chapter_title: Option<String>,
     pub is_overlapping: bool,
+    pub cluster_key: Option<String>,
 }
 
 /// One structured section of the AI-generated enhanced summary, written
@@ -636,8 +640,9 @@ impl StorageManager {
         };
         let mut stmt = conn.prepare(
             "SELECT seg.id, seg.speaker_name, seg.legacy_label, seg.start_ms, seg.end_ms,
-                    seg.text, seg.chapter_title, seg.is_overlapping
+                    seg.text, seg.chapter_title, seg.is_overlapping, raw.cluster_key
              FROM resolved_listen_segments seg
+             JOIN segments raw ON raw.id = seg.id
              WHERE seg.meeting_id = ?1
              ORDER BY seg.start_ms ASC",
         )?;
@@ -652,6 +657,7 @@ impl StorageManager {
                     text: row.get(5)?,
                     chapter_title: row.get(6)?,
                     is_overlapping: row.get(7)?,
+                    cluster_key: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -683,8 +689,9 @@ impl StorageManager {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT seg.id, seg.speaker_name, seg.legacy_label, seg.start_ms, seg.end_ms,
-                    seg.text, seg.chapter_title, seg.is_overlapping
+                    seg.text, seg.chapter_title, seg.is_overlapping, raw.cluster_key
              FROM resolved_listen_segments seg
+             JOIN segments raw ON raw.id = seg.id
              WHERE seg.meeting_id = ?1 AND seg.start_ms < ?2
              ORDER BY seg.start_ms DESC
              LIMIT ?3",
@@ -700,6 +707,7 @@ impl StorageManager {
                     text: row.get(5)?,
                     chapter_title: row.get(6)?,
                     is_overlapping: row.get(7)?,
+                    cluster_key: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

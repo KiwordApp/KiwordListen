@@ -1236,6 +1236,31 @@ async listenClearMeetingSpeaker(meetingId: number, clusterKey: string) : Promise
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Attribute one unresolved transcript line to a person, so a far-side line the
+ * live clustering left unknown can be named where it is read.
+ */
+async listenAssignMeetingSegment(meetingId: number, segmentId: number, name: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_assign_meeting_segment", { meetingId, segmentId, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Attribute several unresolved lines to one person at once: the far-side lines
+ * the clustering left unknown are often all one speaker, so this saves naming
+ * them one at a time.
+ */
+async listenAssignMeetingSegments(meetingId: number, segmentIds: number[], name: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_assign_meeting_segments", { meetingId, segmentIds, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async listenMergeMeetingSpeakers(meetingId: number, fromKey: string, intoKey: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("listen_merge_meeting_speakers", { meetingId, fromKey, intoKey }) };
@@ -1487,9 +1512,9 @@ async startListenSession(mode: SessionMode, processId: number | null) : Promise<
 }
 },
 /**
- * Start an offline import session from a local WAV. The file is validated
- * (16 kHz mono 16-bit PCM) before the session starts, so an unsupported file
- * is rejected with the shared format message and leaves no meeting behind.
+ * Start an offline import session from a local audio or video file. The file
+ * is decoded to 16 kHz mono before the session starts, so an unsupported file
+ * is rejected with the shared decoder message and leaves no meeting behind.
  * Progress and outcome arrive through the existing `ListenSessionStateEvent`
  * (`Recording` while the file streams in, then `Finalizing`/`Done`), so the
  * meeting UI keeps its single source of truth.
@@ -2439,8 +2464,11 @@ shared: boolean }
  * One stored segment as rendered in the detail view: display name resolved
  * through the speakers table. `speaker_label` only carries historical
  * joint labels from older builds; new rows always leave it NULL.
+ * `cluster_key` is the voice cluster the segment was attributed to, so a UI
+ * can offer naming that speaker right where the line is read; NULL for rows
+ * captured before clustering or with no attribution.
  */
-export type StoredSegment = { id: number; speaker_name: string | null; speaker_label: string | null; start_ms: number; end_ms: number; text: string; chapter_title: string | null; is_overlapping: boolean }
+export type StoredSegment = { id: number; speaker_name: string | null; speaker_label: string | null; start_ms: number; end_ms: number; text: string; chapter_title: string | null; is_overlapping: boolean; cluster_key: string | null }
 /**
  * Per-line caption event pushed to UIs during a streaming transcription run.
  * UIs build a "逐句字幕" view by tracking `line_id`:

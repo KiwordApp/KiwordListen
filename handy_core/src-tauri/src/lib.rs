@@ -856,6 +856,8 @@ pub fn run(cli_args: CliArgs) {
             listen::commands::listen_rename_meeting_speaker,
             listen::commands::listen_confirm_meeting_speaker,
             listen::commands::listen_clear_meeting_speaker,
+            listen::commands::listen_assign_meeting_segment,
+            listen::commands::listen_assign_meeting_segments,
             listen::commands::listen_merge_meeting_speakers,
             listen::commands::listen_merge_speakers,
             listen::commands::listen_set_speaker_attribution_mode,

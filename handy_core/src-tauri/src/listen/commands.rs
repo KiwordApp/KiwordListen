@@ -80,6 +80,37 @@ pub fn listen_clear_meeting_speaker(
     Ok(())
 }
 
+/// Attribute one unresolved transcript line to a person, so a far-side line the
+/// live clustering left unknown can be named where it is read.
+#[tauri::command]
+#[specta::specta]
+pub fn listen_assign_meeting_segment(
+    app: AppHandle, storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64, segment_id: i64, name: String,
+) -> Result<(), String> {
+    storage
+        .assign_segment_speaker(meeting_id, segment_id, &name)
+        .map_err(|e| e.to_string())?;
+    speakers_changed(&app, meeting_id);
+    Ok(())
+}
+
+/// Attribute several unresolved lines to one person at once: the far-side lines
+/// the clustering left unknown are often all one speaker, so this saves naming
+/// them one at a time.
+#[tauri::command]
+#[specta::specta]
+pub fn listen_assign_meeting_segments(
+    app: AppHandle, storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64, segment_ids: Vec<i64>, name: String,
+) -> Result<(), String> {
+    storage
+        .assign_segments_speaker(meeting_id, &segment_ids, &name)
+        .map_err(|e| e.to_string())?;
+    speakers_changed(&app, meeting_id);
+    Ok(())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn listen_merge_meeting_speakers(

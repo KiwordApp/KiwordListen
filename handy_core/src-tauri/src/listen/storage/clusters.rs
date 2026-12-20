@@ -215,6 +215,70 @@ impl StorageManager {
         })
     }
 
+    /// Attribute one transcript line to a person: the manual fix for a far-side
+    /// line the live clustering left unresolved, so it can be named right where
+    /// it is read.
+    pub fn assign_segment_speaker(&self, meeting: i64, segment_id: i64, name: &str) -> Result<()> {
+        self.assign_segments_speaker(meeting, &[segment_id], name)
+    }
+
+    /// Attribute several transcript lines to one person at once. The lines join
+    /// that person's cluster, or found one when they do not speak here yet, so
+    /// the Speakers card lists them like any other voice and the lines read as
+    /// their name. Far-side lines the clustering left unresolved often all come
+    /// from one person, so this saves naming them one at a time. Only a line
+    /// that carries no cluster can be moved: one the clustering already
+    /// attributed is renamed through its cluster, not split off a row at a time.
+    pub fn assign_segments_speaker(
+        &self, meeting: i64, segment_ids: &[i64], name: &str,
+    ) -> Result<()> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name != super::UNKNOWN_SPEAKER,
+            "choose a person's name"
+        );
+        ensure!(!segment_ids.is_empty(), "choose at least one line");
+        self.transaction(|tx| {
+            let person = naming::person_for_name(tx, name)?;
+            for &segment_id in segment_ids {
+                ensure!(
+                    tx.query_row(
+                        "SELECT 1 FROM segments WHERE id=?1 AND meeting_id=?2 AND cluster_key IS NULL",
+                        params![segment_id, meeting],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some(),
+                    "segment {segment_id} is not an unresolved line of meeting {meeting}"
+                );
+            }
+            // Reuse the person's cluster when they already speak here, so the lines
+            // land in the speaker the card already shows; otherwise found one.
+            let key = match Cluster::bound_key(tx, meeting, person)? {
+                Some(key) => key,
+                None => {
+                    let index: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(display_index), 0) + 1 FROM meeting_speakers
+                         WHERE meeting_id=?1",
+                        [meeting],
+                        |row| row.get(0),
+                    )?;
+                    let key = format!("s{}", index - 1);
+                    Cluster::ensure(tx, meeting, &key, index as usize)?;
+                    key
+                }
+            };
+            Cluster::bind(tx, meeting, &key, person, "manual", None)?;
+            for &segment_id in segment_ids {
+                tx.execute(
+                    "UPDATE segments SET cluster_key=?3 WHERE id=?1 AND meeting_id=?2",
+                    params![segment_id, meeting, &key],
+                )?;
+            }
+            sync_binding(tx, meeting, &key)
+        })
+    }
+
     pub fn merge_meeting_speakers(&self, meeting: i64, from: &str, into: &str) -> Result<()> {
         self.transaction(|tx| merge_keys(tx, meeting, from, into))
     }
@@ -504,5 +568,78 @@ mod tests {
             (backfilled.speaker_id, backfilled.name_source.as_deref()),
             (Some(john), Some("retro"))
         );
+    }
+
+    /// A line the clustering left unresolved can be attributed to a person by
+    /// hand: it joins a cluster bound to them, so the line shows their name and
+    /// the Speakers card lists them beside the other voices. A line that already
+    /// belongs to a cluster is refused: those are renamed through the cluster,
+    /// not split off one row at a time. The unknown speaker is not a choice.
+    #[test]
+    fn an_unresolved_line_can_be_assigned_to_a_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = storage.create_active_meeting("meeting", "assign", 0).unwrap();
+        storage
+            .transaction(|tx| Cluster::ensure(tx, meeting, "s0", 1).map(|_| ()))
+            .unwrap();
+
+        // The line the clustering left as Unknown Speaker (no cluster key).
+        let input = SegmentInput {
+            speaker_id: Some(storage.unknown_speaker_id()),
+            start_ms: 0,
+            end_ms: 1000,
+            text: "unattributed".into(),
+            chapter_title: None,
+            is_overlapping: false,
+        };
+        let id = storage
+            .transaction(|tx| Cluster::write_segment(tx, meeting, &input, None, None))
+            .unwrap();
+
+        storage.assign_segment_speaker(meeting, id, "Kevin").unwrap();
+        let (key, resolved): (Option<String>, String) = storage
+            .conn()
+            .query_row(
+                "SELECT raw.cluster_key, seg.speaker_name FROM resolved_listen_segments seg
+                 JOIN segments raw ON raw.id = seg.id WHERE seg.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((key.as_deref(), resolved.as_str()), (Some("s1"), "Kevin"));
+        // The new cluster is the Speakers card's next speaker, beside s0.
+        let survivors = storage.list_meeting_speakers(meeting).unwrap();
+        assert_eq!(survivors.len(), 2);
+        let kevin = survivors.iter().find(|s| s.display_name == "Kevin").unwrap();
+        assert_eq!((kevin.cluster_key.as_str(), kevin.speaker_id.is_some()), ("s1", true));
+
+        // A line the clustering already attributed belongs to its cluster.
+        let cluster = storage.meeting_speaker(meeting, "s0").unwrap();
+        let attributed = storage
+            .transaction(|tx| {
+                Cluster::write_segment(
+                    tx,
+                    meeting,
+                    &SegmentInput { speaker_id: None, ..input.clone() },
+                    Some(&cluster),
+                    None,
+                )
+            })
+            .unwrap();
+        assert!(storage.assign_segment_speaker(meeting, attributed, "Kevin").is_err());
+        // Two more lines for the same person join their existing cluster in one step.
+        let extra: Vec<i64> = (0..2)
+            .map(|_| {
+                storage
+                    .transaction(|tx| Cluster::write_segment(tx, meeting, &input, None, None))
+                    .unwrap()
+            })
+            .collect();
+        storage.assign_segments_speaker(meeting, &extra, "Kevin").unwrap();
+        assert_eq!(storage.list_meeting_speakers(meeting).unwrap().len(), 2);
+        assert!(storage
+            .assign_segment_speaker(meeting, id, "Unknown Speaker")
+            .is_err());
     }
 }
