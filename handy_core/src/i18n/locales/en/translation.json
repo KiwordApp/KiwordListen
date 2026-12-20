@@ -1282,6 +1282,24 @@
         "existingPlaceholder": "Pick a person",
         "coverage": "mic open {{percent}}%",
         "shared": "Shared account"
+      },
+      "playback": {
+        "play": "Play",
+        "pause": "Pause",
+        "seek": "Seek",
+        "jumpToPlayhead": "Jump to playhead"
+      },
+      "deleteRecording": "Delete recording",
+      "deleteRecordingConfirmTitle": "Delete recording",
+      "deleteRecordingConfirmBody": "Delete the saved recording for \"{{title}}\"? The transcript, speakers, and bookmarks stay.",
+      "deleteRecordingConfirmAction": "Delete",
+      "deleteRecordingError": "Failed to delete the recording.",
+      "highlight": {
+        "mark": "Bookmark",
+        "unmark": "Remove bookmark",
+        "only": "Bookmarks only",
+        "none": "No bookmarked lines yet.",
+        "error": "Failed to update the bookmark."
       }
     },
     "speakers": {
@@ -1398,6 +1416,19 @@
           "off": "Off",
           "shadow": "Log only",
           "on": "On"
+        }
+      },
+      "recordings": {
+        "group": "Recordings",
+        "save": {
+          "title": "Save recordings",
+          "description": "Keep a session's audio on this device so you can replay it alongside the transcript. When off, new sessions save no audio."
+        },
+        "retention": {
+          "title": "Keep recordings for",
+          "description": "Recordings older than this are deleted when Listen starts. The transcript and highlights stay.",
+          "unlimited": "Unlimited",
+          "days": "{{count}} days"
         }
       },
       "about": {

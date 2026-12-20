@@ -205,6 +205,31 @@ pub fn resolve_listen_note_attachment(app: AppHandle, reference: String) -> Resu
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Delete only a meeting's recording (FR: independent deletion): the transcript,
+/// speakers and highlights stay. A no-op when the meeting has no recording.
+#[tauri::command]
+#[specta::specta]
+pub fn delete_listen_meeting_audio(
+    storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64,
+) -> Result<(), String> {
+    storage.delete_audio(meeting_id).map_err(|e| e.to_string())
+}
+
+/// Mark or unmark one transcript line as a highlight (FR-9). Unmarking a line
+/// that is not highlighted is not an error.
+#[tauri::command]
+#[specta::specta]
+pub fn set_listen_segment_highlight(
+    storage: State<'_, Arc<StorageManager>>,
+    segment_id: i64,
+    highlighted: bool,
+) -> Result<(), String> {
+    storage
+        .set_segment_highlight(segment_id, highlighted, chrono::Utc::now().timestamp_millis())
+        .map_err(|e| e.to_string())
+}
+
 /// Set or clear the user scratchpad of a meeting (FR-5): `None` clears it.
 /// Unknown meeting ids surface as an explicit error string.
 #[tauri::command]
@@ -478,6 +503,35 @@ pub fn listen_set_speaker_attribution_mode(app: AppHandle, mode: SpeakerAttribut
     let _ = app.emit("settings-changed", serde_json::json!({
         "setting": "speaker_attribution_mode", "value": mode
     }));
+}
+
+/// D9: master switch for saved recordings. Off means a new session creates no
+/// recorder at all, so nothing is written to disk. Re-read at every session
+/// start, so the toggle applies to the next recording without a restart.
+#[tauri::command]
+#[specta::specta]
+pub fn change_save_recordings_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = crate::settings::get_settings(&app);
+    settings.save_recordings = enabled;
+    crate::settings::write_settings(&app, settings);
+    let _ = app.emit("settings-changed", serde_json::json!({
+        "setting": "save_recordings", "value": enabled
+    }));
+    Ok(())
+}
+
+/// D9: how many days a recording is kept; `None` keeps them indefinitely. The
+/// sweep runs at startup, so a change takes effect on the next launch.
+#[tauri::command]
+#[specta::specta]
+pub fn change_retention_days_setting(app: AppHandle, days: Option<u32>) -> Result<(), String> {
+    let mut settings = crate::settings::get_settings(&app);
+    settings.retention_days = days.filter(|d| *d > 0);
+    crate::settings::write_settings(&app, settings);
+    let _ = app.emit("settings-changed", serde_json::json!({
+        "setting": "retention_days", "value": days
+    }));
+    Ok(())
 }
 
 // Session lifecycle (FR-2/FR-3/FR-9). The command boundary validates the

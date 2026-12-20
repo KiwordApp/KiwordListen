@@ -1128,6 +1128,30 @@ async resolveListenNoteAttachment(reference: string) : Promise<Result<string, st
 }
 },
 /**
+ * Delete only a meeting's recording (FR: independent deletion): the transcript,
+ * speakers and highlights stay. A no-op when the meeting has no recording.
+ */
+async deleteListenMeetingAudio(meetingId: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_listen_meeting_audio", { meetingId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Mark or unmark one transcript line as a highlight (FR-9). Unmarking a line
+ * that is not highlighted is not an error.
+ */
+async setListenSegmentHighlight(segmentId: number, highlighted: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_listen_segment_highlight", { segmentId, highlighted }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Set or clear the user scratchpad of a meeting (FR-5): `None` clears it.
  * Unknown meeting ids surface as an explicit error string.
  */
@@ -1266,6 +1290,31 @@ async listenMergeSpeakers(fromId: number, intoId: number) : Promise<Result<null,
 },
 async listenSetSpeakerAttributionMode(mode: SpeakerAttributionMode) : Promise<void> {
     await TAURI_INVOKE("listen_set_speaker_attribution_mode", { mode });
+},
+/**
+ * D9: master switch for saved recordings. Off means a new session creates no
+ * recorder at all, so nothing is written to disk. Re-read at every session
+ * start, so the toggle applies to the next recording without a restart.
+ */
+async changeSaveRecordingsSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_save_recordings_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * D9: how many days a recording is kept; `None` keeps them indefinitely. The
+ * sweep runs at startup, so a change takes effect on the next launch.
+ */
+async changeRetentionDaysSetting(days: number | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_retention_days_setting", { days }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 },
 async createListenSpeaker(name: string) : Promise<Result<number, string>> {
     try {
@@ -1785,8 +1834,25 @@ auto_detect_meetings?: boolean;
  * FR: speaker-attribution grey release (design D10). `shadow` (default)
  * only records the cluster result alongside UIA; `on` applies it.
  */
-speaker_attribution_mode?: SpeakerAttributionMode }
+speaker_attribution_mode?: SpeakerAttributionMode; 
+/**
+ * Master switch for saved recordings (design D9): off means a session
+ * writes no audio file at all.
+ */
+save_recordings?: boolean; 
+/**
+ * How many days a recording is kept; `None` keeps them indefinitely. The
+ * startup sweep prunes recordings older than this and never touches the
+ * meeting or its transcript.
+ */
+retention_days?: number | null }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
+/**
+ * One meeting's saved recording (D4): the FLAC file on disk plus the metadata
+ * the detail view needs to reach it and to render its position and duration.
+ * `path` is the absolute file path handed to the asset protocol.
+ */
+export type AudioRecording = { meeting_id: number; path: string; codec: string; sample_rate: number; channels: number; duration_ms: number; bytes: number; created_at: number }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
 export type AutoUnavailableReason = 
 /**
@@ -2186,7 +2252,12 @@ export type McpStatusSnapshot = { claudeDesktop: McpClientStatus; claudeCode: Mc
  * the `tasks` table through `resolved_tasks` (null when the meeting has
  * none).
  */
-export type MeetingDetail = { id: number; mode: string; title: string; started_at: number; ended_at: number | null; user_scratchpad: string | null; enhanced_summary: SummarySection[] | null; action_items: ActionItem[] | null; calendar_event_id: string | null; folder_id: number | null; segments: StoredSegment[] }
+export type MeetingDetail = { id: number; mode: string; title: string; started_at: number; ended_at: number | null; user_scratchpad: string | null; enhanced_summary: SummarySection[] | null; action_items: ActionItem[] | null; calendar_event_id: string | null; folder_id: number | null; 
+/**
+ * The meeting's saved recording, `None` when it has none or its file is
+ * gone; the detail view hides playback in both cases (FR: graceful).
+ */
+audio: AudioRecording | null; segments: StoredSegment[] }
 /**
  * A confirmed meeting was detected (every pipeline layer passed). The
  * overlay prompt card and the Meetings picker listen for this.
@@ -2452,7 +2523,12 @@ shared: boolean }
  * through the speakers table. `speaker_label` only carries historical
  * joint labels from older builds; new rows always leave it NULL.
  */
-export type StoredSegment = { id: number; speaker_name: string | null; speaker_label: string | null; start_ms: number; end_ms: number; text: string; chapter_title: string | null; is_overlapping: boolean }
+export type StoredSegment = { id: number; speaker_name: string | null; speaker_label: string | null; start_ms: number; end_ms: number; text: string; chapter_title: string | null; is_overlapping: boolean; 
+/**
+ * Whether the user marked this line as a highlight (D7); read with the
+ * segments so the detail view can show and filter marks.
+ */
+highlighted: boolean }
 /**
  * Per-line caption event pushed to UIs during a streaming transcription run.
  * UIs build a "逐句字幕" view by tracking `line_id`:
