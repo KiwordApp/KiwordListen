@@ -1235,6 +1235,8 @@
       "notePlaceholder": "开始记录你的笔记…",
       "noteSaved": "已保存",
       "noteSaveError": "保存失败。",
+      "noteImageUnsupported": "该文件不是支持的图片格式。",
+      "noteImageNeedsMeeting": "会议开始后才能添加图片。",
       "summarySaved": "已保存",
       "summaryReloaded": "已重新加载",
       "summarySaveError": "保存失败。",

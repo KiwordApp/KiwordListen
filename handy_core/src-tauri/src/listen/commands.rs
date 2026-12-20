@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
+use super::attachments;
 use super::contacts::{ContactEntry, ContactProvider};
 use crate::adapters::meeting_detection::win_monitor::MeetingDetectedEvent;
 use super::processes::{ensure_process_eligible, list_capture_processes, CaptureProcess};
@@ -165,10 +166,43 @@ pub fn search_listen_meetings(
 #[tauri::command]
 #[specta::specta]
 pub fn delete_listen_meeting(
+    app: AppHandle,
     storage: State<'_, Arc<StorageManager>>,
     meeting_id: i64,
 ) -> Result<(), String> {
-    storage.delete_meeting(meeting_id).map_err(|e| e.to_string())
+    storage.delete_meeting(meeting_id).map_err(|e| e.to_string())?;
+    // Best-effort: leftover files must never fail the delete (design: a meeting
+    // delete removes its attachment directory).
+    if let Ok(root) = attachments::root(&app) {
+        attachments::remove_meeting(&root, meeting_id);
+    }
+    Ok(())
+}
+
+/// Copy an inserted image into the meeting's attachment directory and return
+/// the relative reference the note stores (change
+/// `add-listen-note-attachments`; design: the backend owns the path).
+#[tauri::command]
+#[specta::specta]
+pub fn save_listen_note_attachment(
+    app: AppHandle,
+    meeting_id: i64,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let root = attachments::root(&app).map_err(|e| e.to_string())?;
+    attachments::save(&root, meeting_id, &file_name, &bytes).map_err(|e| e.to_string())
+}
+
+/// Absolute path for an `attachments/...` reference, rejected when it would
+/// resolve outside the attachments root (design: render through
+/// `resolveFileUrl` + the asset protocol).
+#[tauri::command]
+#[specta::specta]
+pub fn resolve_listen_note_attachment(app: AppHandle, reference: String) -> Result<String, String> {
+    let root = attachments::root(&app).map_err(|e| e.to_string())?;
+    let path = attachments::resolve(&root, &reference).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// Set or clear the user scratchpad of a meeting (FR-5): `None` clears it.

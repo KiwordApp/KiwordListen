@@ -1102,6 +1102,32 @@ async deleteListenMeeting(meetingId: number) : Promise<Result<null, string>> {
 }
 },
 /**
+ * Copy an inserted image into the meeting's attachment directory and return
+ * the relative reference the note stores (change
+ * `add-listen-note-attachments`; design: the backend owns the path).
+ */
+async saveListenNoteAttachment(meetingId: number, fileName: string, bytes: number[]) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("save_listen_note_attachment", { meetingId, fileName, bytes }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Absolute path for an `attachments/...` reference, rejected when it would
+ * resolve outside the attachments root (design: render through
+ * `resolveFileUrl` + the asset protocol).
+ */
+async resolveListenNoteAttachment(reference: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("resolve_listen_note_attachment", { reference }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Set or clear the user scratchpad of a meeting (FR-5): `None` clears it.
  * Unknown meeting ids surface as an explicit error string.
  */
@@ -1473,9 +1499,9 @@ async startListenSession(mode: SessionMode, processId: number | null) : Promise<
 }
 },
 /**
- * Start an offline import session from a local WAV. The file is validated
- * (16 kHz mono 16-bit PCM) before the session starts, so an unsupported file
- * is rejected with the shared format message and leaves no meeting behind.
+ * Start an offline import session from a local audio or video file. The file
+ * is decoded to 16 kHz mono before the session starts, so an unsupported file
+ * is rejected with the shared decoder message and leaves no meeting behind.
  * Progress and outcome arrive through the existing `ListenSessionStateEvent`
  * (`Recording` while the file streams in, then `Finalizing`/`Done`), so the
  * meeting UI keeps its single source of truth.

@@ -29,9 +29,11 @@ import {
   NestBlockButton,
   UnnestBlockButton,
 } from "@blocknote/react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { commands } from "@/bindings";
 import {
   kiwordCodec,
   schema,
@@ -56,6 +58,9 @@ export interface KiwordEditorProps {
   initialBlocks: (codec: KiwordCodec) => KwBlock[];
   /** Accessible name for the editor element. */
   ariaLabel: string;
+  /** Meeting the note belongs to; `null` until the live view learns it.
+   *  Inserting an image needs it, since the copy is stored per meeting. */
+  meetingId: number | null;
   /** Placeholder shown while the document is empty (from i18next). */
   placeholder?: string;
   /** Called 1.5 s after the last change, and once on unmount when changes
@@ -158,14 +163,20 @@ function renderFormattingToolbar() {
   );
 }
 
+// A stored note reference is `attachments/<meeting_id>/<uuid>.<ext>`; every
+// other url (a pasted http(s) link) is left to the browser.
+const isAttachmentReference = (url: string): boolean =>
+  url.startsWith("attachments/");
+
 const KiwordEditor = ({
   initialBlocks,
   ariaLabel,
+  meetingId,
   placeholder,
   onSettled,
   onPendingChange,
 }: KiwordEditorProps) => {
-  const { i18n } = useTranslation();
+  const { t, i18n } = useTranslation();
   const colorScheme = useColorScheme();
 
   // The editor (and everything below) is created exactly once; the frozen
@@ -174,6 +185,12 @@ const KiwordEditor = ({
   const ariaLabelRef = useRef(ariaLabel);
   const placeholderRef = useRef(placeholder);
   const languageRef = useRef(i18n.language);
+  // `t` and the meeting id are read when an image is inserted, which happens
+  // long after creation, so they follow the latest render instead of freezing.
+  const tRef = useRef(t);
+  tRef.current = t;
+  const meetingIdRef = useRef(meetingId);
+  meetingIdRef.current = meetingId;
 
   const editor = useMemo(() => {
     const blocks = initialBlocksRef.current(kiwordCodec);
@@ -181,6 +198,39 @@ const KiwordEditor = ({
       schema,
       ...(blocks.length > 0 ? { initialContent: blocks } : {}),
       dictionary: resolveDictionary(languageRef.current, placeholderRef.current),
+      // Copies an inserted image into the meeting's attachment directory and
+      // returns the stored reference (both paste and the image block's file
+      // chooser funnel through here).
+      uploadFile: async (file: File) => {
+        const id = meetingIdRef.current;
+        if (id === null) {
+          throw new Error(tRef.current("listen.record.noteImageNeedsMeeting"));
+        }
+        if (!file.type.startsWith("image/")) {
+          throw new Error(tRef.current("listen.record.noteImageUnsupported"));
+        }
+        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        const result = await commands.saveListenNoteAttachment(
+          id,
+          file.name,
+          bytes,
+        );
+        if (result.status !== "ok") {
+          throw new Error(result.error);
+        }
+        return result.data;
+      },
+      // An `attachments/` reference resolves to an absolute path on the
+      // backend, then to an asset URL the webview can load. A reference whose
+      // file is gone still resolves to a path, so the block shows a broken
+      // image and the rest of the note opens.
+      resolveFileUrl: async (url: string) => {
+        if (!isAttachmentReference(url)) {
+          return url;
+        }
+        const result = await commands.resolveListenNoteAttachment(url);
+        return result.status === "ok" ? convertFileSrc(result.data) : url;
+      },
       links: {
         isValidLink: isSafeUrl,
         onClick: (event) => {

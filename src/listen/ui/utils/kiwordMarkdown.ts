@@ -8,7 +8,9 @@ import {
 
 // Restricted schema: only the block and style types used by Listen notes and
 // summaries. Picking a subset of the default specs keeps unsupported content
-// (media, tables, colors) from ever entering the editor or this codec.
+// (video and audio, tables, colors) from ever entering the editor or this
+// codec. Images are the exception: a note may reference a local attachment,
+// and BlockNote's markdown exporter/parser already round-trip `![alt](url)`.
 export const schema = BlockNoteSchema.create({
   blockSpecs: {
     paragraph: defaultBlockSpecs.paragraph,
@@ -19,6 +21,7 @@ export const schema = BlockNoteSchema.create({
     quote: defaultBlockSpecs.quote,
     codeBlock: defaultBlockSpecs.codeBlock,
     divider: defaultBlockSpecs.divider,
+    image: defaultBlockSpecs.image,
   },
   styleSpecs: {
     bold: defaultStyleSpecs.bold,
