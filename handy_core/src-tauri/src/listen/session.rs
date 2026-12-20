@@ -642,7 +642,7 @@ impl SessionManager {
     pub async fn start_import(&self, app: &AppHandle, path: &Path) -> anyhow::Result<()> {
         let samples = super::import::decode_import(path)?;
         let deps = session_deps(app);
-        let sender = self
+        let (sender, pacer) = self
             .start_import_with(
                 Some(app),
                 deps.vad_factory,
@@ -664,11 +664,12 @@ impl SessionManager {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             // Feed on the blocking pool. The bounded track channel applies
-            // backpressure up to the pipeline's ASR rate, and the mixer's
-            // rendezvous tap keeps every frame, so speaker labels survive the
+            // backpressure up to the pipeline's ASR rate, and `pacer` holds the
+            // audio lag inside the side-tap ring's 90 s, so the collector still
+            // finds every line's samples and speaker labels survive the
             // faster-than-realtime feed.
             let fed = tauri::async_runtime::spawn_blocking(move || {
-                super::import::feed_import(samples, &sender)
+                super::import::feed_import(samples, &sender, &pacer)
             })
             .await;
             match fed {
@@ -719,11 +720,12 @@ impl SessionManager {
     }
 
     /// Start an offline Import session fed by an externally decoded file.
-    /// Returns the sender the importer pushes decoded 16 kHz PCM chunks into:
-    /// they enter the pipeline as the lone far-side (loopback) track, so the
-    /// meeting gets the same side tap, far-side `Speaker N` clusters and
-    /// collector as a live Meeting, just with no live capture. The caller
-    /// drops the sender and then `stop`s the session when the file is drained.
+    /// Returns the sender the importer pushes decoded 16 kHz PCM chunks into
+    /// and the pacing head the feed shares with the collector: they enter the
+    /// pipeline as the lone far-side (loopback) track, so the meeting gets the
+    /// same side tap, far-side `Speaker N` clusters and collector as a live
+    /// Meeting, just with no live capture. The caller drops the sender and then
+    /// `stop`s the session when the file is drained.
     async fn start_import_with(
         &self,
         app: Option<&AppHandle>,
@@ -732,8 +734,9 @@ impl SessionManager {
         post_processor: Option<PostProcessor>,
         ensure_model: Option<ModelGate>,
         streaming_candidate: Option<Arc<TranscriptionManager>>,
-    ) -> anyhow::Result<mpsc::Sender<AudioChunk>> {
+    ) -> anyhow::Result<(mpsc::Sender<AudioChunk>, Arc<super::import::ImportPacer>)> {
         let (loopback_tx, loopback_rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
+        let pacer = Arc::new(super::import::ImportPacer::new());
         self.start_session_with(
             app,
             SessionMode::Import,
@@ -743,15 +746,15 @@ impl SessionManager {
             post_processor,
             ensure_model,
             streaming_candidate,
-            Some(loopback_rx),
+            Some((loopback_rx, Arc::clone(&pacer))),
         )
         .await?;
-        Ok(loopback_tx)
+        Ok((loopback_tx, pacer))
     }
 
     /// Shared startup for every mode: live capture when `import_loopback` is
     /// `None`, or a file-fed Import when it carries the decoded far-side
-    /// receiver.
+    /// receiver and the pacing head the feed shares with the collector.
     #[allow(clippy::too_many_arguments)]
     async fn start_session_with(
         &self,
@@ -763,7 +766,7 @@ impl SessionManager {
         post_processor: Option<PostProcessor>,
         ensure_model: Option<ModelGate>,
         streaming_candidate: Option<Arc<TranscriptionManager>>,
-        import_loopback: Option<mpsc::Receiver<AudioChunk>>,
+        import_loopback: Option<(mpsc::Receiver<AudioChunk>, Arc<super::import::ImportPacer>)>,
     ) -> anyhow::Result<()> {
         // A finished session leaves only an empty husk in the slot (`stop`
         // drained the pipeline, collector, pumps and observers), so reclaim
@@ -815,11 +818,11 @@ impl SessionManager {
         // loopback channel comes from the caller (`start_import_with`). Every
         // live mode creates its own loopback channel for the engine to fill.
         let import_feed = import_loopback.is_some();
-        let (loopback_tx, loopback_rx) = match import_loopback {
-            Some(rx) => (None, rx),
+        let (loopback_tx, loopback_rx, import_pacer) = match import_loopback {
+            Some((rx, pacer)) => (None, rx, Some(pacer)),
             None => {
                 let (tx, rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
-                (Some(tx), rx)
+                (Some(tx), rx, None)
             }
         };
         let (mic_tx, mic_rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
@@ -1017,6 +1020,7 @@ impl SessionManager {
             identity,
             attribution_mode,
             line_wait_for(import_feed),
+            import_pacer,
             pipeline_rx,
         );
         let pumps = match &pipeline {
@@ -2081,6 +2085,7 @@ fn spawn_collector(
     identity: Option<Arc<SpeakerIdentity>>,
     attribution_mode: SpeakerAttributionMode,
     line_wait: Duration,
+    import_pacer: Option<Arc<super::import::ImportPacer>>,
     mut pipeline_rx: mpsc::Receiver<PipelineEvent>,
 ) -> tokio::task::JoinHandle<()> {
     let unknown_id = storage.unknown_speaker_id();
@@ -2131,6 +2136,14 @@ fn spawn_collector(
             match event {
                 PipelineEvent::Transcript(segment) => {
                     newest_end_ms = newest_end_ms.max(segment.end_ms);
+                    // Import pacing: this line's samples are sliced from the
+                    // side-tap ring just below, so release the feed to run
+                    // ahead again while the pipeline's lag stays inside that
+                    // ring. Advancing here (before `sink.accept`) also covers
+                    // rows merged away below, keeping the head monotonic.
+                    if let Some(pacer) = &import_pacer {
+                        pacer.advance(segment.end_ms);
+                    }
                     if let Some(segment) = sink.accept(segment) {
                         // Attribution uses the speaker events received so
                         // far; a stop-time retry rebuilds with the final
@@ -2316,6 +2329,11 @@ fn spawn_collector(
                     }
                 }
             }
+        }
+        // The collector is done: release any Import feed still pacing on a
+        // head this loop will never advance again (stop/cancel mid-import).
+        if let Some(pacer) = &import_pacer {
+            pacer.finish();
         }
         if let Some(identity) = identity {
             let worker = Arc::clone(&identity);
@@ -3238,7 +3256,7 @@ mod tests {
             let engine = FakeEngine::new();
             let (manager, _dir) = manager_with(&engine);
             let (vad_factory, transcriber) = pipeline_deps();
-            let loopback = manager
+            let (loopback, _pacer) = manager
                 .start_import_with(None, vad_factory, transcriber, None, None, None)
                 .await
                 .unwrap();

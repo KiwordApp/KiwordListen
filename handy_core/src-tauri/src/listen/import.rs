@@ -11,6 +11,8 @@
 // differs, and there is no live capture to stop.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::mpsc;
@@ -25,6 +27,50 @@ pub(crate) const IMPORT_SAMPLE_RATE: u32 = 16_000;
 /// Samples per emitted chunk (100 ms at 16 kHz), matching the mixer's own
 /// block so the pipeline sees live-shaped frames.
 const CHUNK_SAMPLES: usize = IMPORT_SAMPLE_RATE as usize / 10;
+
+/// Most audio the pipeline may run ahead of the collector before the feed
+/// pauses. Kept well under the side-tap ring's 90 s retention so a line's raw
+/// samples are still resident when the collector slices them for a voiceprint.
+const IMPORT_MAX_LAG_MS: u64 = 60_000;
+
+/// How often the feed re-checks the collector's progress while it is pacing.
+const IMPORT_PACE_POLL_MS: u64 = 10;
+
+/// Backpressure head shared by an offline Import's collector and feed. The
+/// collector publishes the session-relative ms it has attributed (`advance`)
+/// and flags when it has exited (`finish`); `feed_import` waits whenever it is
+/// more than [`IMPORT_MAX_LAG_MS`] of audio ahead of that head, so the
+/// pipeline's lag stays inside the side-tap ring and every line's samples
+/// survive to be embedded.
+#[derive(Default)]
+pub(crate) struct ImportPacer {
+    head_ms: AtomicU64,
+    done: AtomicBool,
+}
+
+impl ImportPacer {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Collector: publish attribution progress up to `end_ms` (monotonic).
+    pub(crate) fn advance(&self, end_ms: u64) {
+        self.head_ms.fetch_max(end_ms, Ordering::Relaxed);
+    }
+
+    /// Collector: signal that it has exited, releasing any feed still pacing.
+    pub(crate) fn finish(&self) {
+        self.done.store(true, Ordering::Relaxed);
+    }
+
+    fn head_ms(&self) -> u64 {
+        self.head_ms.load(Ordering::Relaxed)
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
+    }
+}
 
 /// Decode the whole file to 16 kHz mono, the one format the pipeline accepts.
 /// Reuses Handy's file decoder, so an unreadable or unsupported file fails
@@ -43,12 +89,31 @@ pub(crate) fn decode_import(path: &Path) -> Result<Vec<f32>> {
 /// at once. `capture_start_ms` advances with the samples, giving the pipeline
 /// the same monotonic 16 kHz timeline live capture produces. `blocking_send` on
 /// the bounded track channel paces the feed to the pipeline's consumption rate,
-/// so ASR stays the bottleneck and the attribution queue never backs up.
-/// Errors if the session ends (stop/cancel) before the file is drained.
-pub(crate) fn feed_import(samples: Vec<f32>, tx: &mpsc::Sender<AudioChunk>) -> Result<()> {
+/// and `pacer` additionally holds the pipeline within the side-tap ring's 90 s
+/// reach so the collector still finds each line's raw audio to embed. Errors if
+/// the session ends (stop/cancel) before the file is drained.
+pub(crate) fn feed_import(
+    samples: Vec<f32>,
+    tx: &mpsc::Sender<AudioChunk>,
+    pacer: &ImportPacer,
+) -> Result<()> {
     for (index, pcm) in samples.chunks(CHUNK_SAMPLES).enumerate() {
+        let capture_start_ms = (index * CHUNK_SAMPLES) as u64 * 1000 / IMPORT_SAMPLE_RATE as u64;
+        // Hold the pipeline inside the side-tap ring: pause while the collector
+        // is more than IMPORT_MAX_LAG_MS behind this chunk, so its 90 s ring
+        // still holds every line's samples when it slices them. The session
+        // ending (stop/cancel) sets `done`, releasing the wait so the send
+        // below observes the closed pipeline.
+        while capture_start_ms.saturating_sub(pacer.head_ms()) > IMPORT_MAX_LAG_MS
+            && !pacer.is_done()
+        {
+            std::thread::sleep(Duration::from_millis(IMPORT_PACE_POLL_MS));
+        }
+        if pacer.is_done() {
+            anyhow::bail!("import session ended before the file was fully fed");
+        }
         let chunk = AudioChunk {
-            capture_start_ms: (index * CHUNK_SAMPLES) as u64 * 1000 / IMPORT_SAMPLE_RATE as u64,
+            capture_start_ms,
             pcm_data: pcm.to_vec(),
             sample_rate: IMPORT_SAMPLE_RATE,
             channels: 1,
@@ -133,7 +198,8 @@ mod tests {
 
         let samples = decode_import(&path).unwrap();
         let (tx, mut rx) = mpsc::channel(8);
-        feed_import(samples, &tx).unwrap();
+        let pacer = ImportPacer::new();
+        feed_import(samples, &tx, &pacer).unwrap();
         drop(tx);
 
         let mut chunks = Vec::new();
