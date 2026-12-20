@@ -351,11 +351,11 @@ export function HistoryModule({
 
   // One meeting as a markdown file (FR-11): load the full detail, build the
   // document, then let the user choose where the native save dialog writes it.
-  const exportMeeting = async (meeting: MeetingSummary) => {
+  const exportMeeting = async (meetingId: number, title: string) => {
     if (exportingId !== null) return;
-    setExportingId(meeting.id);
+    setExportingId(meetingId);
     try {
-      const res = await commands.getListenMeeting(meeting.id);
+      const res = await commands.getListenMeeting(meetingId);
       if (res.status === "error") {
         setError(res.error);
         return;
@@ -365,7 +365,7 @@ export function HistoryModule({
         return;
       }
       const path = await save({
-        defaultPath: `${safeFileName(meeting.title)}.md`,
+        defaultPath: `${safeFileName(title)}.md`,
         filters: [{ name: "Markdown", extensions: ["md"] }],
       });
       if (path === null) return;
@@ -406,6 +406,23 @@ export function HistoryModule({
                 {" · "}
                 {formatDuration(detail.started_at, detail.ended_at)}
               </p>
+            </div>
+            <div className="ml-auto flex items-center gap-2">
+              <KiwordButton
+                variant="ghost"
+                size="icon"
+                onClick={() => void exportMeeting(detail.id, detail.title)}
+                disabled={exportingId !== null}
+                aria-label={t("listen.history.export")}
+                aria-busy={exportingId === detail.id}
+                className="shrink-0"
+              >
+                {exportingId === detail.id ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Download className="h-4 w-4" aria-hidden="true" />
+                )}
+              </KiwordButton>
             </div>
           </>
         ) : (
@@ -452,7 +469,7 @@ export function HistoryModule({
             hasQuery={query.trim().length > 0}
             exportingId={exportingId}
             onOpen={(id) => void openDetail(id)}
-            onExport={(m) => void exportMeeting(m)}
+            onExport={(m) => void exportMeeting(m.id, m.title)}
             onDelete={setDeleteTarget}
           />
         )}
