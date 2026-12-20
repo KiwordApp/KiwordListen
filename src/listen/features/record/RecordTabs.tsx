@@ -23,9 +23,20 @@ interface RecordTabsProps {
   onChange: (id: RecordTabId) => void;
   /** Panels keyed by tab id; only the active one is mounted. */
   panels: Record<RecordTabId, ReactNode>;
+  /**
+   * Fill the parent's height and let the active panel own the scroll, instead
+   * of growing with its content. The history detail uses this so the tab bar
+   * and the transcript header stay fixed while only the lines scroll.
+   */
+  fillHeight?: boolean;
 }
 
-export function RecordTabs({ active, onChange, panels }: RecordTabsProps) {
+export function RecordTabs({
+  active,
+  onChange,
+  panels,
+  fillHeight = false,
+}: RecordTabsProps) {
   const { t } = useTranslation();
   // Roving tabindex focus management: refs to every tab button.
   const tabRefs = useRef<Partial<Record<RecordTabId, HTMLButtonElement | null>>>(
@@ -58,7 +69,7 @@ export function RecordTabs({ active, onChange, panels }: RecordTabsProps) {
   };
 
   return (
-    <div>
+    <div className={cn(fillHeight && "flex h-full min-h-0 flex-col")}>
       <div
         role="tablist"
         className="flex shrink-0 items-center gap-1 rounded-kw-lg border border-kw-border bg-kw-bg-page p-1"
@@ -92,7 +103,7 @@ export function RecordTabs({ active, onChange, panels }: RecordTabsProps) {
         role="tabpanel"
         id={`record-panel-${active}`}
         aria-labelledby={`record-tab-${active}`}
-        className="mt-4"
+        className={cn("mt-4", fillHeight && "min-h-0 flex-1 overflow-y-auto")}
       >
         {panels[active]}
       </div>

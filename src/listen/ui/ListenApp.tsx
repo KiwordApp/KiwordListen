@@ -1,6 +1,9 @@
 import { SkillLibrary } from "@listen/features/skills/SkillLibrary";
 import { SkillsNavBadge } from "@listen/features/skills/SkillsNavBadge";
-import { checkSkillCatalog, warmSkillCatalog } from "@listen/features/skills/skillCatalogStore";
+import {
+  checkSkillCatalog,
+  warmSkillCatalog,
+} from "@listen/features/skills/skillCatalogStore";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -30,12 +33,7 @@ import { cn } from "./utils/cn";
 // Meeting/Lecture/Dictation/History/People are in-app navigation modules,
 // not separate OS windows.
 export type ListenModule =
-  | "home"
-  | "meeting"
-  | "history"
-  | "skills"
-  | "people"
-  | "settings";
+  "home" | "meeting" | "history" | "skills" | "people" | "settings";
 
 const NAV_ITEMS: ReadonlyArray<{
   id: ListenModule;
@@ -119,7 +117,10 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
   const { t } = useTranslation();
   useEffect(() => {
     void warmSkillCatalog();
-    const timer = window.setInterval(() => void checkSkillCatalog(), 30 * 60 * 1000);
+    const timer = window.setInterval(
+      () => void checkSkillCatalog(),
+      30 * 60 * 1000,
+    );
     return () => window.clearInterval(timer);
   }, []);
   const [active, setActive] = useState<ListenModule>("home");
@@ -169,7 +170,8 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             onClick={() => setActive(id)}
             className={cn(
               "w-full justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
-              active === id && "bg-kw-bg-hover text-kw-primary-600 font-semibold",
+              active === id &&
+                "bg-kw-bg-hover text-kw-primary-600 font-semibold",
             )}
           >
             <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -198,7 +200,9 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
               })}
             </div>
           </div>
-        ) : active === "skills" ? <SkillLibrary /> : active === "meeting" ? (
+        ) : active === "skills" ? (
+          <SkillLibrary />
+        ) : active === "meeting" ? (
           // A completed session opens its own transcript in History (design
           // §State Model); without a meeting id it falls back to the list.
           <MeetingModule
@@ -216,6 +220,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
           <HistoryModule
             openMeetingId={historyMeetingId}
             onMeetingOpened={() => setHistoryMeetingId(null)}
+            onOpenSkills={() => setActive("skills")}
           />
         ) : active === "people" ? (
           <PeopleModule onOpenMeeting={openMeeting} />

@@ -1,4 +1,10 @@
-import { ArrowLeft, Check, ChevronRight, RefreshCw, Search } from "lucide-react";
+import {
+  ArrowLeft,
+  Check,
+  ChevronRight,
+  RefreshCw,
+  Search,
+} from "lucide-react";
 import "./skills.css";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -19,18 +25,16 @@ import {
   useSkillCatalog,
   warmSkillCatalog,
 } from "./skillCatalogStore";
-type UpdateReport = { updated: string[]; failed: { id: string; message: string }[] };
+type UpdateReport = {
+  updated: string[];
+  failed: { id: string; message: string }[];
+};
 type ResetReport = { backups: string[] };
 type McpLabel = ReturnType<typeof claudeCodeMcpLabel>;
 // Trail mark for filter options whose group contains an available update.
 const UPDATE_MARKER = " ●";
 
-export function SkillLibrary({
-  recording,
-}: {
-  recording?: { id: number; mode: string; title: string };
-}) {
-  const [full, setFull] = useState(false);
+export function SkillLibrary() {
   const { t } = useTranslation();
   const label = (key: string) => t("listen.skills." + key);
   const { snapshot: data, refreshing, problem } = useSkillCatalog();
@@ -42,7 +46,6 @@ export function SkillLibrary({
   const [selected, setSelected] = useState("");
   const [preview, setPreview] = useState("");
   const [target, setTarget] = useState<Agent>();
-  const [confirmed, confirm] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [resetReport, setResetReport] = useState<ResetReport>();
@@ -52,8 +55,6 @@ export function SkillLibrary({
   const [probeRevision, setProbeRevision] = useState(0);
   const probe = useRef<{ revision: number; result: Promise<McpLabel> }>();
   const [settings, setSettings] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [all, setAll] = useState(false);
   const [filter, setFilter] = useState("");
   const [editing, setEditing] = useState(false);
   const [customId, setCustomId] = useState("");
@@ -80,24 +81,41 @@ export function SkillLibrary({
     (data?.updates ?? []).some(
       (id) => listed.find((s) => s.id === id)?.category === category,
     );
-  const customSkills = (data as (typeof data & { customSkills?: Array<{ id: string; description: string; body: string }> }))?.customSkills ?? [];
+  const customSkills =
+    (
+      data as typeof data & {
+        customSkills?: Array<{ id: string; description: string; body: string }>;
+      }
+    )?.customSkills ?? [];
   const customEntries: Skill[] = customSkills.map((s) => ({
-    id: s.id, name: `/${s.id}`, description: s.description, version: "local",
-    category: "other", group: "after", agents: ["codex", "claude-code"], mcp: [], url: "", sha256: "",
+    id: s.id,
+    name: `/${s.id}`,
+    description: s.description,
+    version: "local",
+    category: "other",
+    group: "after",
+    agents: ["codex", "claude-code"],
+    mcp: [],
+    url: "",
+    sha256: "",
   }));
   const entries = Object.values({
     ...data?.records.claude_exports,
     ...data?.records.codex,
   });
   const source = mine
-    ? [...customEntries, ...entries
-        .filter((e): e is SkillRecord => !!e)
-        .filter((e) => !customSkills.some((s) => s.id === e.skill.id))
-        .map((e) => listed.find((s) => s.id === e.skill.id) ?? e.skill),
-      ...listed.filter((s) =>
-        !!data?.registrations?.[s.id]?.claudeCode &&
-        !entries.some((e) => e?.skill.id === s.id),
-      )]
+    ? [
+        ...customEntries,
+        ...entries
+          .filter((e): e is SkillRecord => !!e)
+          .filter((e) => !customSkills.some((s) => s.id === e.skill.id))
+          .map((e) => listed.find((s) => s.id === e.skill.id) ?? e.skill),
+        ...listed.filter(
+          (s) =>
+            !!data?.registrations?.[s.id]?.claudeCode &&
+            !entries.some((e) => e?.skill.id === s.id),
+        ),
+      ]
     : listed;
   const current = source.find((s) => s.id === selected);
   const available = (a: Agent) =>
@@ -141,7 +159,8 @@ export function SkillLibrary({
   const previewAgentInstalled =
     !!preview && !!previewAgent && clientInstalled(preview, previewAgent);
   const previewUpdate = !!preview && !!data?.updates.includes(preview);
-  const needsProbe = agent === "claude-code" && !!current?.mcp.length && !settings;
+  const needsProbe =
+    agent === "claude-code" && !!current?.mcp.length && !settings;
   useEffect(() => {
     if (!needsProbe || ccMcp !== undefined) return;
     if (probe.current?.revision !== probeRevision) {
@@ -156,25 +175,40 @@ export function SkillLibrary({
     void probe.current.result.then((value) => {
       if (active) setCcMcp(value);
     });
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [needsProbe, ccMcp, probeRevision]);
   function recheckMcp() {
     setCcMcp(undefined);
     setProbeRevision((revision) => revision + 1);
   }
   const custom = customSkills.find((s) => s.id === selected);
-  const installed = custom ? !!data?.registrations?.[selected]?.codexIntact : data?.intact.includes(selected);
+  const installed = custom
+    ? !!data?.registrations?.[selected]?.codexIntact
+    : data?.intact.includes(selected);
   const exported = data?.records.claude_exports[selected];
-  const reg = data?.registrations?.[selected] as ({
-    codex: boolean; codexIntact: boolean; codexLinked?: boolean;
-    claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; claudeCodeLinked?: boolean;
-    codexUpdate?: boolean; claudeCodeUpdate?: boolean;
-    codexResettable?: boolean; claudeCodeResettable?: boolean;
-  }) | undefined;
+  const reg = data?.registrations?.[selected] as
+    | {
+        codex: boolean;
+        codexIntact: boolean;
+        codexLinked?: boolean;
+        claudeExport: boolean;
+        claudeCode: boolean;
+        claudeCodeIntact: boolean;
+        claudeCodeLinked?: boolean;
+        codexUpdate?: boolean;
+        claudeCodeUpdate?: boolean;
+        codexResettable?: boolean;
+        claudeCodeResettable?: boolean;
+      }
+    | undefined;
   const ccRegistered = !!reg?.claudeCode;
   const ccInstalled = !!reg?.claudeCodeIntact;
   const catalogued = !!custom || listed.some((s) => s.id === selected);
-  const canReset = catalogued && !custom &&
+  const canReset =
+    catalogued &&
+    !custom &&
     ((agent === "codex" && reg?.codexResettable) ||
       (agent === "claude-code" && reg?.claudeCodeResettable));
   function select(id: string) {
@@ -184,9 +218,7 @@ export function SkillLibrary({
     setUpdateReport(undefined);
     setSelected(id);
     setTarget(undefined);
-    confirm(false);
     setRemoving(false);
-    setCopied(false);
     setError("");
   }
   function action(op: string) {
@@ -201,18 +233,6 @@ export function SkillLibrary({
       invoke("manage_listen_skill", { id: preview, action: op }),
     );
   }
-  const historical = (s: Skill) =>
-    s.group !== "during" &&
-    s.mcp.some((m) =>
-      ["get_meeting_overview", "get_transcript_segment"].includes(m),
-    ) &&
-    !s.mcp.some((m) =>
-      ["get_live_transcript", "get_active_participants"].includes(m),
-    );
-  const recommended = (s: Skill) =>
-    recording?.mode === "lecture"
-      ? s.category === "learning"
-      : s.category === "meeting" && s.group === "after";
   // Lifecycle labels read naturally per scene: an interview shows "After the
   // interview" and study shows "Review" instead of the meeting wording. A
   // missing override falls back to the shared, scene-neutral label.
@@ -228,7 +248,6 @@ export function SkillLibrary({
   const filtered = source.filter(
     (s) =>
       (!category || category === s.category) &&
-      (!recording || (historical(s) && (all || recommended(s)))) &&
       (!filter ||
         (filter === "installed"
           ? installedFor(s.id, s.agents)
@@ -239,19 +258,6 @@ export function SkillLibrary({
         .toLowerCase()
         .includes(query.toLowerCase()),
   );
-  const prompt = t("listen.skills.prompt", {
-    skill: selected,
-    id: recording?.id,
-  });
-  if (full)
-    return (
-      <>
-        <KiwordButton onClick={() => setFull(false)}>
-          {label("back")}
-        </KiwordButton>
-        <SkillLibrary />
-      </>
-    );
   const btn = (
     key: string,
     fn: () => void,
@@ -266,13 +272,7 @@ export function SkillLibrary({
         // as buttons instead of blending into the page background.
         variant === "outline" && "bg-kw-bg-card",
       )}
-      aria-pressed={
-        key === "browse" && !recording
-          ? !mine
-          : key === "mine"
-            ? mine
-            : undefined
-      }
+      aria-pressed={key === "mine" ? mine : undefined}
       disabled={disabled}
       onClick={fn}
     >
@@ -284,7 +284,7 @@ export function SkillLibrary({
   return (
     <section className="skill-workspace">
       <header className="skill-page-heading">
-        <h2>{recording?.title ?? label("title")}</h2>
+        <h2>{label("title")}</h2>
         {!current && !settings && (
           <div className="skill-sync">
             {data?.cache && (
@@ -294,18 +294,30 @@ export function SkillLibrary({
                 {new Date(data.cache.checked * 1000).toLocaleDateString()}
               </time>
             )}
-            {btn("refresh", () => {
-              setUpdateReport(undefined);
-              void refreshSkills();
-            }, !!busy || refreshing)}
-            {(data?.updates.length ?? 0) > 0 && btn("updateAll", () => {
-              setUpdateReport(undefined);
-              const revision = viewRevision.current;
-              void run("update-all", async () => {
-                const report = await invoke<UpdateReport>("update_listen_skills");
-                if (revision === viewRevision.current) setUpdateReport(report);
-              });
-            }, !!busy || refreshing)}
+            {btn(
+              "refresh",
+              () => {
+                setUpdateReport(undefined);
+                void refreshSkills();
+              },
+              !!busy || refreshing,
+            )}
+            {(data?.updates.length ?? 0) > 0 &&
+              btn(
+                "updateAll",
+                () => {
+                  setUpdateReport(undefined);
+                  const revision = viewRevision.current;
+                  void run("update-all", async () => {
+                    const report = await invoke<UpdateReport>(
+                      "update_listen_skills",
+                    );
+                    if (revision === viewRevision.current)
+                      setUpdateReport(report);
+                  });
+                },
+                !!busy || refreshing,
+              )}
           </div>
         )}
       </header>
@@ -339,15 +351,50 @@ export function SkillLibrary({
       ) : editing ? (
         <div className="skill-detail space-y-4">
           {btn("back", () => setEditing(false))}
-          <label>{label("customName")}<input className="w-full" value={customId} disabled={!!custom} onChange={(e) => setCustomId(e.target.value)} /></label>
-          <label>{label("customDescription")}<input className="w-full" value={customDescription} onChange={(e) => setCustomDescription(e.target.value)} /></label>
-          <label>{label("customContent")}<textarea className="w-full" rows={12} value={customBody} onChange={(e) => setCustomBody(e.target.value)} /></label>
-          {btn("saveCustom", () => void run("save-custom", async () => {
-            await invoke("save_listen_custom_skill", { skill: { id: customId, description: customDescription, body: customBody } });
-            setEditing(false);
-            setMine(true);
-            setSelected(customId);
-          }), !!busy, "outline")}
+          <label>
+            {label("customName")}
+            <input
+              className="w-full"
+              value={customId}
+              disabled={!!custom}
+              onChange={(e) => setCustomId(e.target.value)}
+            />
+          </label>
+          <label>
+            {label("customDescription")}
+            <input
+              className="w-full"
+              value={customDescription}
+              onChange={(e) => setCustomDescription(e.target.value)}
+            />
+          </label>
+          <label>
+            {label("customContent")}
+            <textarea
+              className="w-full"
+              rows={12}
+              value={customBody}
+              onChange={(e) => setCustomBody(e.target.value)}
+            />
+          </label>
+          {btn(
+            "saveCustom",
+            () =>
+              void run("save-custom", async () => {
+                await invoke("save_listen_custom_skill", {
+                  skill: {
+                    id: customId,
+                    description: customDescription,
+                    body: customBody,
+                  },
+                });
+                setEditing(false);
+                setMine(true);
+                setSelected(customId);
+              }),
+            !!busy,
+            "outline",
+          )}
         </div>
       ) : current ? (
         <div className="skill-detail space-y-4">
@@ -357,10 +404,26 @@ export function SkillLibrary({
               {current.name}
             </h3>
             <p className="text-base leading-relaxed">{current.description}</p>
-            {custom && <>{<p>{label("customSource")}</p>}{btn("editCustom", () => { setCustomId(custom.id); setCustomDescription(custom.description); setCustomBody(custom.body); setEditing(true); }, false, "outline")}</>}
-            {custom && listed.some((s) => s.id === custom.id) && <p role="status">{label("customCollision")}</p>}
+            {custom && (
+              <>
+                {<p>{label("customSource")}</p>}
+                {btn(
+                  "editCustom",
+                  () => {
+                    setCustomId(custom.id);
+                    setCustomDescription(custom.description);
+                    setCustomBody(custom.body);
+                    setEditing(true);
+                  },
+                  false,
+                  "outline",
+                )}
+              </>
+            )}
+            {custom && listed.some((s) => s.id === custom.id) && (
+              <p role="status">{label("customCollision")}</p>
+            )}
           </div>
-          {recording && current.group === "across" && <p>{label("consent")}</p>}
           <p>
             {current.version} · {current.agents.join(", ")}
           </p>
@@ -380,9 +443,7 @@ export function SkillLibrary({
                     viewRevision.current++;
                     setResetting(false);
                     setResetReport(undefined);
-                    confirm(false);
                     setRemoving(false);
-                    setCopied(false);
                   }}
                 />{" "}
                 {a} {!available(a) && label("unavailable")}
@@ -391,19 +452,51 @@ export function SkillLibrary({
           {agent === "claude-code" && !data?.clients.claude_code && (
             <p role="status">{label("claudeCodeNotDetected")}</p>
           )}
-          {btn("detect", () => {
-            recheckMcp();
-            void run("detect", load);
-          }, !!busy)}
-          {agent !== "claude" && (
-            <p>{label(agent === "codex" ? "codexSkillGuide" : "claudeCodeSkillGuide")}</p>
+          {btn(
+            "detect",
+            () => {
+              recheckMcp();
+              void run("detect", load);
+            },
+            !!busy,
           )}
-          {agent === "codex" && <p>{label(installed ? "installed" : data?.records.codex[selected] ? "changed" : "notInstalled")}</p>}
-          {agent === "claude-code" && <p>{label(ccInstalled ? "installed" : ccRegistered ? "changed" : "notInstalled")}</p>}
+          {agent !== "claude" && (
+            <p>
+              {label(
+                agent === "codex" ? "codexSkillGuide" : "claudeCodeSkillGuide",
+              )}
+            </p>
+          )}
+          {agent === "codex" && (
+            <p>
+              {label(
+                installed
+                  ? "installed"
+                  : data?.records.codex[selected]
+                    ? "changed"
+                    : "notInstalled",
+              )}
+            </p>
+          )}
+          {agent === "claude-code" && (
+            <p>
+              {label(
+                ccInstalled
+                  ? "installed"
+                  : ccRegistered
+                    ? "changed"
+                    : "notInstalled",
+              )}
+            </p>
+          )}
           {current.mcp.length > 0 && (
             <p>
-              {label(agent === "claude-code" ? ccMcp ?? "unknown" : data?.mcp[agent ?? "codex"] ?? "unknown")} {label("mcp")}{" "}
-              {btn("settings", () => setSettings(true))}
+              {label(
+                agent === "claude-code"
+                  ? (ccMcp ?? "unknown")
+                  : (data?.mcp[agent ?? "codex"] ?? "unknown"),
+              )}{" "}
+              {label("mcp")} {btn("settings", () => setSettings(true))}
             </p>
           )}
           {data?.records.codex[selected] && !installed && (
@@ -414,16 +507,27 @@ export function SkillLibrary({
           {!catalogued && <p>{label("removed")}</p>}
           {agent === "codex" &&
             catalogued &&
-            ((!installed && !reg?.codexResettable) || (installed && reg?.codexUpdate)) &&
+            ((!installed && !reg?.codexResettable) ||
+              (installed && reg?.codexUpdate)) &&
             btn(
-              installed ? "update" : recording ? "installContinue" : "install",
+              installed ? "update" : "install",
               () => void action("install"),
               !!busy,
               "outline",
             )}
-          {agent === "codex" && catalogued && installed && reg?.codex && reg.codexLinked === false &&
-            btn("migrateSkill", () => void action("install"), !!busy, "outline")}
-          {agent === "codex" && (data?.records.codex[selected] || (custom && reg?.codex)) &&
+          {agent === "codex" &&
+            catalogued &&
+            installed &&
+            reg?.codex &&
+            reg.codexLinked === false &&
+            btn(
+              "migrateSkill",
+              () => void action("install"),
+              !!busy,
+              "outline",
+            )}
+          {agent === "codex" &&
+            (data?.records.codex[selected] || (custom && reg?.codex)) &&
             btn(
               "uninstall",
               () => void action("uninstall"),
@@ -446,7 +550,6 @@ export function SkillLibrary({
               )}
               {exported &&
                 btn("removeExport", () => setRemoving(true), !!busy, "outline")}
-              {recording && btn("enabled", () => confirm(true), false, "outline")}
             </>
           )}
           {agent === "claude-code" && (
@@ -454,9 +557,10 @@ export function SkillLibrary({
               {/* Claude Code discovers ~/.claude/skills live, so no guide or
                   restart step is needed after an install. */}
               {catalogued &&
-                ((!ccInstalled && !reg?.claudeCodeResettable) || (ccInstalled && reg?.claudeCodeUpdate)) &&
+                ((!ccInstalled && !reg?.claudeCodeResettable) ||
+                  (ccInstalled && reg?.claudeCodeUpdate)) &&
                 btn(
-                  ccInstalled || ccRegistered ? "update" : recording ? "installContinue" : "install",
+                  ccInstalled || ccRegistered ? "update" : "install",
                   () => void action("install-claude-code"),
                   !!busy,
                   "outline",
@@ -467,41 +571,27 @@ export function SkillLibrary({
                   () => void action("uninstall-claude-code"),
                   !!busy || !(ccInstalled || reg?.claudeCodeLinked),
                 )}
-              {catalogued && ccInstalled && reg?.claudeCodeLinked === false &&
-                btn("migrateSkill", () => void action("install-claude-code"), !!busy, "outline")}
+              {catalogued &&
+                ccInstalled &&
+                reg?.claudeCodeLinked === false &&
+                btn(
+                  "migrateSkill",
+                  () => void action("install-claude-code"),
+                  !!busy,
+                  "outline",
+                )}
             </>
           )}
           {canReset && btn("reset", () => setResetting(true), !!busy)}
           {resetReport && (
-            <p role="status">{resetReport.backups.length
-              ? t("listen.skills.resetDone", { paths: resetReport.backups.join(", ") })
-              : label("resetDoneNoBackup")}</p>
+            <p role="status">
+              {resetReport.backups.length
+                ? t("listen.skills.resetDone", {
+                    paths: resetReport.backups.join(", "),
+                  })
+                : label("resetDoneNoBackup")}
+            </p>
           )}
-          {recording &&
-            (agent === "codex"
-              ? installed
-              : agent === "claude" && confirmed) && (
-              <>
-                <textarea readOnly className="w-full" value={prompt} />
-                {btn(
-                  data?.clients.codex_cli &&
-                    agent === "codex" &&
-                    !data.clients.codex_desktop
-                    ? "copy"
-                    : "copyOpen",
-                  () =>
-                    void run("copy", async () => {
-                      await navigator.clipboard.writeText(prompt);
-                      setCopied(true);
-                      if (agent === "claude" || data?.clients.codex_desktop)
-                        await invoke("open_listen_skill_agent", { agent });
-                    }),
-                  !!busy,
-                  "outline",
-                )}
-                {copied && <p>{label("copied")}</p>}
-              </>
-            )}
           {!custom && <OfficialPrompt key={current.sha256} skill={current} />}
           <Modal
             isOpen={resetting && !!canReset}
@@ -512,18 +602,28 @@ export function SkillLibrary({
             <h4 className="font-kw-display pr-6 text-sm font-semibold text-kw-text-primary">
               {label("reset")}
             </h4>
-            <p className="mt-2 text-xs text-kw-text-secondary">{label("resetWarning")}</p>
+            <p className="mt-2 text-xs text-kw-text-secondary">
+              {label("resetWarning")}
+            </p>
             <div className="mt-4 flex justify-end gap-2">
               {btn("cancel", () => setResetting(false))}
-              {btn("reset", () => {
-                setResetting(false);
-                setResetReport(undefined);
-                const revision = viewRevision.current;
-                void run("reset", async () => {
-                  const report = await invoke<ResetReport>("reset_listen_skill", { id: selected, agent });
-                  if (revision === viewRevision.current) setResetReport(report);
-                });
-              }, !!busy)}
+              {btn(
+                "reset",
+                () => {
+                  setResetting(false);
+                  setResetReport(undefined);
+                  const revision = viewRevision.current;
+                  void run("reset", async () => {
+                    const report = await invoke<ResetReport>(
+                      "reset_listen_skill",
+                      { id: selected, agent },
+                    );
+                    if (revision === viewRevision.current)
+                      setResetReport(report);
+                  });
+                },
+                !!busy,
+              )}
             </div>
           </Modal>
           {/* Removing an export deletes the ZIP and its record, so it is an
@@ -562,20 +662,28 @@ export function SkillLibrary({
         </div>
       ) : (
         <>
-          {!recording && (
-            <>
-              <nav className="skill-nav" aria-label={label("title")}>
-                {btn("browse", () => setMine(false))}
-                {btn("mine", () => setMine(true))}
-                {btn("newCustom", () => { select(""); setCustomId(""); setCustomDescription(""); setCustomBody(""); setEditing(true); })}
-              </nav>
-            </>
-          )}
+          <nav className="skill-nav" aria-label={label("title")}>
+            {btn("browse", () => setMine(false))}
+            {btn("mine", () => setMine(true))}
+            {btn("newCustom", () => {
+              select("");
+              setCustomId("");
+              setCustomDescription("");
+              setCustomBody("");
+              setEditing(true);
+            })}
+          </nav>
           {updateReport && (
             <>
-              <p role="status">{t("listen.skills.updateAllDone", { count: updateReport.updated.length })}</p>
+              <p role="status">
+                {t("listen.skills.updateAllDone", {
+                  count: updateReport.updated.length,
+                })}
+              </p>
               {updateReport.failed.map(({ id, message }) => (
-                <p key={id} role="alert">{t("listen.skills.updateAllFailed", { id, message })}</p>
+                <p key={id} role="alert">
+                  {t("listen.skills.updateAllFailed", { id, message })}
+                </p>
               ))}
             </>
           )}
@@ -614,12 +722,6 @@ export function SkillLibrary({
               ))}
             </select>
           </div>
-          {recording && (
-            <>
-              {btn("others", () => setAll(true))}
-              {btn("browse", () => setFull(true))}
-            </>
-          )}
           {!filtered.length &&
             (data?.cache || (!!data && !refreshing && !error && !problem)) && (
               <p>
@@ -768,9 +870,7 @@ export function SkillLibrary({
                       ? previewUpdate
                         ? "update"
                         : "installed"
-                      : recording
-                        ? "installContinue"
-                        : "install",
+                      : "install",
                 )}
               </KiwordButton>
             )}

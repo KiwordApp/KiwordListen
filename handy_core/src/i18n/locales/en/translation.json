@@ -1100,7 +1100,10 @@
           "across": "Across materials"
         }
       },
-      "prompt": "Use {{skill}} to carry out its workflow for recording ID {{id}}. Use get_meeting_overview and get_transcript_segment as needed. If tools are unavailable, tell me. If the ID cannot be found, ask me to check it in Listen. Ask for permission before accessing other recordings."
+      "prompt": "Use {{skill}} to carry out its workflow for recording ID {{id}}. Use get_meeting_overview and get_transcript_segment as needed. If tools are unavailable, tell me. If the ID cannot be found, ask me to check it in Listen. Ask for permission before accessing other recordings.",
+      "clientCodex": "Codex",
+      "clientClaudeCode": "Claude Code",
+      "pickerEmpty": "No skills installed yet. Open Skills to install one."
     },
     "capture": {
       "tracks": "What should be recorded?",
@@ -1280,6 +1283,19 @@
         "candidates": "From the meeting roster",
         "candidatesHint": "These people had a microphone open while this speaker talked.",
         "noCandidates": "No name on the roster fits this speaker.",
+        "assign": "Assign a speaker",
+        "assignBody": "This line has no voice match. Pick the person who said it.",
+        "assignManyBody": "These {{count}} lines have no voice match. Pick the person who said them.",
+        "searchPlaceholder": "Search people",
+        "noMatch": "No matching person.",
+        "createNew": "Add \"{{name}}\"",
+        "selectStart": "Select lines",
+        "selectCancel": "Done",
+        "selectAll": "Select all",
+        "selectNone": "Clear",
+        "selectedCount": "{{count}} selected",
+        "assignSelected": "Assign to person",
+        "selectLine": "Select this line",
         "existing": "People you already have",
         "existingPlaceholder": "Pick a person",
         "coverage": "mic open {{percent}}%",

@@ -1097,7 +1097,10 @@
           "across": "跨资料"
         }
       },
-      "prompt": "请使用 {{skill}} 完成其工作流，处理录音 ID {{id}}。按需调用 get_meeting_overview 和 get_transcript_segment。如果工具不可用，请告诉我。如果找不到该 ID，请让我回 Listen 核对。访问其他录音前须先征得我的同意。"
+      "prompt": "请使用 {{skill}} 完成其工作流，处理录音 ID {{id}}。按需调用 get_meeting_overview 和 get_transcript_segment。如果工具不可用，请告诉我。如果找不到该 ID，请让我回 Listen 核对。访问其他录音前须先征得我的同意。",
+      "clientCodex": "Codex",
+      "clientClaudeCode": "Claude Code",
+      "pickerEmpty": "还没有安装任何 Skill，去 Skill 广场安装一个吧。"
     },
     "capture": {
       "tracks": "要录哪些声音？",
