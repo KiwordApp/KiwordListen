@@ -8,7 +8,7 @@
 // ensured at startup (P4).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -249,6 +249,27 @@ LEFT JOIN people rp ON rp.id = t.requester_id
 LEFT JOIN meeting_speakers ro ON ro.meeting_id = t.meeting_id AND ro.cluster_key = t.requester_cluster_key
 LEFT JOIN meeting_speakers rc ON rc.meeting_id = ro.meeting_id AND rc.cluster_key = COALESCE(ro.merged_into, ro.cluster_key)
 LEFT JOIN people rcp ON rcp.id = rc.speaker_id;
+
+-- listen_audio: the recorded audio of one meeting, at most one row per meeting
+-- (D4). Deleting the meeting cascades to this row; the audio file on disk is
+-- removed by the storage layer, which owns the recording directory.
+CREATE TABLE IF NOT EXISTS listen_audio (
+    meeting_id INTEGER PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    codec TEXT NOT NULL,
+    sample_rate INTEGER NOT NULL,
+    channels INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+-- segment_highlights: user-marked key lines (D7). One row per marked segment;
+-- deleting the segment or its meeting clears the mark.
+CREATE TABLE IF NOT EXISTS segment_highlights (
+    segment_id INTEGER PRIMARY KEY REFERENCES segments(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL
+);
 "#;
 
 /// One segment to persist with a finished session; speaker attribution is
@@ -291,6 +312,24 @@ pub struct StoredSegment {
     pub text: String,
     pub chapter_title: Option<String>,
     pub is_overlapping: bool,
+    /// Whether the user marked this line as a highlight (D7); read with the
+    /// segments so the detail view can show and filter marks.
+    pub highlighted: bool,
+}
+
+/// One meeting's saved recording (D4): the FLAC file on disk plus the metadata
+/// the detail view needs to reach it and to render its position and duration.
+/// `path` is the absolute file path handed to the asset protocol.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct AudioRecording {
+    pub meeting_id: i64,
+    pub path: String,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub duration_ms: i64,
+    pub bytes: i64,
+    pub created_at: i64,
 }
 
 /// One structured section of the AI-generated enhanced summary, written
@@ -338,6 +377,9 @@ pub struct MeetingDetail {
     pub action_items: Option<Vec<ActionItem>>,
     pub calendar_event_id: Option<String>,
     pub folder_id: Option<i64>,
+    /// The meeting's saved recording, `None` when it has none or its file is
+    /// gone; the detail view hides playback in both cases (FR: graceful).
+    pub audio: Option<AudioRecording>,
     pub segments: Vec<StoredSegment>,
 }
 
@@ -426,6 +468,10 @@ pub struct MergePreview {
 
 pub struct StorageManager {
     conn: Mutex<Connection>,
+    /// Directory of the recorded audio files (D4): next to `listen.db`, so a
+    /// test's tempdir keeps both together. The storage layer owns it because
+    /// it also removes the files when a recording is deleted or pruned.
+    audio_dir: PathBuf,
     #[allow(dead_code)] // consumed by the speaker resolver (task 5.x)
     unknown_speaker_id: i64,
 }
@@ -453,10 +499,20 @@ impl StorageManager {
         // existing one take the same path and there is no versioned migration.
         conn.execute_batch(BASELINE_SCHEMA_SQL).context("initialize listen db")?;
         let unknown_speaker_id = ensure_unknown_speaker(&conn)?;
+        let audio_dir = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("listen_audio");
         Ok(Self {
             conn: Mutex::new(conn),
+            audio_dir,
             unknown_speaker_id,
         })
+    }
+
+    /// Directory the session recorder writes a meeting's audio into.
+    pub fn audio_dir(&self) -> &Path {
+        &self.audio_dir
     }
 
     /// Id of the Unknown Speaker row (P4); segments re-point here when
@@ -636,8 +692,10 @@ impl StorageManager {
         };
         let mut stmt = conn.prepare(
             "SELECT seg.id, seg.speaker_name, seg.legacy_label, seg.start_ms, seg.end_ms,
-                    seg.text, seg.chapter_title, seg.is_overlapping
+                    seg.text, seg.chapter_title, seg.is_overlapping,
+                    (h.segment_id IS NOT NULL) AS highlighted
              FROM resolved_listen_segments seg
+             LEFT JOIN segment_highlights h ON h.segment_id = seg.id
              WHERE seg.meeting_id = ?1
              ORDER BY seg.start_ms ASC",
         )?;
@@ -652,6 +710,7 @@ impl StorageManager {
                     text: row.get(5)?,
                     chapter_title: row.get(6)?,
                     is_overlapping: row.get(7)?,
+                    highlighted: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -666,6 +725,7 @@ impl StorageManager {
             action_items: load_action_items(&conn, id)?,
             calendar_event_id,
             folder_id,
+            audio: load_audio(&conn, id)?,
             segments,
         }))
     }
@@ -683,8 +743,10 @@ impl StorageManager {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT seg.id, seg.speaker_name, seg.legacy_label, seg.start_ms, seg.end_ms,
-                    seg.text, seg.chapter_title, seg.is_overlapping
+                    seg.text, seg.chapter_title, seg.is_overlapping,
+                    (h.segment_id IS NOT NULL) AS highlighted
              FROM resolved_listen_segments seg
+             LEFT JOIN segment_highlights h ON h.segment_id = seg.id
              WHERE seg.meeting_id = ?1 AND seg.start_ms < ?2
              ORDER BY seg.start_ms DESC
              LIMIT ?3",
@@ -700,6 +762,7 @@ impl StorageManager {
                     text: row.get(5)?,
                     chapter_title: row.get(6)?,
                     is_overlapping: row.get(7)?,
+                    highlighted: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -794,10 +857,123 @@ impl StorageManager {
     }
 
     /// Delete a meeting; its segments are removed by the foreign key
-    /// cascade and the FTS index by the delete trigger (NFR-4).
+    /// cascade and the FTS index by the delete trigger (NFR-4). Its recording
+    /// file is removed too: the cascade only drops the metadata row, and the
+    /// file is not part of the database (FR-1 of the audio change).
     pub fn delete_meeting(&self, id: i64) -> Result<()> {
+        // Read the path before the delete: the cascade takes the row with it.
+        let path = {
+            let conn = self.lock_conn();
+            let path = conn
+                .query_row("SELECT path FROM listen_audio WHERE meeting_id = ?1", [id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?;
+            conn.execute("DELETE FROM meetings WHERE id = ?1", [id])?;
+            path
+        };
+        if let Some(path) = path {
+            remove_recording_file(&path);
+        }
+        Ok(())
+    }
+
+    /// Store (or replace) a meeting's recording metadata after the recorder
+    /// finalized its file. One row per meeting (D4).
+    pub fn save_audio(&self, audio: &AudioRecording) -> Result<()> {
         let conn = self.lock_conn();
-        conn.execute("DELETE FROM meetings WHERE id = ?1", [id])?;
+        conn.execute(
+            "INSERT INTO listen_audio
+                (meeting_id, path, codec, sample_rate, channels, duration_ms, bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(meeting_id) DO UPDATE SET
+                path = excluded.path,
+                codec = excluded.codec,
+                sample_rate = excluded.sample_rate,
+                channels = excluded.channels,
+                duration_ms = excluded.duration_ms,
+                bytes = excluded.bytes,
+                created_at = excluded.created_at",
+            rusqlite::params![
+                audio.meeting_id,
+                audio.path,
+                audio.codec,
+                audio.sample_rate,
+                audio.channels,
+                audio.duration_ms,
+                audio.bytes,
+                audio.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A meeting's recording metadata, or `None` when it has none.
+    pub fn get_audio(&self, meeting_id: i64) -> Result<Option<AudioRecording>> {
+        load_audio(&self.lock_conn(), meeting_id)
+    }
+
+    /// Drop a meeting's recording on its own (FR: independent deletion): the
+    /// file and its metadata row go, while the meeting, its segments and its
+    /// highlights stay untouched. Unknown ids are a no-op.
+    pub fn delete_audio(&self, meeting_id: i64) -> Result<()> {
+        let path = {
+            let conn = self.lock_conn();
+            let path = conn
+                .query_row(
+                    "SELECT path FROM listen_audio WHERE meeting_id = ?1",
+                    [meeting_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            conn.execute("DELETE FROM listen_audio WHERE meeting_id = ?1", [meeting_id])?;
+            path
+        };
+        if let Some(path) = path {
+            remove_recording_file(&path);
+        }
+        Ok(())
+    }
+
+    /// Retention sweep (D9): remove every recording saved before `cutoff_ms`
+    /// and its file, leaving the meeting and its transcript intact. Runs at
+    /// startup; returns how many recordings were pruned.
+    pub fn prune_audio_before(&self, cutoff_ms: i64) -> Result<usize> {
+        let paths = {
+            let conn = self.lock_conn();
+            let paths = {
+                let mut stmt =
+                    conn.prepare("SELECT path FROM listen_audio WHERE created_at < ?1")?;
+                let rows =
+                    stmt.query_map([cutoff_ms], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            conn.execute("DELETE FROM listen_audio WHERE created_at < ?1", [cutoff_ms])?;
+            paths
+        };
+        for path in &paths {
+            remove_recording_file(path);
+        }
+        Ok(paths.len())
+    }
+
+    /// Mark or unmark one stored line as a highlight (D7). Marking an already
+    /// marked line and unmarking an unmarked one are both no-ops.
+    pub fn set_segment_highlight(&self, segment_id: i64, highlighted: bool, now_ms: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        if highlighted {
+            conn.execute(
+                "INSERT INTO segment_highlights (segment_id, created_at) VALUES (?1, ?2)
+                 ON CONFLICT(segment_id) DO NOTHING",
+                rusqlite::params![segment_id, now_ms],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM segment_highlights WHERE segment_id = ?1",
+                [segment_id],
+            )?;
+        }
         Ok(())
     }
 
@@ -1180,6 +1356,51 @@ fn load_action_items(conn: &Connection, meeting_id: i64) -> Result<Option<Vec<Ac
     Ok(if items.is_empty() { None } else { Some(items) })
 }
 
+/// Read a meeting's recording metadata (D4); `None` when the meeting has no
+/// row. A row whose file is gone or unreadable reports `None` too, so the
+/// detail view hides playback instead of offering a dead source.
+fn load_audio(conn: &Connection, meeting_id: i64) -> Result<Option<AudioRecording>> {
+    let audio = conn
+        .query_row(
+            "SELECT meeting_id, path, codec, sample_rate, channels, duration_ms, bytes, created_at
+             FROM listen_audio WHERE meeting_id = ?1",
+            [meeting_id],
+            |row| {
+                Ok(AudioRecording {
+                    meeting_id: row.get(0)?,
+                    path: row.get(1)?,
+                    codec: row.get(2)?,
+                    sample_rate: row.get(3)?,
+                    channels: row.get(4)?,
+                    duration_ms: row.get(5)?,
+                    bytes: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(audio) = &audio {
+        if !Path::new(&audio.path).is_file() {
+            warn!(
+                "meeting {meeting_id}: recording {} is missing; reporting no audio",
+                audio.path
+            );
+            return Ok(None);
+        }
+    }
+    Ok(audio)
+}
+
+/// Remove a recording file, ignoring a file that is already gone; a real
+/// failure is logged because the row that named it is about to disappear.
+fn remove_recording_file(path: &str) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!("failed to remove recording {path}: {e}"),
+    }
+}
+
 /// The D6 debt queries only make sense once the local user is marked with
 /// `is_self`; a missing flag is an explicit error, never an empty list.
 fn ensure_self_marked(conn: &Connection) -> Result<()> {
@@ -1346,6 +1567,8 @@ mod tests {
             "segments_fts",
             "voice_profiles",
             "meeting_speaker_centroids",
+            "listen_audio",
+            "segment_highlights",
         ] {
             let n: i64 = conn
                 .query_row(
@@ -2434,5 +2657,149 @@ mod tests {
         }
         // The meeting itself survives (ON DELETE SET NULL, not CASCADE).
         assert!(mgr.get_meeting(meeting_id).unwrap().is_some());
+    }
+
+    /// A recording row whose file the test writes itself, so the accessors are
+    /// exercised without a real encoder.
+    fn write_recording(mgr: &StorageManager, meeting_id: i64, created_at: i64) -> PathBuf {
+        std::fs::create_dir_all(mgr.audio_dir()).unwrap();
+        let path = mgr.audio_dir().join(format!("meeting-{meeting_id}.flac"));
+        std::fs::write(&path, b"fLaC").unwrap();
+        mgr.save_audio(&AudioRecording {
+            meeting_id,
+            path: path.to_string_lossy().into_owned(),
+            codec: "flac".to_string(),
+            sample_rate: 16_000,
+            channels: 1,
+            duration_ms: 1_000,
+            bytes: 4,
+            created_at,
+        })
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn delete_meeting_removes_the_audio_row_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let unknown = mgr.unknown_speaker_id();
+        let (meeting, segment) = {
+            let conn = mgr.conn();
+            let meeting = insert_meeting(&conn, "meeting");
+            let segment = insert_segment(&conn, meeting, unknown, "hello world");
+            (meeting, segment)
+        };
+        mgr.set_segment_highlight(segment, true, 1).unwrap();
+        let path = write_recording(&mgr, meeting, 1);
+
+        mgr.delete_meeting(meeting).unwrap();
+
+        assert!(!path.exists(), "the recording file must go with its meeting");
+        assert!(mgr.get_audio(meeting).unwrap().is_none());
+        let conn = mgr.conn();
+        let segments: i64 = conn
+            .query_row("SELECT count(*) FROM segments", [], |row| row.get(0))
+            .unwrap();
+        let highlights: i64 = conn
+            .query_row("SELECT count(*) FROM segment_highlights", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((segments, highlights), (0, 0));
+    }
+
+    #[test]
+    fn deleting_audio_alone_keeps_the_meeting_segments_and_highlights() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let unknown = mgr.unknown_speaker_id();
+        let (meeting, segment) = {
+            let conn = mgr.conn();
+            let meeting = insert_meeting(&conn, "meeting");
+            let segment = insert_segment(&conn, meeting, unknown, "hello world");
+            (meeting, segment)
+        };
+        mgr.set_segment_highlight(segment, true, 1).unwrap();
+        let path = write_recording(&mgr, meeting, 1);
+
+        mgr.delete_audio(meeting).unwrap();
+
+        assert!(!path.exists(), "the recording file must be removed");
+        assert!(mgr.get_audio(meeting).unwrap().is_none());
+        // Deleting the recording never touches the record it belongs to.
+        let detail = mgr.get_meeting(meeting).unwrap().expect("meeting kept");
+        assert_eq!(detail.segments.len(), 1);
+        assert!(detail.segments[0].highlighted);
+        assert!(detail.audio.is_none());
+    }
+
+    #[test]
+    fn segment_highlights_round_trip_with_the_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let unknown = mgr.unknown_speaker_id();
+        let (marked, plain) = {
+            let conn = mgr.conn();
+            let meeting = insert_meeting(&conn, "meeting");
+            (
+                insert_segment(&conn, meeting, unknown, "keep this"),
+                insert_segment(&conn, meeting, unknown, "not this"),
+            )
+        };
+        mgr.set_segment_highlight(marked, true, 7).unwrap();
+        // Idempotent on re-mark, no-op unmark of an unmarked line.
+        mgr.set_segment_highlight(marked, true, 8).unwrap();
+        mgr.set_segment_highlight(plain, false, 8).unwrap();
+
+        let detail = mgr.get_meeting(1).unwrap().unwrap();
+        let flags: Vec<bool> = detail.segments.iter().map(|s| s.highlighted).collect();
+        assert_eq!(flags, vec![true, false]);
+
+        mgr.set_segment_highlight(marked, false, 9).unwrap();
+        let detail = mgr.get_meeting(1).unwrap().unwrap();
+        assert!(detail.segments.iter().all(|s| !s.highlighted));
+    }
+
+    #[test]
+    fn retention_prunes_the_recording_but_keeps_the_meeting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let unknown = mgr.unknown_speaker_id();
+        let (old, recent) = {
+            let conn = mgr.conn();
+            let old = insert_meeting(&conn, "meeting");
+            let recent = insert_meeting(&conn, "meeting");
+            insert_segment(&conn, old, unknown, "old line");
+            insert_segment(&conn, recent, unknown, "recent line");
+            (old, recent)
+        };
+        let old_path = write_recording(&mgr, old, 100);
+        let recent_path = write_recording(&mgr, recent, 1_000);
+
+        let pruned = mgr.prune_audio_before(500).unwrap();
+
+        assert_eq!(pruned, 1);
+        assert!(!old_path.exists(), "the expired recording must be pruned");
+        assert!(recent_path.exists(), "a recording inside the window stays");
+        assert!(mgr.get_audio(old).unwrap().is_none());
+        assert!(mgr.get_audio(recent).unwrap().is_some());
+        // Pruning never removes a meeting or its transcript.
+        let detail = mgr.get_meeting(old).unwrap().expect("meeting kept");
+        assert_eq!(detail.segments.len(), 1);
+        assert!(detail.audio.is_none());
+    }
+
+    #[test]
+    fn a_missing_recording_file_reports_no_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = {
+            let conn = mgr.conn();
+            insert_meeting(&conn, "meeting")
+        };
+        write_recording(&mgr, meeting, 1);
+        std::fs::remove_file(mgr.audio_dir().join(format!("meeting-{meeting}.flac"))).unwrap();
+
+        assert!(mgr.get_audio(meeting).unwrap().is_none());
+        assert!(mgr.get_meeting(meeting).unwrap().unwrap().audio.is_none());
     }
 }

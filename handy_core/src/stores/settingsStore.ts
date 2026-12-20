@@ -107,6 +107,10 @@ const settingUpdaters: {
     commands.changeAutoDetectMeetingsSetting(value as boolean),
   speaker_attribution_mode: (value) =>
     commands.listenSetSpeakerAttributionMode(value as SpeakerAttributionMode),
+  save_recordings: (value) =>
+    commands.changeSaveRecordingsSetting(value as boolean),
+  retention_days: (value) =>
+    commands.changeRetentionDaysSetting((value as number | null) ?? null),
   show_whats_new_on_update: (value) =>
     commands.changeShowWhatsNewOnUpdateSetting(value as boolean),
   whats_new_last_seen_version: (value) =>

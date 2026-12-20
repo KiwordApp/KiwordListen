@@ -1279,6 +1279,24 @@
         "existingPlaceholder": "选择一个人",
         "coverage": "开麦 {{percent}}%",
         "shared": "共用账号"
+      },
+      "playback": {
+        "play": "播放",
+        "pause": "暂停",
+        "seek": "拖动进度",
+        "jumpToPlayhead": "回到播放处"
+      },
+      "deleteRecording": "删除录音",
+      "deleteRecordingConfirmTitle": "删除录音",
+      "deleteRecordingConfirmBody": "删除“{{title}}”的录音？转写内容、发言人和收藏会保留。",
+      "deleteRecordingConfirmAction": "删除",
+      "deleteRecordingError": "删除录音失败。",
+      "highlight": {
+        "mark": "收藏",
+        "unmark": "取消收藏",
+        "only": "只看收藏",
+        "none": "还没有收藏的句子。",
+        "error": "更新收藏失败。"
       }
     },
     "speakers": {
@@ -1380,6 +1398,19 @@
           "off": "关闭",
           "shadow": "仅记录",
           "on": "开启"
+        }
+      },
+      "recordings": {
+        "group": "录音",
+        "save": {
+          "title": "保存录音",
+          "description": "把会话音频保存在本机，便于配合逐字稿回放。关闭后，新会话不保存音频。"
+        },
+        "retention": {
+          "title": "录音保留时长",
+          "description": "超过该时长的录音会在 Listen 启动时删除，转写内容和重点标记会保留。",
+          "unlimited": "永久保留",
+          "days": "{{count}} 天"
         }
       },
       "about": {

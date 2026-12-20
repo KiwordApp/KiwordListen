@@ -64,7 +64,7 @@ pub(crate) fn sample_to_ms(sample: u64) -> u64 {
 /// Average interleaved PCM down to mono (a ragged trailing partial frame is
 /// dropped). Mirrors the pipeline's own downmix, which is private to
 /// `external_session`.
-fn to_mono(pcm: &[f32], channels: u16) -> Vec<f32> {
+pub(crate) fn to_mono(pcm: &[f32], channels: u16) -> Vec<f32> {
     if channels <= 1 {
         return pcm.to_vec();
     }
