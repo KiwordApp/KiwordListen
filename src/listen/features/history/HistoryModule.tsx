@@ -121,6 +121,22 @@ function sectionTitleKey(id: ExportSectionId): string {
   }
 }
 
+// Maps an open record tab to the section the header export button should
+// target. Every tab maps to its own section, so the single export button
+// always exports what the user is currently looking at.
+function sectionForTab(tab: RecordTabId): ExportSectionId {
+  switch (tab) {
+    case "transcript":
+      return "transcript";
+    case "myNote":
+      return "note";
+    case "aiSummary":
+      return "summary";
+    case "todoList":
+      return "todo";
+  }
+}
+
 // The AI summary as markdown: an H2 heading, then an H3 per section. Empty
 // when there is none.
 function buildSummaryMarkdown(detail: MeetingDetail, t: TFunction): string {
@@ -594,13 +610,10 @@ function DetailSegments({
   detail,
   speakers,
   onChanged,
-  exportMenu,
 }: {
   detail: MeetingDetail;
   speakers: MeetingSpeaker[];
   onChanged: () => void;
-  /** Per-tab export menu (export or copy just the transcript). */
-  exportMenu?: ReactNode;
 }) {
   const { t } = useTranslation();
   const playerRef = useRef<ListenAudioPlayerHandle>(null);
@@ -823,7 +836,6 @@ function DetailSegments({
                   {t("listen.history.speakers.selectStart")}
                 </KiwordButton>
               ))}
-            {exportMenu}
           </div>
         )}
       </div>
@@ -1064,35 +1076,21 @@ function DetailSegments({
 function RecordDetailView({
   detail,
   onChanged,
-  exportingId,
-  onExportSection,
-  onCopySectionEmail,
+  activeTab,
+  onTabChange,
 }: {
   detail: MeetingDetail;
   onChanged: () => void;
-  exportingId: number | null;
-  onExportSection: (sectionId: ExportSectionId, format: ExportFormat) => void;
-  onCopySectionEmail: (sectionId: ExportSectionId) => void;
+  activeTab: RecordTabId;
+  onTabChange: (tab: RecordTabId) => void;
 }) {
-  const [tab, setTab] = useState<RecordTabId>("transcript");
   // Owned here so the Speakers card and the transcript lines read the same list
   // and a rename from either refreshes both through one event.
   const speakers = useMeetingSpeakers(detail.id, onChanged);
-  // Per-tab export menu: each panel sends its own section (summary / note /
-  // transcript) to the same handlers the header menu uses. The todo list has
-  // no menu; it only rides along with the whole-meeting export.
-  const exportMenu = (sectionId: ExportSectionId) => (
-    <ExportMenu
-      busy={exportingId === detail.id}
-      onExportMarkdown={() => onExportSection(sectionId, "markdown")}
-      onExportHtml={() => onExportSection(sectionId, "html")}
-      onCopyEmail={() => onCopySectionEmail(sectionId)}
-    />
-  );
   return (
     <RecordTabs
-      active={tab}
-      onChange={setTab}
+      active={activeTab}
+      onChange={onTabChange}
       fillHeight
       panels={{
         transcript: (
@@ -1100,21 +1098,18 @@ function RecordDetailView({
             detail={detail}
             speakers={speakers}
             onChanged={onChanged}
-            exportMenu={exportMenu("transcript")}
           />
         ),
         myNote: (
           <RecordNote
             meetingId={detail.id}
             initialMarkdown={detail.user_scratchpad}
-            exportMenu={exportMenu("note")}
           />
         ),
         aiSummary: (
           <RecordSummary
             meetingId={detail.id}
             initialSections={detail.enhanced_summary}
-            exportMenu={exportMenu("summary")}
           />
         ),
         todoList: (
@@ -1144,6 +1139,9 @@ export function HistoryModule({
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
+  // Active tab inside the detail view. Lifted here so the single header export
+  // button can target the section of whichever tab is open.
+  const [detailTab, setDetailTab] = useState<RecordTabId>("transcript");
   const [deleteTarget, setDeleteTarget] = useState<MeetingSummary | null>(null);
   const [exportingId, setExportingId] = useState<number | null>(null);
   // A transient success line (e.g. "Copied to clipboard"). It has no dismiss
@@ -1192,6 +1190,7 @@ export function HistoryModule({
       return;
     }
     setError(null);
+    setDetailTab("transcript");
     setDetail(res.data);
   };
 
@@ -1368,12 +1367,24 @@ export function HistoryModule({
               <ExportMenu
                 busy={exportingId === detail.id}
                 onExportMarkdown={() =>
-                  void exportMeeting(detail.id, detail.title, "markdown")
+                  void exportSection(
+                    detail.id,
+                    detail.title,
+                    sectionForTab(detailTab),
+                    "markdown",
+                  )
                 }
                 onExportHtml={() =>
-                  void exportMeeting(detail.id, detail.title, "html")
+                  void exportSection(
+                    detail.id,
+                    detail.title,
+                    sectionForTab(detailTab),
+                    "html",
+                  )
                 }
-                onCopyEmail={() => void copyMeetingEmail(detail.id)}
+                onCopyEmail={() =>
+                  void copySectionEmail(detail.id, sectionForTab(detailTab))
+                }
               />
             </div>
           </>
@@ -1429,13 +1440,8 @@ export function HistoryModule({
             key={detail.id}
             detail={detail}
             onChanged={() => void openDetail(detail.id)}
-            exportingId={exportingId}
-            onExportSection={(sectionId, format) =>
-              void exportSection(detail.id, detail.title, sectionId, format)
-            }
-            onCopySectionEmail={(sectionId) =>
-              void copySectionEmail(detail.id, sectionId)
-            }
+            activeTab={detailTab}
+            onTabChange={setDetailTab}
           />
         ) : (
           <MeetingList
