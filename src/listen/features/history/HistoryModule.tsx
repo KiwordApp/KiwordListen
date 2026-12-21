@@ -257,6 +257,18 @@ const HTML_STYLE = {
   time: "color:#9ca3af;",
 } as const;
 
+// The font stack shared by the exported file and the copied email fragment.
+const HTML_FONT_STACK =
+  "-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
+
+// Container rules applied to both the HTML file and the email fragment: a
+// readable column width plus word wrapping, so long URLs / unbroken tokens
+// wrap instead of stretching the layout. `overflow-wrap` is inherited, so
+// this also covers the paragraphs BlockNote generates for the summary / note.
+const HTML_CONTAINER =
+  `max-width:720px;font-family:${HTML_FONT_STACK};font-size:14px;` +
+  "line-height:1.6;color:#1f2937;overflow-wrap:break-word;word-wrap:break-word;";
+
 // Loads the markdown/HTML codec on demand. The codec pulls BlockNote in, which
 // lives in the lazy editor chunk; a static import here would defeat that, so
 // the export paths await this (the module cache makes repeat calls cheap).
@@ -362,8 +374,8 @@ function htmlDocument(title: string, body: string): string {
     `<title>${escapeHtml(title)}</title>`,
     "</head>",
     '<body style="margin:0;padding:24px;background:#ffffff;' +
-      "font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;\">",
-    '<div style="max-width:720px;margin:0 auto;">',
+      `font-family:${HTML_FONT_STACK};">`,
+    `<div style="margin:0 auto;${HTML_CONTAINER}">`,
     body,
     "</div>",
     "</body>",
@@ -402,7 +414,9 @@ async function buildSectionFileHtml(
 
 // The clipboard payload for a "copy as email": inline-styled HTML plus a
 // plain-text fallback, for the given sections, prefixed with the meeting
-// header. The plain-text side reuses the markdown bodies.
+// header. The HTML is wrapped in the same constrained container as the file
+// export so the pasted message keeps a fixed column width and wraps long
+// words; the plain-text side reuses the markdown bodies.
 async function buildEmail(
   detail: MeetingDetail,
   t: TFunction,
@@ -417,7 +431,7 @@ async function buildEmail(
     if (mdPart.length > 0) textParts.push(mdPart, "");
   }
   return {
-    html: htmlParts.join("\n"),
+    html: `<div style="${HTML_CONTAINER}">${htmlParts.join("\n")}</div>`,
     text: textParts.join("\n").trimEnd(),
   };
 }
