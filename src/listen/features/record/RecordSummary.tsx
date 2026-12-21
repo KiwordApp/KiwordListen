@@ -1,9 +1,9 @@
 // AI Summary panel (record tabs): editable `enhanced_summary` with
 // compare-and-swap writes. MCP agents and the app both write the field; a
-// conflict (or a focus refresh that finds a newer stored value) recreates
-// the editor from the stored value and shows a "reloaded" notice. Extracted
-// from the history detail view; the live session mounts the same panel and
-// fetches its own slice when the meeting id becomes known.
+// conflict (or an activation/focus refresh that finds a newer stored value)
+// recreates the editor from the stored value and shows a "reloaded" notice.
+// Extracted from the history detail view; the live session mounts the same
+// panel and fetches its own slice when the meeting id becomes known.
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -27,8 +27,9 @@ interface RecordSummaryProps {
    *  event reveals it. */
   meetingId: number | null;
   /** Preloaded sections (history view). When absent (undefined), the panel
-   *  fetches the stored summary itself: when the id becomes known (tab
-   *  activation with a known id included) and on window focus. */
+   *  renders its waiting state until the fetch below fills it. Either way the
+   *  panel re-reads the stored summary on mount (tab activation) and on window
+   *  focus, so an external MCP write shows up without reopening the meeting. */
   initialSections?: SummarySection[] | null;
 }
 
@@ -84,11 +85,15 @@ export const RecordSummary = memo(function RecordSummary({
     setStatus(stored.length > 0 && notice ? "reloaded" : "idle");
   }, []);
 
-  // Live load: when preloaded data is absent, fetch the stored summary when
-  // the meeting id becomes known. Never clobbers pending local edits or an
-  // in-flight write; best-effort (the next activation or focus retries).
+  // Activation refresh: fetch the stored summary when the panel mounts with
+  // a known id. The live view starts from the waiting state and lets this
+  // effect fill it once the id is known; the history view is preloaded, so
+  // the same fetch reconciles its already-loaded sections and picks up an
+  // external MCP write without reopening the meeting. Never clobbers pending
+  // local edits or an in-flight write; best-effort (the next activation or
+  // focus retries).
   useEffect(() => {
-    if (initialSections !== undefined || meetingId === null) return;
+    if (meetingId === null) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -109,7 +114,7 @@ export const RecordSummary = memo(function RecordSummary({
     return () => {
       cancelled = true;
     };
-  }, [meetingId, initialSections, adoptStored]);
+  }, [meetingId, adoptStored]);
 
   // Window-focus refresh: AI edits appear without reopening the meeting, but
   // never while local edits are pending or a write is in flight.

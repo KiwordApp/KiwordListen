@@ -1,8 +1,8 @@
 // Todo List panel (record tabs): read-only `action_items` (AI-owned, FR-9)
 // with an open/done status marker. Extracted from the history detail view;
 // the live session mounts the same panel and fetches its own slice when the
-// meeting id becomes known. Refreshes on window focus so AI-generated items
-// appear without reopening the meeting.
+// meeting id becomes known. Refreshes on mount (tab activation) and window
+// focus so AI-generated items appear without reopening the meeting.
 
 import { memo, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -16,8 +16,9 @@ interface RecordActionItemsProps {
    *  event reveals it. */
   meetingId: number | null;
   /** Preloaded items (history view). When absent (undefined), the panel
-   *  fetches the stored items itself: when the id becomes known (tab
-   *  activation with a known id included) and on window focus. */
+   *  renders its waiting state until the fetch below fills it. Either way the
+   *  panel re-reads the stored items on mount (tab activation) and on window
+   *  focus, so external MCP-generated items appear without reopening. */
   initialItems?: MeetingDetail["action_items"];
 }
 
@@ -35,17 +36,23 @@ export const RecordActionItems = memo(function RecordActionItems({
     initialItems !== undefined ? initialItems : null,
   );
 
-  // Live load: when preloaded data is absent, fetch the stored items when
-  // the meeting id becomes known. Best-effort (the next activation or
-  // focus retries).
+  // Activation refresh: fetch the stored items when the panel mounts with a
+  // known id. The live view starts empty and lets this effect fill it once the
+  // id is known; the history view is preloaded, so the same fetch reconciles
+  // its already-loaded list and picks up an external MCP write without
+  // reopening the meeting. The panel is read-only, so there is nothing local
+  // to protect. Best-effort (the next activation or focus retries).
   useEffect(() => {
-    if (initialItems !== undefined || meetingId === null) return;
+    if (meetingId === null) return;
     let cancelled = false;
     void (async () => {
       try {
         const res = await commands.getListenMeeting(meetingId);
         if (cancelled || res.status !== "ok" || res.data === null) return;
-        setItems(res.data.action_items ?? []);
+        const stored = res.data.action_items ?? [];
+        setItems((current) =>
+          JSON.stringify(current) === JSON.stringify(stored) ? current : stored,
+        );
       } catch {
         // Live fetch is best-effort.
       }
@@ -53,7 +60,7 @@ export const RecordActionItems = memo(function RecordActionItems({
     return () => {
       cancelled = true;
     };
-  }, [meetingId, initialItems]);
+  }, [meetingId]);
 
   // Re-read the stored items and swap them in only when they changed. Used on
   // window focus (AI-generated items appear without reopening the meeting) and
