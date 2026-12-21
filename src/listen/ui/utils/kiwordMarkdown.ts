@@ -104,10 +104,19 @@ export function blocksToMarkdown(blocks: KwBlock[]): string {
   return getCodecEditor().blocksToMarkdownLossy(blocks).trimEnd();
 }
 
+// Serializes blocks into an HTML fragment (no <html>/<body> wrapper). Used
+// where markdown would show as literal text: a saved .html file or an email
+// body. The output keeps native tags (p, ul, strong, h1-h3), so it renders in
+// mail clients that drop CSS classes.
+export function blocksToHTML(blocks: KwBlock[]): string {
+  return getCodecEditor().blocksToHTMLLossy(blocks);
+}
+
 // The parse/serialize pair handed to KiwordEditor consumers, so feature code
 // can convert documents without importing BlockNote into the main bundle.
 export const kiwordCodec = {
   markdownToBlocks,
   blocksToMarkdown,
+  blocksToHTML,
 } as const;
 export type KiwordCodec = typeof kiwordCodec;

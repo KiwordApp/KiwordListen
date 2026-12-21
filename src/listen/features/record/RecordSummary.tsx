@@ -6,6 +6,7 @@
 // panel and fetches its own slice when the meeting id becomes known.
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { commands } from "@/bindings";
 import type { SummarySection } from "@/bindings";
@@ -31,6 +32,8 @@ interface RecordSummaryProps {
    *  panel re-reads the stored summary on mount (tab activation) and on window
    *  focus, so an external MCP write shows up without reopening the meeting. */
   initialSections?: SummarySection[] | null;
+  /** Optional export menu rendered in the header (history detail view). */
+  exportMenu?: ReactNode;
 }
 
 // memo: the live session re-renders on every streaming caption event; the
@@ -39,6 +42,7 @@ interface RecordSummaryProps {
 export const RecordSummary = memo(function RecordSummary({
   meetingId,
   initialSections,
+  exportMenu,
 }: RecordSummaryProps) {
   const { t } = useTranslation();
   const [status, setStatus] = useState<"idle" | "saved" | "reloaded" | "error">("idle");
@@ -210,21 +214,24 @@ export const RecordSummary = memo(function RecordSummary({
         <p className="text-xs font-medium text-kw-text-secondary">
           {t("listen.record.tabs.aiSummary")}
         </p>
-        {status === "saved" && (
-          <span className="text-xs text-kw-text-secondary">
-            {t("listen.record.summarySaved")}
-          </span>
-        )}
-        {status === "reloaded" && (
-          <span className="text-xs text-kw-text-secondary">
-            {t("listen.record.summaryReloaded")}
-          </span>
-        )}
-        {status === "error" && (
-          <span role="alert" className="text-xs text-kw-error">
-            {t("listen.record.summarySaveError")}
-          </span>
-        )}
+        <div className="flex items-center gap-2">
+          {status === "saved" && (
+            <span className="text-xs text-kw-text-secondary">
+              {t("listen.record.summarySaved")}
+            </span>
+          )}
+          {status === "reloaded" && (
+            <span className="text-xs text-kw-text-secondary">
+              {t("listen.record.summaryReloaded")}
+            </span>
+          )}
+          {status === "error" && (
+            <span role="alert" className="text-xs text-kw-error">
+              {t("listen.record.summarySaveError")}
+            </span>
+          )}
+          {exportMenu}
+        </div>
       </div>
       <div className="mt-2">
         <LazyKiwordEditor

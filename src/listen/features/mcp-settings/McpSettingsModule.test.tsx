@@ -19,6 +19,7 @@ test("batch setup retries only missing agents and never replaces a changed entry
     codex: "not-installed",
     claudeCode: "not-installed",
     claudeDesktop: "diverged",
+    workbuddy: "unavailable",
   };
   const writes: string[] = [];
   mockIPC(async (cmd, args) => {

@@ -355,9 +355,11 @@ pub enum ActionItemStatus {
 /// One action item derived by the AI agent from a meeting, read from the
 /// `tasks` table through `resolved_tasks` (D6). The `assignee` is the
 /// resolved display name, so it follows a speaker as they are named or
-/// merged.
+/// merged. The `id` is the row identity the app edits against (check,
+/// retext, assign) without touching the AI-owned `item_key`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct ActionItem {
+    pub id: i64,
     pub task: String,
     pub assignee: Option<String>,
     pub status: ActionItemStatus,
@@ -833,6 +835,49 @@ impl StorageManager {
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Toggle one action item's completion (FR-9/D6). The `tasks` table is
+    /// co-owned by MCP agents and the app; the app only flips `status` and
+    /// leaves the row identity alone, so a later MCP rewrite still matches it
+    /// by `item_key` and keeps the change. Unknown task ids are an explicit
+    /// error, never a silent no-op.
+    pub fn set_task_status(&self, task_id: i64, done: bool) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE tasks SET status = ?1 WHERE id = ?2",
+            rusqlite::params![if done { "done" } else { "open" }, task_id],
+        )?;
+        anyhow::ensure!(updated == 1, "task {task_id} not found");
+        Ok(())
+    }
+
+    /// Edit the text of one action item (FR-9). The AI-owned `item_key` stays
+    /// put, so the row keeps its MCP identity across the edit. Unknown task ids
+    /// are an explicit error.
+    pub fn set_task_text(&self, task_id: i64, text: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE tasks SET text = ?1 WHERE id = ?2",
+            rusqlite::params![text, task_id],
+        )?;
+        anyhow::ensure!(updated == 1, "task {task_id} not found");
+        Ok(())
+    }
+
+    /// Assign (or clear, with `None`) one action item's assignee as a person
+    /// (FR-9/D6). A manual pick overrides the AI's voice-cluster guess, so the
+    /// cluster key and the raw label are cleared and `resolved_tasks` reads the
+    /// person. Unknown task ids are an explicit error.
+    pub fn set_task_assignee(&self, task_id: i64, person_id: Option<i64>) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE tasks SET assignee_id = ?1, assignee_cluster_key = NULL, assignee_text = NULL
+             WHERE id = ?2",
+            rusqlite::params![person_id, task_id],
+        )?;
+        anyhow::ensure!(updated == 1, "task {task_id} not found");
+        Ok(())
     }
 
     /// Full-text search over segment text, returned as meeting summaries
@@ -1339,20 +1384,22 @@ fn parse_json_column<T: serde::de::DeserializeOwned>(
 
 /// Read a meeting's action items from the `resolved_tasks` view (D6): one row
 /// per assignee, with the name resolved through the voice-cluster redirects.
-/// The exposed shape stays `task` / `assignee` / `status`, so the detail view
-/// and the app are unchanged; a meeting without tasks reads as `None`.
+/// Each item keeps its `tasks.id`, so the app can edit one row (check, retext,
+/// assign) while the detail view reads `task` / `assignee` / `status`; a
+/// meeting without tasks reads as `None`.
 fn load_action_items(conn: &Connection, meeting_id: i64) -> Result<Option<Vec<ActionItem>>> {
     let mut stmt = conn.prepare(
-        "SELECT text, assignee_name, status FROM resolved_tasks
+        "SELECT id, text, assignee_name, status FROM resolved_tasks
          WHERE meeting_id = ?1
          ORDER BY position ASC, id ASC",
     )?;
     let items = stmt
         .query_map([meeting_id], |row| {
-            let status: String = row.get(2)?;
+            let status: String = row.get(3)?;
             Ok(ActionItem {
-                task: row.get(0)?,
-                assignee: row.get(1)?,
+                id: row.get(0)?,
+                task: row.get(1)?,
+                assignee: row.get(2)?,
                 status: if status == "done" {
                     ActionItemStatus::Done
                 } else {
@@ -2321,6 +2368,53 @@ mod tests {
         assert_eq!(assignee(1).as_deref(), Some("Ada"));
     }
 
+    /// The app's manual task edits (FR-9): check-off, retext and person
+    /// assignment all target the row's `id` and never touch the AI-owned
+    /// `item_key`, so an MCP rewrite still matches the row; an unknown id is an
+    /// explicit error.
+    #[test]
+    fn task_manual_edits_keep_the_item_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "one", 0).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let task_id = {
+            let conn = mgr.conn();
+            conn.execute(
+                "INSERT INTO tasks
+                    (meeting_id, item_key, text, assignee_cluster_key, status, position)
+                 VALUES (?1, 'k0', 'send recap', 's0', 'open', 0)",
+                [id],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        mgr.set_task_status(task_id, true).unwrap();
+        mgr.set_task_text(task_id, "send the recap").unwrap();
+        mgr.set_task_assignee(task_id, Some(ada)).unwrap();
+
+        let item = mgr.get_meeting(id).unwrap().unwrap().action_items.unwrap().remove(0);
+        assert_eq!(item.id, task_id);
+        assert_eq!(item.task, "send the recap");
+        assert_eq!(item.assignee.as_deref(), Some("Ada"));
+        assert_eq!(item.status, ActionItemStatus::Done);
+        // The AI identity is untouched, so a later MCP rewrite still matches it.
+        let key: String = mgr
+            .conn()
+            .query_row("SELECT item_key FROM tasks WHERE id = ?1", [task_id], |row| row.get(0))
+            .unwrap();
+        assert_eq!(key, "k0");
+
+        // Clearing the assignee reads back as unassigned; an unknown id errors.
+        mgr.set_task_assignee(task_id, None).unwrap();
+        let cleared = mgr.get_meeting(id).unwrap().unwrap().action_items.unwrap().remove(0);
+        assert_eq!(cleared.assignee, None);
+        assert!(mgr.set_task_status(999, true).is_err());
+        assert!(mgr.set_task_text(999, "x").is_err());
+        assert!(mgr.set_task_assignee(999, Some(ada)).is_err());
+    }
+
     /// The D6 debt queries split open tasks by direction around the local
     /// user and refuse to answer before anyone is marked as `is_self` (3.5).
     #[test]
@@ -2562,7 +2656,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
         let id = mgr.create_active_meeting("meeting", "t", 0).unwrap();
-        {
+        let task_id = {
             let conn = mgr.conn();
             conn.execute(
                 "UPDATE meetings SET enhanced_summary = ?1, calendar_event_id = ?2
@@ -2580,7 +2674,8 @@ mod tests {
                 [id],
             )
             .unwrap();
-        }
+            conn.last_insert_rowid()
+        };
         let detail = mgr.get_meeting(id).unwrap().unwrap();
         assert_eq!(
             detail.enhanced_summary,
@@ -2592,6 +2687,7 @@ mod tests {
         assert_eq!(
             detail.action_items,
             Some(vec![ActionItem {
+                id: task_id,
                 task: "send recap".into(),
                 assignee: Some("Alice".into()),
                 status: ActionItemStatus::Open,

@@ -8,6 +8,7 @@ if (!globalThis.document) {
 }
 
 import {
+  blocksToHTML,
   blocksToMarkdown,
   markdownToBlocks,
   type KwBlock,
@@ -18,7 +19,7 @@ import {
   sectionsToBlocks,
 } from "./summarySections";
 
-const codec = { markdownToBlocks, blocksToMarkdown };
+const codec = { markdownToBlocks, blocksToMarkdown, blocksToHTML };
 
 // Overwrites the text of a block's first inline text node (test helper).
 function setText(block: KwBlock, text: string): void {

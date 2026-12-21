@@ -4,9 +4,11 @@
 // (Transcript / My Note / AI Summary / Todo List) from features/record.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { save } from "@tauri-apps/plugin-dialog";
+import { writeHtml } from "@tauri-apps/plugin-clipboard-manager";
 import { SkillPicker } from "@listen/features/skills/SkillPicker";
 import {
   ArrowDownToLine,
@@ -15,7 +17,10 @@ import {
   CheckCircle2,
   Circle,
   Download,
+  FileCode,
+  FileText,
   Loader2,
+  Mail,
   Pencil,
   Search,
   Trash2,
@@ -32,6 +37,7 @@ import type {
 import { Modal } from "@listen/ui/components/Modal";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
+import { KiwordDropdownMenu } from "@listen/ui/components/KiwordDropdownMenu";
 import { ListenAudioPlayer } from "@listen/ui/components/ListenAudioPlayer";
 import type { ListenAudioPlayerHandle } from "@listen/ui/components/ListenAudioPlayer";
 import { cn } from "@listen/ui/utils/cn";
@@ -78,56 +84,413 @@ function safeFileName(title: string): string {
   return cleaned.length > 0 ? cleaned : "meeting";
 }
 
-// One meeting as a self-contained markdown document: metadata, then the AI
-// summary, transcript, user note and action items that exist. Headers are
-// translated so the file matches the app's current UI language.
-function buildMeetingMarkdown(detail: MeetingDetail, t: TFunction): string {
-  const lines: string[] = [`# ${detail.title}`, ""];
-  lines.push(
-    [
-      t(modeLabelKey(detail.mode)),
-      formatDateTime(detail.started_at),
-      formatDuration(detail.started_at, detail.ended_at),
-    ].join(" · "),
-    "",
-  );
+// The "mode · date · duration" line shared by the markdown and HTML exports.
+function buildMetaLine(detail: MeetingDetail, t: TFunction): string {
+  return [
+    t(modeLabelKey(detail.mode)),
+    formatDateTime(detail.started_at),
+    formatDuration(detail.started_at, detail.ended_at),
+  ].join(" · ");
+}
 
-  const summary = detail.enhanced_summary ?? [];
-  if (summary.length > 0) {
-    lines.push(`## ${t("listen.record.tabs.aiSummary")}`, "");
-    for (const section of summary) {
-      lines.push(`### ${section.title}`, "", section.content, "");
-    }
+// The sections a document can be built from: the AI summary, the transcript,
+// the private note, and the action items. The first three also export on their
+// own from their tab; the todo list only rides along with the whole meeting.
+type ExportSectionId = "summary" | "transcript" | "note" | "todo";
+
+// Every section, in document order (the whole-meeting export).
+const ALL_SECTIONS: ExportSectionId[] = [
+  "summary",
+  "transcript",
+  "note",
+  "todo",
+];
+
+// The translated name of a section, reused for the document heading and the
+// per-section export file name.
+function sectionTitleKey(id: ExportSectionId): string {
+  switch (id) {
+    case "summary":
+      return "listen.record.tabs.aiSummary";
+    case "transcript":
+      return "listen.record.tabs.transcript";
+    case "note":
+      return "listen.record.tabs.myNote";
+    case "todo":
+      return "listen.record.tabs.todoList";
   }
+}
 
-  if (detail.segments.length > 0) {
-    lines.push(`## ${t("listen.record.tabs.transcript")}`, "");
-    for (const seg of detail.segments) {
-      const speaker =
-        seg.speaker_name ??
-        seg.speaker_label ??
-        t("listen.history.unknownSpeaker");
-      lines.push(`**${speaker}** ${formatTimestamp(seg.start_ms)}`, "", seg.text, "");
-    }
+// The AI summary as markdown: an H2 heading, then an H3 per section. Empty
+// when there is none.
+function buildSummaryMarkdown(detail: MeetingDetail, t: TFunction): string {
+  const sections = detail.enhanced_summary ?? [];
+  if (sections.length === 0) return "";
+  const lines = [`## ${t("listen.record.tabs.aiSummary")}`, ""];
+  for (const section of sections) {
+    lines.push(`### ${section.title}`, "", section.content, "");
   }
+  return lines.join("\n").trimEnd();
+}
 
+// The transcript as markdown: a speaker/time line then the text, per segment.
+// Empty when there are no segments.
+function buildTranscriptMarkdown(detail: MeetingDetail, t: TFunction): string {
+  if (detail.segments.length === 0) return "";
+  const lines = [`## ${t("listen.record.tabs.transcript")}`, ""];
+  for (const seg of detail.segments) {
+    const speaker =
+      seg.speaker_name ??
+      seg.speaker_label ??
+      t("listen.history.unknownSpeaker");
+    lines.push(`**${speaker}** ${formatTimestamp(seg.start_ms)}`, "", seg.text, "");
+  }
+  return lines.join("\n").trimEnd();
+}
+
+// The user's note as markdown. Empty when there is none.
+function buildNoteMarkdown(detail: MeetingDetail, t: TFunction): string {
   const note = (detail.user_scratchpad ?? "").trim();
-  if (note.length > 0) {
-    lines.push(`## ${t("listen.record.tabs.myNote")}`, "", note, "");
-  }
+  if (note.length === 0) return "";
+  return `## ${t("listen.record.tabs.myNote")}\n\n${note}`;
+}
 
+// The action items as markdown checkboxes. Empty when there are none.
+function buildTodoMarkdown(detail: MeetingDetail, t: TFunction): string {
   const items = detail.action_items ?? [];
-  if (items.length > 0) {
-    lines.push(`## ${t("listen.record.tabs.todoList")}`, "");
-    for (const item of items) {
-      const box = item.status === "done" ? "x" : " ";
-      const assignee = item.assignee ? ` — ${item.assignee}` : "";
-      lines.push(`- [${box}] ${item.task}${assignee}`);
-    }
-    lines.push("");
+  if (items.length === 0) return "";
+  const lines = [`## ${t("listen.record.tabs.todoList")}`, ""];
+  for (const item of items) {
+    const box = item.status === "done" ? "x" : " ";
+    const assignee = item.assignee ? ` — ${item.assignee}` : "";
+    lines.push(`- [${box}] ${item.task}${assignee}`);
   }
+  return lines.join("\n");
+}
 
-  return `${lines.join("\n").trimEnd()}\n`;
+// One section's markdown body (its heading plus content). Empty when the
+// section has nothing to show.
+function buildSectionMarkdown(
+  detail: MeetingDetail,
+  t: TFunction,
+  id: ExportSectionId,
+): string {
+  switch (id) {
+    case "summary":
+      return buildSummaryMarkdown(detail, t);
+    case "transcript":
+      return buildTranscriptMarkdown(detail, t);
+    case "note":
+      return buildNoteMarkdown(detail, t);
+    case "todo":
+      return buildTodoMarkdown(detail, t);
+  }
+}
+
+// One section's HTML body (its heading plus content). Empty when the section
+// has nothing to show.
+async function buildSectionHtml(
+  detail: MeetingDetail,
+  t: TFunction,
+  id: ExportSectionId,
+): Promise<string> {
+  switch (id) {
+    case "summary":
+      return buildSummaryHtml(detail, t);
+    case "transcript":
+      return buildTranscriptHtml(detail, t);
+    case "note":
+      return buildNoteHtml(detail, t);
+    case "todo":
+      return buildTodoHtml(detail, t);
+  }
+}
+
+// One meeting as a self-contained markdown document: metadata, then every
+// section that has content. Headers are translated so the file matches the
+// app's current UI language.
+function buildMeetingMarkdown(detail: MeetingDetail, t: TFunction): string {
+  const head = `# ${detail.title}\n\n${buildMetaLine(detail, t)}`;
+  const body = ALL_SECTIONS.map((id) => buildSectionMarkdown(detail, t, id))
+    .filter((part) => part.length > 0)
+    .join("\n\n");
+  return body.length > 0 ? `${head}\n\n${body}\n` : `${head}\n`;
+}
+
+// Escapes a value for HTML text and attribute context. Meeting data is user-
+// and AI-authored, and both the exported file and the copied email are raw
+// HTML, so every interpolated string goes through here.
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// Inline-only styles: mail clients drop <style> blocks and ignore CSS classes,
+// so the exported document and the copied email carry every rule inline, on a
+// neutral light theme that reads correctly in Gmail and Outlook.
+const HTML_STYLE = {
+  title: "margin:0 0 4px;font-size:20px;font-weight:600;color:#111827;",
+  meta: "margin:0 0 20px;font-size:13px;color:#6b7280;",
+  h2: "margin:24px 0 8px;font-size:16px;font-weight:600;color:#111827;",
+  h3: "margin:16px 0 6px;font-size:14px;font-weight:600;color:#374151;",
+  line: "margin:0 0 10px;font-size:14px;line-height:1.6;color:#1f2937;",
+  speaker: "font-weight:600;color:#374151;",
+  time: "color:#9ca3af;",
+} as const;
+
+// Loads the markdown/HTML codec on demand. The codec pulls BlockNote in, which
+// lives in the lazy editor chunk; a static import here would defeat that, so
+// the export paths await this (the module cache makes repeat calls cheap).
+function loadCodec() {
+  return import("@listen/ui/utils/kiwordMarkdown");
+}
+
+// The stored AI summary as HTML: an H2 heading, then each section as an H3
+// plus its content parsed from the stored markdown. Empty when there is none.
+async function buildSummaryHtml(
+  detail: MeetingDetail,
+  t: TFunction,
+): Promise<string> {
+  const sections = detail.enhanced_summary ?? [];
+  if (sections.length === 0) return "";
+  const { blocksToHTML, markdownToBlocks } = await loadCodec();
+  const parts = [
+    `<h2 style="${HTML_STYLE.h2}">${escapeHtml(t("listen.record.tabs.aiSummary"))}</h2>`,
+  ];
+  for (const section of sections) {
+    if (section.title) {
+      parts.push(
+        `<h3 style="${HTML_STYLE.h3}">${escapeHtml(section.title)}</h3>`,
+      );
+    }
+    if (section.content) {
+      parts.push(blocksToHTML(markdownToBlocks(section.content)));
+    }
+  }
+  return parts.join("\n");
+}
+
+// The transcript as HTML: one paragraph per line, speaker and time on the
+// first line. Empty when there are no segments.
+function buildTranscriptHtml(detail: MeetingDetail, t: TFunction): string {
+  if (detail.segments.length === 0) return "";
+  const parts = [
+    `<h2 style="${HTML_STYLE.h2}">${escapeHtml(t("listen.record.tabs.transcript"))}</h2>`,
+  ];
+  for (const seg of detail.segments) {
+    const speaker =
+      seg.speaker_name ?? seg.speaker_label ?? t("listen.history.unknownSpeaker");
+    parts.push(
+      `<p style="${HTML_STYLE.line}">` +
+        `<span style="${HTML_STYLE.speaker}">${escapeHtml(speaker)}</span> ` +
+        `<span style="${HTML_STYLE.time}">${escapeHtml(formatTimestamp(seg.start_ms))}</span><br>` +
+        `${escapeHtml(seg.text)}</p>`,
+    );
+  }
+  return parts.join("\n");
+}
+
+// The user's note as HTML (markdown parsed to HTML). Empty when there is none.
+async function buildNoteHtml(
+  detail: MeetingDetail,
+  t: TFunction,
+): Promise<string> {
+  const note = (detail.user_scratchpad ?? "").trim();
+  if (note.length === 0) return "";
+  const { blocksToHTML, markdownToBlocks } = await loadCodec();
+  const body = blocksToHTML(markdownToBlocks(note));
+  return `<h2 style="${HTML_STYLE.h2}">${escapeHtml(t("listen.record.tabs.myNote"))}</h2>\n${body}`;
+}
+
+// The action items as HTML lines: a box glyph for done/open (a real <input>
+// checkbox does not render in mail), the task struck through when done, and
+// the assignee after a dash. Empty when there are no items.
+function buildTodoHtml(detail: MeetingDetail, t: TFunction): string {
+  const items = detail.action_items ?? [];
+  if (items.length === 0) return "";
+  const parts = [
+    `<h2 style="${HTML_STYLE.h2}">${escapeHtml(t("listen.record.tabs.todoList"))}</h2>`,
+  ];
+  for (const item of items) {
+    const done = item.status === "done";
+    const task = done ? `<s>${escapeHtml(item.task)}</s>` : escapeHtml(item.task);
+    const assignee = item.assignee
+      ? ` <span style="${HTML_STYLE.time}">— ${escapeHtml(item.assignee)}</span>`
+      : "";
+    parts.push(
+      `<p style="${HTML_STYLE.line}">${done ? "☑" : "☐"} ${task}${assignee}</p>`,
+    );
+  }
+  return parts.join("\n");
+}
+
+// The opening block every exported document and email starts with: the
+// meeting title and its metadata line.
+function htmlHeader(detail: MeetingDetail, t: TFunction): string {
+  return (
+    `<h1 style="${HTML_STYLE.title}">${escapeHtml(detail.title)}</h1>\n` +
+    `<p style="${HTML_STYLE.meta}">${escapeHtml(buildMetaLine(detail, t))}</p>`
+  );
+}
+
+// Wraps an inline-styled body fragment into a standalone HTML file.
+function htmlDocument(title: string, body: string): string {
+  return [
+    "<!DOCTYPE html>",
+    "<html>",
+    "<head>",
+    '<meta charset="utf-8">',
+    `<title>${escapeHtml(title)}</title>`,
+    "</head>",
+    '<body style="margin:0;padding:24px;background:#ffffff;' +
+      "font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;\">",
+    '<div style="max-width:720px;margin:0 auto;">',
+    body,
+    "</div>",
+    "</body>",
+    "</html>",
+    "",
+  ].join("\n");
+}
+
+// One meeting as a standalone HTML file: the same sections as the markdown
+// export, rendered so it reads in a browser and still pastes cleanly into a
+// mail composer.
+async function buildMeetingHtml(
+  detail: MeetingDetail,
+  t: TFunction,
+): Promise<string> {
+  const parts = [htmlHeader(detail, t)];
+  for (const id of ALL_SECTIONS) {
+    const part = await buildSectionHtml(detail, t, id);
+    if (part.length > 0) parts.push(part);
+  }
+  return htmlDocument(detail.title, parts.join("\n"));
+}
+
+// One section as a standalone HTML file (meeting header plus that section),
+// used by the per-tab export.
+async function buildSectionFileHtml(
+  detail: MeetingDetail,
+  t: TFunction,
+  id: ExportSectionId,
+): Promise<string> {
+  return htmlDocument(
+    detail.title,
+    [htmlHeader(detail, t), await buildSectionHtml(detail, t, id)].join("\n"),
+  );
+}
+
+// The clipboard payload for a "copy as email": inline-styled HTML plus a
+// plain-text fallback, for the given sections, prefixed with the meeting
+// header. The plain-text side reuses the markdown bodies.
+async function buildEmail(
+  detail: MeetingDetail,
+  t: TFunction,
+  ids: ExportSectionId[],
+): Promise<{ html: string; text: string }> {
+  const htmlParts = [htmlHeader(detail, t)];
+  const textParts = [detail.title, buildMetaLine(detail, t), ""];
+  for (const id of ids) {
+    const htmlPart = await buildSectionHtml(detail, t, id);
+    if (htmlPart.length > 0) htmlParts.push(htmlPart);
+    const mdPart = buildSectionMarkdown(detail, t, id);
+    if (mdPart.length > 0) textParts.push(mdPart, "");
+  }
+  return {
+    html: htmlParts.join("\n"),
+    text: textParts.join("\n").trimEnd(),
+  };
+}
+
+// The whole meeting's email: the AI summary and the action items (the
+// transcript and note stay out to keep the message short).
+function buildMeetingEmail(detail: MeetingDetail, t: TFunction) {
+  return buildEmail(detail, t, ["summary", "todo"]);
+}
+
+// One section as an email (meeting header plus that section), used by the
+// per-tab "copy as email".
+function buildSectionEmail(
+  detail: MeetingDetail,
+  t: TFunction,
+  id: ExportSectionId,
+) {
+  return buildEmail(detail, t, [id]);
+}
+
+// The two file formats the export offers; the third action copies an email.
+type ExportFormat = "markdown" | "html";
+
+// One meeting's export actions behind a single trigger: a Markdown file, an
+// HTML file, or a copy-as-email. Shared by the list rows and the detail header
+// so both offer the same three actions.
+function ExportMenu({
+  busy,
+  onExportMarkdown,
+  onExportHtml,
+  onCopyEmail,
+}: {
+  /** True while an export or a copy for this meeting is running. */
+  busy: boolean;
+  onExportMarkdown: () => void;
+  onExportHtml: () => void;
+  onCopyEmail: () => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="relative shrink-0">
+      <KiwordButton
+        variant="ghost"
+        size="icon"
+        onClick={() => setOpen((prev) => !prev)}
+        disabled={busy}
+        aria-label={t("listen.history.export")}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-busy={busy}
+      >
+        {busy ? (
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+        ) : (
+          <Download className="h-4 w-4" aria-hidden="true" />
+        )}
+      </KiwordButton>
+      <KiwordDropdownMenu
+        isOpen={open}
+        onClose={() => setOpen(false)}
+        align="bottom-end"
+        groups={[
+          {
+            items: [
+              {
+                id: "markdown",
+                icon: FileText,
+                label: t("listen.history.exportMarkdown"),
+                onClick: onExportMarkdown,
+              },
+              {
+                id: "html",
+                icon: FileCode,
+                label: t("listen.history.exportHtml"),
+                onClick: onExportHtml,
+              },
+              {
+                id: "email",
+                icon: Mail,
+                label: t("listen.history.copyEmail"),
+                onClick: onCopyEmail,
+              },
+            ],
+          },
+        ]}
+      />
+    </div>
+  );
 }
 
 function MeetingList({
@@ -136,13 +499,15 @@ function MeetingList({
   exportingId,
   onOpen,
   onExport,
+  onCopyEmail,
   onDelete,
 }: {
   meetings: MeetingSummary[] | null;
   hasQuery: boolean;
   exportingId: number | null;
   onOpen: (meetingId: number) => void;
-  onExport: (meeting: MeetingSummary) => void;
+  onExport: (meeting: MeetingSummary, format: ExportFormat) => void;
+  onCopyEmail: (meeting: MeetingSummary) => void;
   onDelete: (meeting: MeetingSummary) => void;
 }) {
   const { t } = useTranslation();
@@ -179,21 +544,12 @@ function MeetingList({
               {t("listen.history.segmentsCount", { count: m.segment_count })}
             </span>
           </KiwordButton>
-          <KiwordButton
-            variant="ghost"
-            size="icon"
-            onClick={() => onExport(m)}
-            disabled={exportingId !== null}
-            aria-label={t("listen.history.export")}
-            aria-busy={exportingId === m.id}
-            className="shrink-0"
-          >
-            {exportingId === m.id ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Download className="h-4 w-4" aria-hidden="true" />
-            )}
-          </KiwordButton>
+          <ExportMenu
+            busy={exportingId === m.id}
+            onExportMarkdown={() => onExport(m, "markdown")}
+            onExportHtml={() => onExport(m, "html")}
+            onCopyEmail={() => onCopyEmail(m)}
+          />
           <KiwordButton
             variant="ghost"
             size="icon"
@@ -238,10 +594,13 @@ function DetailSegments({
   detail,
   speakers,
   onChanged,
+  exportMenu,
 }: {
   detail: MeetingDetail;
   speakers: MeetingSpeaker[];
   onChanged: () => void;
+  /** Per-tab export menu (export or copy just the transcript). */
+  exportMenu?: ReactNode;
 }) {
   const { t } = useTranslation();
   const playerRef = useRef<ListenAudioPlayerHandle>(null);
@@ -464,6 +823,7 @@ function DetailSegments({
                   {t("listen.history.speakers.selectStart")}
                 </KiwordButton>
               ))}
+            {exportMenu}
           </div>
         )}
       </div>
@@ -704,14 +1064,31 @@ function DetailSegments({
 function RecordDetailView({
   detail,
   onChanged,
+  exportingId,
+  onExportSection,
+  onCopySectionEmail,
 }: {
   detail: MeetingDetail;
   onChanged: () => void;
+  exportingId: number | null;
+  onExportSection: (sectionId: ExportSectionId, format: ExportFormat) => void;
+  onCopySectionEmail: (sectionId: ExportSectionId) => void;
 }) {
   const [tab, setTab] = useState<RecordTabId>("transcript");
   // Owned here so the Speakers card and the transcript lines read the same list
   // and a rename from either refreshes both through one event.
   const speakers = useMeetingSpeakers(detail.id, onChanged);
+  // Per-tab export menu: each panel sends its own section (summary / note /
+  // transcript) to the same handlers the header menu uses. The todo list has
+  // no menu; it only rides along with the whole-meeting export.
+  const exportMenu = (sectionId: ExportSectionId) => (
+    <ExportMenu
+      busy={exportingId === detail.id}
+      onExportMarkdown={() => onExportSection(sectionId, "markdown")}
+      onExportHtml={() => onExportSection(sectionId, "html")}
+      onCopyEmail={() => onCopySectionEmail(sectionId)}
+    />
+  );
   return (
     <RecordTabs
       active={tab}
@@ -723,18 +1100,21 @@ function RecordDetailView({
             detail={detail}
             speakers={speakers}
             onChanged={onChanged}
+            exportMenu={exportMenu("transcript")}
           />
         ),
         myNote: (
           <RecordNote
             meetingId={detail.id}
             initialMarkdown={detail.user_scratchpad}
+            exportMenu={exportMenu("note")}
           />
         ),
         aiSummary: (
           <RecordSummary
             meetingId={detail.id}
             initialSections={detail.enhanced_summary}
+            exportMenu={exportMenu("summary")}
           />
         ),
         todoList: (
@@ -766,7 +1146,17 @@ export function HistoryModule({
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<MeetingSummary | null>(null);
   const [exportingId, setExportingId] = useState<number | null>(null);
+  // A transient success line (e.g. "Copied to clipboard"). It has no dismiss
+  // control, so it clears on a timer; failures keep using `error`, which stays
+  // until the next successful action.
+  const [notice, setNotice] = useState<string | null>(null);
   const requestId = useRef(0);
+
+  useEffect(() => {
+    if (notice === null) return;
+    const timer = window.setTimeout(() => setNotice(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const refresh = useCallback(async (search: string) => {
     const currentRequest = ++requestId.current;
@@ -830,9 +1220,15 @@ export function HistoryModule({
     void refresh(query);
   };
 
-  // One meeting as a markdown file (FR-11): load the full detail, build the
-  // document, then let the user choose where the native save dialog writes it.
-  const exportMeeting = async (meetingId: number, title: string) => {
+  // One document as a file: load the full detail, build the text for the
+  // chosen format, then let the native save dialog pick where it lands.
+  // `exportingId` locks all export actions to one meeting at a time.
+  const exportToFile = async (
+    meetingId: number,
+    baseName: string,
+    format: ExportFormat,
+    build: (detail: MeetingDetail) => string | Promise<string>,
+  ) => {
     if (exportingId !== null) return;
     setExportingId(meetingId);
     try {
@@ -845,22 +1241,99 @@ export function HistoryModule({
         void refresh(query);
         return;
       }
+      const html = format === "html";
+      const extension = html ? "html" : "md";
       const path = await save({
-        defaultPath: `${safeFileName(title)}.md`,
-        filters: [{ name: "Markdown", extensions: ["md"] }],
+        defaultPath: `${baseName}.${extension}`,
+        filters: [{ name: html ? "HTML" : "Markdown", extensions: [extension] }],
       });
       if (path === null) return;
-      const written = await commands.saveListenExportFile(
-        path,
-        buildMeetingMarkdown(res.data, t),
-      );
+      const contents = await build(res.data);
+      const written = await commands.saveListenExportFile(path, contents);
       if (written.status === "error") {
         setError(`${t("listen.history.exportError")} (${written.error})`);
       }
+    } catch (e) {
+      setError(
+        `${t("listen.history.exportError")} (${e instanceof Error ? e.message : String(e)})`,
+      );
     } finally {
       setExportingId(null);
     }
   };
+
+  // The whole meeting as a Markdown or HTML file (FR-11).
+  const exportMeeting = (
+    meetingId: number,
+    title: string,
+    format: ExportFormat,
+  ) =>
+    exportToFile(meetingId, safeFileName(title), format, (detail) =>
+      format === "html"
+        ? buildMeetingHtml(detail, t)
+        : buildMeetingMarkdown(detail, t),
+    );
+
+  // One section (AI summary / note / transcript) as its own file.
+  const exportSection = (
+    meetingId: number,
+    title: string,
+    sectionId: ExportSectionId,
+    format: ExportFormat,
+  ) =>
+    exportToFile(
+      meetingId,
+      `${safeFileName(title)} - ${safeFileName(t(sectionTitleKey(sectionId)))}`,
+      format,
+      (detail) =>
+        format === "html"
+          ? buildSectionFileHtml(detail, t, sectionId)
+          : `# ${detail.title}\n\n${buildMetaLine(detail, t)}\n\n${buildSectionMarkdown(
+              detail,
+              t,
+              sectionId,
+            )}\n`,
+    );
+
+  // Copy a document to the clipboard as HTML, ready to paste into a mail
+  // composer (Gmail/Outlook); a plain-text fallback rides along for clients
+  // that only accept text.
+  const copyEmail = async (
+    meetingId: number,
+    build: (detail: MeetingDetail) => Promise<{ html: string; text: string }>,
+  ) => {
+    if (exportingId !== null) return;
+    setExportingId(meetingId);
+    try {
+      const res = await commands.getListenMeeting(meetingId);
+      if (res.status === "error") {
+        setError(res.error);
+        return;
+      }
+      if (res.data === null) {
+        void refresh(query);
+        return;
+      }
+      const { html, text } = await build(res.data);
+      await writeHtml(html, text);
+      setError(null);
+      setNotice(t("listen.history.copied"));
+    } catch (e) {
+      setError(
+        `${t("listen.history.copyError")} (${e instanceof Error ? e.message : String(e)})`,
+      );
+    } finally {
+      setExportingId(null);
+    }
+  };
+
+  // The whole meeting's email: the AI summary plus the action items.
+  const copyMeetingEmail = (meetingId: number) =>
+    copyEmail(meetingId, (detail) => buildMeetingEmail(detail, t));
+
+  // One section as an email.
+  const copySectionEmail = (meetingId: number, sectionId: ExportSectionId) =>
+    copyEmail(meetingId, (detail) => buildSectionEmail(detail, t, sectionId));
 
   return (
     <div className="flex h-full flex-col">
@@ -892,21 +1365,16 @@ export function HistoryModule({
               {onOpenSkills && (
                 <SkillPicker recording={detail} onOpenSkills={onOpenSkills} />
               )}
-              <KiwordButton
-                variant="ghost"
-                size="icon"
-                onClick={() => void exportMeeting(detail.id, detail.title)}
-                disabled={exportingId !== null}
-                aria-label={t("listen.history.export")}
-                aria-busy={exportingId === detail.id}
-                className="shrink-0"
-              >
-                {exportingId === detail.id ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Download className="h-4 w-4" aria-hidden="true" />
-                )}
-              </KiwordButton>
+              <ExportMenu
+                busy={exportingId === detail.id}
+                onExportMarkdown={() =>
+                  void exportMeeting(detail.id, detail.title, "markdown")
+                }
+                onExportHtml={() =>
+                  void exportMeeting(detail.id, detail.title, "html")
+                }
+                onCopyEmail={() => void copyMeetingEmail(detail.id)}
+              />
             </div>
           </>
         ) : (
@@ -948,11 +1416,26 @@ export function HistoryModule({
             {t("listen.history.loadError")} ({error})
           </p>
         )}
+        {notice && (
+          <p
+            role="status"
+            className="mx-auto mb-4 max-w-3xl rounded-kw-md bg-kw-primary-50 p-3 text-sm text-kw-text-primary"
+          >
+            {notice}
+          </p>
+        )}
         {detail ? (
           <RecordDetailView
             key={detail.id}
             detail={detail}
             onChanged={() => void openDetail(detail.id)}
+            exportingId={exportingId}
+            onExportSection={(sectionId, format) =>
+              void exportSection(detail.id, detail.title, sectionId, format)
+            }
+            onCopySectionEmail={(sectionId) =>
+              void copySectionEmail(detail.id, sectionId)
+            }
           />
         ) : (
           <MeetingList
@@ -960,7 +1443,8 @@ export function HistoryModule({
             hasQuery={query.trim().length > 0}
             exportingId={exportingId}
             onOpen={(id) => void openDetail(id)}
-            onExport={(m) => void exportMeeting(m.id, m.title)}
+            onExport={(m, format) => void exportMeeting(m.id, m.title, format)}
+            onCopyEmail={(m) => void copyMeetingEmail(m.id)}
             onDelete={setDeleteTarget}
           />
         )}

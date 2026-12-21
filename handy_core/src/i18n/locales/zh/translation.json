@@ -1039,6 +1039,7 @@
       "notInstalled": "未安装",
       "codexSkillGuide": "在此为 Codex 安装或卸载此 Skill，安装后请在 Codex 中确认它已出现。",
       "claudeCodeSkillGuide": "在此为 Claude Code 安装或卸载本地 Skill，与 Claude 插件分别管理。安装后请在 Claude Code 中确认它已出现。",
+      "workbuddySkillGuide": "在此为 WorkBuddy 安装或卸载本地 Skill。安装后请在 WorkBuddy 中确认它已出现。",
       "update": "可更新",
       "export": "导出 ZIP",
       "exported": "已导出 ZIP",
@@ -1050,6 +1051,7 @@
       "preview": "技能预览",
       "chooseAgent": "选择目标 Agent",
       "clientClaudeDesktop": "Claude Desktop",
+      "clientCustom": "其他客户端（手动）",
       "installFor": "安装到 {{agent}}",
       "updateFor": "更新 {{agent}} 中的技能",
       "installedFor": "已安装到 {{agent}}",
@@ -1063,9 +1065,11 @@
       "install": "安装",
       "installContinue": "安装并继续",
       "uninstall": "卸载",
-      "claudeGuide": "在 Claude 的「自定义 → Skills」中上传并启用 ZIP，或移除 Skill。账号状态请在 Claude 中确认。",
+      "manualTitle": "手动安装",
+      "manualGuide": "对于没有一键配置入口的客户端（如豆包），先在这里导出 ZIP，再到该客户端内手动上传 Skill。",
       "newZip": "有新版 ZIP",
       "claudeCodeNotDetected": "未检测到 Claude Code。技能仍会放入用户级 ~/.claude/skills，安装或打开 Claude Code 后即可使用。",
+      "workbuddyNotDetected": "未检测到 WorkBuddy。技能仍会放入用户级 ~/.workbuddy/skills，安装或打开 WorkBuddy 后即可使用。",
       "updateAll": "全部更新",
       "updateAllDone": "已更新 {{count}} 个技能。",
       "updateAllFailed": "无法更新 {{id}}：{{message}}",
@@ -1106,6 +1110,7 @@
       "prompt": "请使用 {{skill}} 完成其工作流，处理录音 ID {{id}}。按需调用 get_meeting_overview 和 get_transcript_segment。如果工具不可用，请告诉我。如果找不到该 ID，请让我回 Listen 核对。访问其他录音前须先征得我的同意。",
       "clientCodex": "Codex",
       "clientClaudeCode": "Claude Code",
+      "clientWorkbuddy": "WorkBuddy",
       "pickerEmpty": "还没有安装任何 Skill，去 Skill 广场安装一个吧。"
     },
     "capture": {
@@ -1252,7 +1257,15 @@
       "summaryReloaded": "已重新加载",
       "summarySaveError": "保存失败。",
       "summaryEmpty": "暂无 AI 纪要，生成后将显示在这里。",
-      "todoEmpty": "暂无行动项，生成后将显示在这里。"
+      "todoEmpty": "暂无行动项，生成后将显示在这里。",
+      "todoAssign": "指派",
+      "todoAssignTo": "指派给",
+      "todoUnassign": "取消指派",
+      "todoSearchPlaceholder": "搜索人员",
+      "todoNoPerson": "没有匹配的人员。",
+      "todoEdit": "编辑待办",
+      "todoToggleDone": "切换完成状态",
+      "todoSaveError": "保存失败。"
     },
     "history": {
       "searchPlaceholder": "搜索会话…",
@@ -1270,7 +1283,12 @@
       "cancel": "取消",
       "back": "返回",
       "noSegments": "该会话没有转写内容。",
-      "export": "导出为 Markdown",
+      "export": "导出",
+      "exportMarkdown": "导出为 Markdown",
+      "exportHtml": "导出为 HTML",
+      "copyEmail": "复制为邮件",
+      "copied": "已复制到剪贴板",
+      "copyError": "复制失败。",
       "exportError": "导出失败。",
       "speakers": {
         "title": "发言人",
@@ -1413,7 +1431,17 @@
       "errorMissingServerExecutable": "未找到 kiword 的 MCP 服务程序（{{exePath}}）。请重新安装 kiword Listen 后重试。",
       "errorInvalidConfig": "无法读取 Claude Desktop 配置（{{configPath}}）：{{message}}",
       "errorConfigWriteFailed": "无法写入 Claude Desktop 配置（{{configPath}}）：{{message}}",
-      "errorUnexpected": "发生意外错误：{{message}}"
+      "errorUnexpected": "发生意外错误：{{message}}",
+      "copy": "复制",
+      "copied": "已复制",
+      "customIntro": "该客户端没有可写入的配置文件。请在其「自定义连接器」表单中手动添加 MCP 服务，并填入以下内容：",
+      "customServer": "服务器名称",
+      "customTransport": "传输类型",
+      "customCommand": "命令",
+      "customArgs": "参数",
+      "customCopyJson": "复制 JSON",
+      "customCopyPrompt": "复制配置说明",
+      "customPrompt": "请把以下本地 MCP 服务加入你自己的 MCP 配置，并确认其工具可用：\n- 名称：{{server}}\n- 传输：{{transport}}\n- 命令：{{command}}\n- 参数：{{args}}"
     },
     "settings": {
       "meeting": {

@@ -5,6 +5,7 @@
 // app is the only writer; MCP agents only read.
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { commands } from "@/bindings";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
@@ -23,6 +24,8 @@ interface RecordNoteProps {
   /** Preloaded markdown (history view). When absent (undefined), the panel
    *  fetches the stored draft itself once the meeting id is known. */
   initialMarkdown?: string | null;
+  /** Optional export menu rendered in the header (history detail view). */
+  exportMenu?: ReactNode;
 }
 
 // memo: the live session re-renders on every streaming caption event; the
@@ -31,6 +34,7 @@ interface RecordNoteProps {
 export const RecordNote = memo(function RecordNote({
   meetingId,
   initialMarkdown,
+  exportMenu,
 }: RecordNoteProps) {
   const { t } = useTranslation();
   const [saveState, setSaveState] = useState<"idle" | "saved" | "error">("idle");
@@ -119,16 +123,19 @@ export const RecordNote = memo(function RecordNote({
         <p className="text-xs font-medium text-kw-text-secondary">
           {t("listen.record.tabs.myNote")}
         </p>
-        {saveState === "saved" && (
-          <span className="text-xs text-kw-text-secondary">
-            {t("listen.record.noteSaved")}
-          </span>
-        )}
-        {saveState === "error" && (
-          <span role="alert" className="text-xs text-kw-error">
-            {t("listen.record.noteSaveError")}
-          </span>
-        )}
+        <div className="flex items-center gap-2">
+          {saveState === "saved" && (
+            <span className="text-xs text-kw-text-secondary">
+              {t("listen.record.noteSaved")}
+            </span>
+          )}
+          {saveState === "error" && (
+            <span role="alert" className="text-xs text-kw-error">
+              {t("listen.record.noteSaveError")}
+            </span>
+          )}
+          {exportMenu}
+        </div>
       </div>
       <div className="mt-2">
         {seed === undefined ? (

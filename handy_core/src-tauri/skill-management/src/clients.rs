@@ -14,6 +14,9 @@ pub struct Clients {
     /// Its Code tab reads the same `~/.claude/skills`. This field does not
     /// guarantee that the `claude` CLI is on PATH.
     pub claude_code: bool,
+    /// WorkBuddy is a desktop app that keeps its profile in `~/.workbuddy`;
+    /// its skills live in `~/.workbuddy/skills`.
+    pub workbuddy: bool,
 }
 
 pub fn skills_dir(profile: &Path) -> PathBuf {
@@ -23,6 +26,11 @@ pub fn skills_dir(profile: &Path) -> PathBuf {
 /// Claude Code discovers personal skills in `~/.claude/skills` by convention.
 pub fn claude_code_skills_dir(profile: &Path) -> PathBuf {
     profile.join(".claude").join("skills")
+}
+
+/// WorkBuddy reads user-level skills from `~/.workbuddy/skills`.
+pub fn workbuddy_skills_dir(profile: &Path) -> PathBuf {
+    profile.join(".workbuddy").join("skills")
 }
 
 /// Detects supported clients using the environment and the supplied home directory.
@@ -66,6 +74,9 @@ fn inspect(paths: Vec<PathBuf>, home: &Path, codex: bool, claude_desktop: bool) 
             || home.join(".claude").is_dir()
             || native_install.is_file()
             || claude_desktop,
+        // WorkBuddy has no CLI; a populated profile directory is the only
+        // signal it is installed.
+        workbuddy: home.join(".workbuddy").is_dir(),
     }
 }
 
@@ -112,6 +123,7 @@ mod tests {
         let missing = inspect(paths.clone(), home.path(), false, false);
         assert!(!missing.codex_cli);
         assert!(!missing.claude_code);
+        assert!(!missing.workbuddy);
         let desktop = inspect(paths.clone(), home.path(), true, false);
         assert!(desktop.codex_desktop && !desktop.codex_cli);
         assert!(!desktop.claude_code && !desktop.claude_desktop);
@@ -140,6 +152,14 @@ mod tests {
         assert_eq!(
             claude_code_skills_dir(temp.path()),
             temp.path().join(".claude").join("skills")
+        );
+        // WorkBuddy is detected from its profile directory alone.
+        std::fs::create_dir(home.path().join(".workbuddy")).unwrap();
+        let workbuddy = inspect(vec![temp.path().to_owned()], home.path(), false, false);
+        assert!(workbuddy.workbuddy);
+        assert_eq!(
+            workbuddy_skills_dir(temp.path()),
+            temp.path().join(".workbuddy").join("skills")
         );
     }
 

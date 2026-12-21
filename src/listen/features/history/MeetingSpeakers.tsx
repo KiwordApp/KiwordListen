@@ -28,7 +28,7 @@ export const UNKNOWN_SPEAKER = "Unknown Speaker";
  * query still finds a name ("kwc" or "kevin" for "Kevin Cheng"). An empty query
  * matches everything, which lists the whole directory by default.
  */
-function matchesQuery(query: string, name: string): boolean {
+export function matchesQuery(query: string, name: string): boolean {
   const q = query.toLowerCase();
   let i = 0;
   for (const ch of name.toLowerCase()) {

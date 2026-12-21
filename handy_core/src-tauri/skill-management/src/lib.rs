@@ -61,7 +61,9 @@ impl Catalog {
                 || !categories.contains(&skill.category)
                 || !identifier(&skill.group)
                 || skill.agents.is_empty()
-                || skill.agents.iter().any(|a| a != "codex" && a != "claude" && a != "claude-code")
+                || skill.agents.iter().any(|a| {
+                    a != "codex" && a != "claude" && a != "claude-code" && a != "workbuddy"
+                })
                 || skill.mcp.iter().any(|m| m.trim().is_empty())
                 || url.scheme() != "https"
                 || url.host_str() != Some("github.com")
@@ -131,6 +133,9 @@ mod tests {
         let mut claude_code_only = fixture();
         claude_code_only["skills"][0]["agents"] = json!(["claude-code"]);
         assert!(valid(&claude_code_only));
+        let mut workbuddy = fixture();
+        workbuddy["skills"][0]["agents"] = json!(["codex", "workbuddy"]);
+        assert!(valid(&workbuddy));
         let mut rejected = fixture();
         rejected["skills"][0]["agents"] = json!(["codex", "warp"]);
         assert!(!valid(&rejected));

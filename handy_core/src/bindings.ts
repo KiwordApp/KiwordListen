@@ -1190,6 +1190,43 @@ async updateListenMeetingSummary(meetingId: number, base: SummarySection[], sect
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Toggle one action item's completion (FR-9). The list is AI-owned, but the
+ * user checks items off; the change survives a later MCP rewrite because the
+ * row keeps its `item_key`. Unknown task ids are an explicit error.
+ */
+async updateListenTaskStatus(taskId: number, done: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_listen_task_status", { taskId, done }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Edit one action item's text (FR-9). Empty text is rejected at the IPC
+ * boundary so a row can never lose its label; the AI-owned `item_key` stays.
+ */
+async updateListenTaskText(taskId: number, text: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_listen_task_text", { taskId, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Assign (or clear, with `None`) one action item's assignee as a person
+ * (FR-9/D6). A manual pick overrides the AI's voice-cluster guess.
+ */
+async updateListenTaskAssignee(taskId: number, assigneeId: number | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_listen_task_assignee", { taskId, assigneeId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async listListenSpeakers() : Promise<Result<ContactEntry[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_listen_speakers") };
@@ -1573,6 +1610,30 @@ async disconnectListenCodex() : Promise<Result<null, string>> {
 }
 },
 /**
+ * One-click connect for WorkBuddy: merges the kiword-listen entry into
+ * `~/.workbuddy/mcp.json` for the desktop app to launch over stdio.
+ */
+async connectListenWorkbuddy(replace: boolean | null) : Promise<Result<ClaudeConnectResult, ClaudeConnectError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("connect_listen_workbuddy", { replace }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One-click disconnect for WorkBuddy: removes the kiword-listen entry from
+ * `~/.workbuddy/mcp.json`, leaving every other MCP server intact.
+ */
+async disconnectListenWorkbuddy() : Promise<Result<ClaudeDisconnectResult, ClaudeConnectError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("disconnect_listen_workbuddy") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Per-client MCP connection status snapshot for the settings UI (design D3,
  * FR-16): each supported client reports whether the kiword-listen entry is
  * registered, so the UI can render the correct action (connect vs
@@ -1581,6 +1642,19 @@ async disconnectListenCodex() : Promise<Result<null, string>> {
 async getMcpStatus() : Promise<Result<McpStatusSnapshot, ClaudeConnectError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_mcp_status") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Read-only: the manual configuration for clients that cannot be configured
+ * by code. Reuses the same expected paths as the automated clients so the
+ * copyable values never drift from what kiword itself would write.
+ */
+async getMcpManualConfig() : Promise<Result<McpManualConfig, ClaudeConnectError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_mcp_manual_config") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1782,9 +1856,10 @@ transcriptionJob: "transcription-job"
  * One action item derived by the AI agent from a meeting, read from the
  * `tasks` table through `resolved_tasks` (D6). The `assignee` is the
  * resolved display name, so it follows a speaker as they are named or
- * merged.
+ * merged. The `id` is the row identity the app edits against (check,
+ * retext, assign) without touching the AI-owned `item_key`.
  */
-export type ActionItem = { task: string; assignee: string | null; status: ActionItemStatus }
+export type ActionItem = { id: number; task: string; assignee: string | null; status: ActionItemStatus }
 /**
  * Completion state of one action item (the `tasks.status` column).
  */
@@ -2083,7 +2158,12 @@ export type Clients = { codex_cli: boolean; codex_desktop: boolean; claude_deskt
  * Its Code tab reads the same `~/.claude/skills`. This field does not
  * guarantee that the `claude` CLI is on PATH.
  */
-claude_code: boolean }
+claude_code: boolean; 
+/**
+ * WorkBuddy is a desktop app that keeps its profile in `~/.workbuddy`;
+ * its skills live in `~/.workbuddy/skills`.
+ */
+workbuddy: boolean }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 /**
  * One directory entry as seen by the UI. `kind` is 'person' or 'shared' (a
@@ -2296,9 +2376,31 @@ export type McpClientStatus =
  */
 "unavailable"
 /**
+ * Manual MCP values a user copies into a client that has no writable MCP
+ * config (FR-16). Mirrors the exact fields such clients ask for in their
+ * "add custom connector" form.
+ */
+export type McpManualConfig = { 
+/**
+ * Server name to enter in the client, e.g. `kiword-listen`.
+ */
+serverName: string; 
+/**
+ * Transport type label the client expects for a local command.
+ */
+transport: string; 
+/**
+ * Absolute path of the MCP server executable.
+ */
+command: string; 
+/**
+ * Arguments passed to the command (`--db`, absolute listen.db path).
+ */
+args: string[] }
+/**
  * Per-client status snapshot consumed by the settings UI (design D3).
  */
-export type McpStatusSnapshot = { codex: McpClientStatus; claudeDesktop: McpClientStatus; claudeCode: McpClientStatus }
+export type McpStatusSnapshot = { codex: McpClientStatus; claudeDesktop: McpClientStatus; claudeCode: McpClientStatus; workbuddy: McpClientStatus }
 /**
  * Detail payload for one meeting: metadata plus its segments on the
  * capture timeline (P1), sorted by `start_ms` so both tracks interleave
@@ -2545,9 +2647,9 @@ export type ShortcutBinding = { id: string; name: string; description: string; d
 export type Skill = { id: string; version: string; name: string; description: string; category: string; group: string; agents: string[]; mcp: string[]; url: string; sha256: string }
 export type SkillRecord = { skill: Skill; location: string; files: Partial<{ [key in string]: string }> }
 /**
- * Registration state of one skill across the three agent targets.
+ * Registration state of one skill across the four agent targets.
  */
-export type SkillRegistration = { codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; codexLinked: boolean; claudeCodeLinked: boolean; codexUpdate: boolean; claudeCodeUpdate: boolean; codexResettable: boolean; claudeCodeResettable: boolean }
+export type SkillRegistration = { codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; workbuddy: boolean; workbuddyIntact: boolean; codexLinked: boolean; claudeCodeLinked: boolean; workbuddyLinked: boolean; codexUpdate: boolean; claudeCodeUpdate: boolean; workbuddyUpdate: boolean; codexResettable: boolean; claudeCodeResettable: boolean; workbuddyResettable: boolean }
 export type SkillSnapshot = { cache: Cache | null; records: Records; intact: string[]; updates: string[]; newZips: string[]; registrations: Partial<{ [key in string]: SkillRegistration }>; clients: Clients; mcp: Partial<{ [key in string]: string }>; customSkills: CustomSkill[] }
 export type SoundTheme = "marimba" | "pop" | "custom"
 /**

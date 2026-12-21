@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { CloseButton } from "./CloseButton";
 
@@ -58,7 +59,10 @@ export const Modal: React.FC<ModalProps> = ({
 
   if (!isOpen) return null;
 
-  return (
+  // Portal to the body so the overlay always sizes against the viewport.
+  // Ancestors that establish containment (for example `container-type`) would
+  // otherwise become the containing block for fixed positioning and clip it.
+  return createPortal(
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/28 p-4 kiword-theme">
       <div className="absolute inset-0" />
       <div
@@ -77,6 +81,7 @@ export const Modal: React.FC<ModalProps> = ({
         />
         <div className="flex-1 overflow-auto">{children}</div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };

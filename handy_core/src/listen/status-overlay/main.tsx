@@ -670,28 +670,40 @@ const StatusOverlay: React.FC = () => {
   // dedupe key keeps the invoke off the hot streaming path.
   const hitRectRef = useRef("");
   useEffect(() => {
-    const nodes = document.querySelectorAll(
-      ".status-pill, .transcript-panel, .prompt-card",
-    );
-    let left = Infinity;
-    let top = Infinity;
-    let right = -Infinity;
-    let bottom = -Infinity;
-    nodes.forEach((node) => {
-      const rect = node.getBoundingClientRect();
-      left = Math.min(left, rect.left);
-      top = Math.min(top, rect.top);
-      right = Math.max(right, rect.right);
-      bottom = Math.max(bottom, rect.bottom);
-    });
-    const x = nodes.length > 0 ? left : 0;
-    const y = nodes.length > 0 ? top : 0;
-    const width = nodes.length > 0 ? right - left : 0;
-    const height = nodes.length > 0 ? bottom - top : 0;
-    const key = `${x},${y},${width},${height}`;
-    if (key === hitRectRef.current) return;
-    hitRectRef.current = key;
-    void setListenStatusOverlayHitRect(x, y, width, height).catch(() => {});
+    const measure = () => {
+      const nodes = document.querySelectorAll(
+        ".status-pill, .transcript-panel, .prompt-card",
+      );
+      let left = Infinity;
+      let top = Infinity;
+      let right = -Infinity;
+      let bottom = -Infinity;
+      nodes.forEach((node) => {
+        const rect = node.getBoundingClientRect();
+        left = Math.min(left, rect.left);
+        top = Math.min(top, rect.top);
+        right = Math.max(right, rect.right);
+        bottom = Math.max(bottom, rect.bottom);
+      });
+      const x = nodes.length > 0 ? left : 0;
+      const y = nodes.length > 0 ? top : 0;
+      const width = nodes.length > 0 ? right - left : 0;
+      const height = nodes.length > 0 ? bottom - top : 0;
+      const key = `${x},${y},${width},${height}`;
+      if (key === hitRectRef.current) return;
+      hitRectRef.current = key;
+      void setListenStatusOverlayHitRect(x, y, width, height).catch(() => {});
+    };
+    measure();
+    // The native window changes size on every form switch (Pill <-> Prompt
+    // <-> Expanded) and Rust lays it out *after* the webview has rendered, so
+    // a rect measured against the old viewport stays stale otherwise: the
+    // meeting prompt card is measured in the compact Pill window, then the
+    // window grows to the Prompt form without a re-render, leaving the card
+    // area click-through. A viewport resize re-measures against the new
+    // geometry; the dedupe keeps it off the hot path.
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
   });
 
   // Idle/done fall through to no label: the pill is hidden in terminal

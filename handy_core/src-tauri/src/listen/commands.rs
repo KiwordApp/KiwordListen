@@ -301,6 +301,47 @@ pub fn update_listen_meeting_summary(
         .map_err(|e| e.to_string())
 }
 
+/// Toggle one action item's completion (FR-9). The list is AI-owned, but the
+/// user checks items off; the change survives a later MCP rewrite because the
+/// row keeps its `item_key`. Unknown task ids are an explicit error.
+#[tauri::command]
+#[specta::specta]
+pub fn update_listen_task_status(
+    storage: State<'_, Arc<StorageManager>>,
+    task_id: i64,
+    done: bool,
+) -> Result<(), String> {
+    storage.set_task_status(task_id, done).map_err(|e| e.to_string())
+}
+
+/// Edit one action item's text (FR-9). Empty text is rejected at the IPC
+/// boundary so a row can never lose its label; the AI-owned `item_key` stays.
+#[tauri::command]
+#[specta::specta]
+pub fn update_listen_task_text(
+    storage: State<'_, Arc<StorageManager>>,
+    task_id: i64,
+    text: String,
+) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("task text cannot be empty".to_string());
+    }
+    storage.set_task_text(task_id, text).map_err(|e| e.to_string())
+}
+
+/// Assign (or clear, with `None`) one action item's assignee as a person
+/// (FR-9/D6). A manual pick overrides the AI's voice-cluster guess.
+#[tauri::command]
+#[specta::specta]
+pub fn update_listen_task_assignee(
+    storage: State<'_, Arc<StorageManager>>,
+    task_id: i64,
+    assignee_id: Option<i64>,
+) -> Result<(), String> {
+    storage.set_task_assignee(task_id, assignee_id).map_err(|e| e.to_string())
+}
+
 // Speaker directory CRUD (FR-12). The UI never sees the provider type.
 
 #[tauri::command]

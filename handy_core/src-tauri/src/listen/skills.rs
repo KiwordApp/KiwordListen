@@ -36,6 +36,20 @@ fn claude_code_store(app: &AppHandle) -> Result<Managed, String> {
             .join("claude-code"),
     })
 }
+// Third install root for WorkBuddy (~/.workbuddy/skills), isolated the same
+// way as the Claude Code store.
+fn workbuddy_store(app: &AppHandle) -> Result<Managed, String> {
+    let profile = app.path().home_dir().map_err(|e| e.to_string())?;
+    Ok(Managed {
+        root: clients::workbuddy_skills_dir(&profile),
+        data: app
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("skill-management")
+            .join("workbuddy"),
+    })
+}
 fn shared_store(app: &AppHandle) -> Result<Managed, String> {
     let data = store(app)?.data.join("shared");
     Ok(Managed { root: data.join("skills"), data })
@@ -47,7 +61,8 @@ fn local_links(app: &AppHandle) -> Result<listen_skill_management::local_links::
         shared: shared.root,
         state: shared.data.join("links.json"),
         targets: [("codex".into(), clients::skills_dir(&profile)),
-            ("claude-code".into(), clients::claude_code_skills_dir(&profile))].into_iter().collect(),
+            ("claude-code".into(), clients::claude_code_skills_dir(&profile)),
+            ("workbuddy".into(), clients::workbuddy_skills_dir(&profile))].into_iter().collect(),
     })
 }
 fn custom_store(app: &AppHandle) -> Result<listen_skill_management::custom::CustomStore, String> {
@@ -60,6 +75,11 @@ fn mcp_status(app: &AppHandle, agent: &str) -> &'static str {
             .map(|p| p.join("LocalCache/Roaming/Claude"))
             .or_else(|| app.path().config_dir().ok().map(|p| p.join("Claude")))
             .map(|p| p.join("claude_desktop_config.json"))
+    } else if agent == "workbuddy" {
+        app.path()
+            .home_dir()
+            .ok()
+            .map(|p| p.join(".workbuddy").join("mcp.json"))
     } else {
         std::env::var_os("CODEX_HOME")
             .map(std::path::PathBuf::from)
@@ -72,14 +92,9 @@ fn mcp_status(app: &AppHandle, agent: &str) -> &'static str {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "unconfigured",
         Err(_) => return "unknown",
     };
-    let configured = if agent == "claude" {
-        let Ok(value) = serde_json::from_str::<Value>(&source) else {
-            return "unknown";
-        };
-        value
-            .pointer("/mcpServers/kiword-listen")
-            .is_some_and(Value::is_object)
-    } else {
+    // Codex stores its MCP servers as TOML; Claude Desktop and WorkBuddy both
+    // use the same `mcpServers` JSON shape.
+    let configured = if agent == "codex" {
         let Ok(value) = source.parse::<toml::Table>() else {
             return "unknown";
         };
@@ -87,6 +102,13 @@ fn mcp_status(app: &AppHandle, agent: &str) -> &'static str {
             .get("mcp_servers")
             .and_then(|v| v.get("kiword-listen"))
             .is_some()
+    } else {
+        let Ok(value) = serde_json::from_str::<Value>(&source) else {
+            return "unknown";
+        };
+        value
+            .pointer("/mcpServers/kiword-listen")
+            .is_some_and(Value::is_object)
     };
     if configured {
         "configured"
@@ -114,7 +136,7 @@ pub struct SkillSnapshot {
     custom_skills: Vec<listen_skill_management::custom::CustomSkill>,
 }
 
-/// Registration state of one skill across the three agent targets.
+/// Registration state of one skill across the four agent targets.
 #[derive(Debug, PartialEq, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillRegistration {
@@ -123,25 +145,33 @@ pub struct SkillRegistration {
     claude_export: bool,
     claude_code: bool,
     claude_code_intact: bool,
+    workbuddy: bool,
+    workbuddy_intact: bool,
     codex_linked: bool,
     claude_code_linked: bool,
+    workbuddy_linked: bool,
     codex_update: bool,
     claude_code_update: bool,
+    workbuddy_update: bool,
     codex_resettable: bool,
     claude_code_resettable: bool,
+    workbuddy_resettable: bool,
 }
 
-/// Pure mapping from the two install roots' records and integrity sets to the
-/// per-target registration view reported in the snapshot. Filesystem-free so
-/// it can be unit-tested without an AppHandle.
+/// Pure mapping from the three install roots' records and integrity sets to
+/// the per-target registration view reported in the snapshot. Filesystem-free
+/// so it can be unit-tested without an AppHandle.
 fn registration(
     id: &str,
     codex: &Records,
     codex_intact: &[String],
     claude_code: &Records,
     claude_code_intact: &[String],
+    workbuddy: &Records,
+    workbuddy_intact: &[String],
     codex_update: bool,
     claude_code_update: bool,
+    workbuddy_update: bool,
 ) -> SkillRegistration {
     SkillRegistration {
         codex: codex.codex.contains_key(id),
@@ -149,12 +179,17 @@ fn registration(
         claude_export: codex.claude_exports.contains_key(id),
         claude_code: claude_code.codex.contains_key(id),
         claude_code_intact: claude_code_intact.iter().any(|s| s == id),
+        workbuddy: workbuddy.codex.contains_key(id),
+        workbuddy_intact: workbuddy_intact.iter().any(|s| s == id),
         codex_linked: false,
         claude_code_linked: false,
+        workbuddy_linked: false,
         codex_update,
         claude_code_update,
+        workbuddy_update,
         codex_resettable: false,
         claude_code_resettable: false,
+        workbuddy_resettable: false,
     }
 }
 #[tauri::command]
@@ -229,6 +264,7 @@ impl InstalledTarget {
 struct Installed {
     codex: InstalledTarget,
     claude_code: InstalledTarget,
+    workbuddy: InstalledTarget,
     shared: Managed,
     links: LocalLinks,
 }
@@ -249,6 +285,7 @@ impl Installed {
         match agent {
             "codex" => Ok(&self.codex),
             "claude-code" => Ok(&self.claude_code),
+            "workbuddy" => Ok(&self.workbuddy),
             _ => Err("unknown client".into()),
         }
     }
@@ -260,6 +297,8 @@ impl Installed {
             &self.codex.intact,
             &self.claude_code.records,
             &self.claude_code.intact,
+            &self.workbuddy.records,
+            &self.workbuddy.intact,
         )
     }
 }
@@ -274,9 +313,12 @@ fn load_installed_for(app: &AppHandle, only_id: Option<&str>) -> Result<Installe
     m.recover()?;
     let cc = claude_code_store(app)?;
     cc.recover()?;
+    let wb = workbuddy_store(app)?;
+    wb.recover()?;
     let links = local_links(app)?;
     m.recover_migration(&links)?;
     cc.recover_migration(&links)?;
+    wb.recover_migration(&links)?;
     let shared = shared_store(app)?;
     shared.recover()?;
     let mut shared_records = shared.records()?;
@@ -326,19 +368,25 @@ fn load_installed_for(app: &AppHandle, only_id: Option<&str>) -> Result<Installe
     };
     let codex = load_target(m, "codex")?;
     let claude_code = load_target(cc, "claude-code")?;
-    Ok(Installed { codex, claude_code, shared, links })
+    let workbuddy = load_target(wb, "workbuddy")?;
+    Ok(Installed { codex, claude_code, workbuddy, shared, links })
 }
 
 #[derive(Default)]
 struct UpdateTargets {
     codex: Vec<String>,
     claude_code: Vec<String>,
+    workbuddy: Vec<String>,
 }
 
 impl UpdateTargets {
     fn into_plan(self) -> BTreeMap<String, Vec<&'static str>> {
         let mut plan = BTreeMap::<_, Vec<_>>::new();
-        for (agent, ids) in [("codex", self.codex), ("claude-code", self.claude_code)] {
+        for (agent, ids) in [
+            ("codex", self.codex),
+            ("claude-code", self.claude_code),
+            ("workbuddy", self.workbuddy),
+        ] {
             for id in ids {
                 plan.entry(id).or_default().push(agent);
             }
@@ -353,6 +401,8 @@ fn update_targets(
     codex_intact: &[String],
     claude_code: &Records,
     claude_code_intact: &[String],
+    workbuddy: &Records,
+    workbuddy_intact: &[String],
 ) -> UpdateTargets {
     let available = |records: &Records, intact: &[String]| {
         let mut ids: Vec<_> = records.codex.values()
@@ -368,6 +418,7 @@ fn update_targets(
     UpdateTargets {
         codex: available(codex, codex_intact),
         claude_code: available(claude_code, claude_code_intact),
+        workbuddy: available(workbuddy, workbuddy_intact),
     }
 }
 
@@ -378,6 +429,7 @@ pub async fn listen_skill_snapshot(app: AppHandle) -> Result<SkillSnapshot, Stri
     let installed = load_installed(&app)?;
     let records = &installed.codex.records;
     let cc_records = &installed.claude_code.records;
+    let wb_records = &installed.workbuddy.records;
     let links = &installed.links;
     let custom_skills = custom_store(&app)?.list()?;
     let cache = releases(&installed.codex.store)?.cached();
@@ -401,11 +453,13 @@ pub async fn listen_skill_snapshot(app: AppHandle) -> Result<SkillSnapshot, Stri
     let mut ids: Vec<String> = records.codex.keys().cloned().collect();
     ids.extend(records.claude_exports.keys().cloned());
     ids.extend(cc_records.codex.keys().cloned());
+    ids.extend(wb_records.codex.keys().cloned());
     ids.extend(custom_skills.keys().cloned());
     ids.sort();
     ids.dedup();
     let codex_link_ids = &installed.codex.link_ids;
     let claude_link_ids = &installed.claude_code.link_ids;
+    let workbuddy_link_ids = &installed.workbuddy.link_ids;
     let registrations = ids
         .into_iter()
         .map(|id| {
@@ -414,17 +468,23 @@ pub async fn listen_skill_snapshot(app: AppHandle) -> Result<SkillSnapshot, Stri
                 {
                     let mut state = registration(
                         &id, records, &installed.codex.intact, cc_records, &installed.claude_code.intact,
+                        wb_records, &installed.workbuddy.intact,
                         targets.codex.contains(&id), targets.claude_code.contains(&id),
+                        targets.workbuddy.contains(&id),
                     );
                     state.codex_resettable = !installed.codex.reset_kinds(&id).is_empty();
                     state.claude_code_resettable = !installed.claude_code.reset_kinds(&id).is_empty();
+                    state.workbuddy_resettable = !installed.workbuddy.reset_kinds(&id).is_empty();
                     state.codex_linked = links.intact(&id, "codex");
                     state.claude_code_linked = links.intact(&id, "claude-code");
+                    state.workbuddy_linked = links.intact(&id, "workbuddy");
                     if custom_skills.contains_key(&id) {
                         state.codex = codex_link_ids.contains(&id);
                         state.codex_intact = links.intact(&id, "codex");
                         state.claude_code = claude_link_ids.contains(&id);
                         state.claude_code_intact = links.intact(&id, "claude-code");
+                        state.workbuddy = workbuddy_link_ids.contains(&id);
+                        state.workbuddy_intact = links.intact(&id, "workbuddy");
                     }
                     state
                 },
@@ -440,7 +500,7 @@ pub async fn listen_skill_snapshot(app: AppHandle) -> Result<SkillSnapshot, Stri
         new_zips,
         registrations,
         clients: clients::detect(&home),
-        mcp: ["codex", "claude"]
+        mcp: ["codex", "claude", "workbuddy"]
             .into_iter()
             .map(|a| (a.to_owned(), mcp_status(&app, a).to_owned()))
             .collect(),
@@ -469,7 +529,9 @@ pub async fn refresh_listen_skills(app: AppHandle) -> Result<(), String> {
 
 fn gate_allows(action: &str, clients: &clients::Clients) -> bool {
     match action {
-        "install-claude-code" => true,
+        // Claude Code and WorkBuddy are always offered: they are file-based
+        // install roots that work even before the client is opened.
+        "install-claude-code" | "install-workbuddy" => true,
         "install" => clients.codex_cli || clients.codex_desktop,
         "export" => clients.claude_desktop,
         _ => false,
@@ -494,12 +556,17 @@ pub async fn manage_listen_skill(app: AppHandle, id: String, action: String) -> 
     let _guard = ACCESS.lock().await;
     let m = match action.as_str() {
         "install-claude-code" | "uninstall-claude-code" => claude_code_store(&app)?,
+        "install-workbuddy" | "uninstall-workbuddy" => workbuddy_store(&app)?,
         _ => store(&app)?,
     };
     m.recover()?;
     m.recover_migration(&local_links(&app)?)?;
-    if matches!(action.as_str(), "uninstall" | "uninstall-claude-code") {
-        let client = if action == "uninstall" { "codex" } else { "claude-code" };
+    if matches!(action.as_str(), "uninstall" | "uninstall-claude-code" | "uninstall-workbuddy") {
+        let client = match action.as_str() {
+            "uninstall" => "codex",
+            "uninstall-claude-code" => "claude-code",
+            _ => "workbuddy",
+        };
         let links = local_links(&app)?;
         if links.ids(client)?.contains(&id) {
             return links.unregister(&id, client);
@@ -514,11 +581,12 @@ pub async fn manage_listen_skill(app: AppHandle, id: String, action: String) -> 
         let client = match action.as_str() {
             "install" => "codex",
             "install-claude-code" => "claude-code",
+            "install-workbuddy" => "workbuddy",
             _ => return Err("unsupported custom skill action".into()),
         };
         return local_links(&app)?.register(&id, client);
     }
-    if action != "install-claude-code" {
+    if !matches!(action.as_str(), "install-claude-code" | "install-workbuddy") {
         let home = app.path().home_dir().map_err(|e| e.to_string())?;
         if !gate_allows(&action, &clients::detect(&home)) {
             return Err("client unavailable".into());
@@ -532,6 +600,7 @@ pub async fn manage_listen_skill(app: AppHandle, id: String, action: String) -> 
     let agent = match action.as_str() {
         "export" => "claude",
         "install-claude-code" => "claude-code",
+        "install-workbuddy" => "workbuddy",
         _ => "codex",
     };
     if !skill.agents.iter().any(|a| a == agent) {
@@ -617,7 +686,7 @@ pub struct ResetReport {
 #[specta::specta]
 pub async fn reset_listen_skill(app: AppHandle, id: String, agent: String) -> Result<ResetReport, String> {
     let _guard = ACCESS.lock().await;
-    if !matches!(agent.as_str(), "codex" | "claude-code") {
+    if !matches!(agent.as_str(), "codex" | "claude-code" | "workbuddy") {
         return Err("unknown client".into());
     }
     if custom_store(&app)?.list()?.contains_key(&id) {
@@ -767,19 +836,27 @@ mod tests {
             .insert("recap".into(), record("recap"));
         let claude_code = listen_skill_management::records::Records::default();
         assert_eq!(
-            registration("recap", &codex, &["recap".into()], &claude_code, &[], true, false),
+            registration(
+                "recap", &codex, &["recap".into()], &claude_code, &[],
+                &Records::default(), &[], true, false, false,
+            ),
             SkillRegistration {
                 codex: true,
                 codex_intact: true,
                 claude_export: true,
                 claude_code: false,
                 claude_code_intact: false,
+                workbuddy: false,
+                workbuddy_intact: false,
                 codex_linked: false,
                 claude_code_linked: false,
+                workbuddy_linked: false,
                 codex_update: true,
                 claude_code_update: false,
+                workbuddy_update: false,
                 codex_resettable: false,
                 claude_code_resettable: false,
+                workbuddy_resettable: false,
             }
         );
     }
@@ -790,15 +867,21 @@ mod tests {
         let mut claude_code = listen_skill_management::records::Records::default();
         claude_code.codex.insert("recap".into(), record("recap"));
         // Registered for Claude Code but modified on disk (not intact).
-        let reg = registration("recap", &codex, &[], &claude_code, &[], false, false);
+        let reg = registration(
+            "recap", &codex, &[], &claude_code, &[],
+            &Records::default(), &[], false, false, false,
+        );
         assert!(reg.claude_code);
         assert!(!reg.claude_code_intact);
         assert!(!reg.codex);
         assert!(!reg.claude_export);
         assert!(!reg.codex_update && !reg.claude_code_update);
         // Unregistered ids report false everywhere.
-        let none = registration("other", &codex, &[], &claude_code, &["recap".into()], false, false);
-        assert!(!none.codex && !none.claude_code && !none.claude_export);
+        let none = registration(
+            "other", &codex, &[], &claude_code, &["recap".into()],
+            &Records::default(), &[], false, false, false,
+        );
+        assert!(!none.codex && !none.claude_code && !none.claude_export && !none.workbuddy);
     }
 
     fn catalog(versions: &[(&str, &str)]) -> Catalog {
@@ -827,9 +910,11 @@ mod tests {
         let targets = update_targets(
             &catalog(&[("recap", "2.0.0")]), &Records::default(), &[],
             &installs(&["recap"]), &["recap".into()],
+            &Records::default(), &[],
         );
         assert!(targets.codex.is_empty());
         assert_eq!(targets.claude_code, ["recap"]);
+        assert!(targets.workbuddy.is_empty());
     }
 
     #[test]
@@ -838,6 +923,7 @@ mod tests {
         let intact = ["recap".into()];
         let targets = update_targets(
             &catalog(&[("recap", "2.0.0")]), &records, &intact, &records, &intact,
+            &Records::default(), &[],
         );
         assert_eq!(targets.codex, ["recap"]);
         assert_eq!(targets.claude_code, ["recap"]);
@@ -853,16 +939,31 @@ mod tests {
         let targets = update_targets(
             &catalog(&[("changed", "2.0.0"), ("current", "1.0.0")]),
             &records, &intact, &records, &intact,
+            &Records::default(), &[],
         );
         assert!(targets.codex.is_empty() && targets.claude_code.is_empty());
+    }
+
+    #[test]
+    fn update_targets_reports_workbuddy_only_installs() {
+        let targets = update_targets(
+            &catalog(&[("recap", "2.0.0")]), &Records::default(), &[],
+            &Records::default(), &[],
+            &installs(&["recap"]), &["recap".into()],
+        );
+        assert!(targets.codex.is_empty() && targets.claude_code.is_empty());
+        assert_eq!(targets.workbuddy, ["recap"]);
+        assert_eq!(targets.into_plan()["recap"], ["workbuddy"]);
     }
 
     #[test]
     fn gate_allows_keeps_codex_and_export_strict_but_not_claude_code() {
         let mut clients = clients::Clients {
             codex_cli: false, codex_desktop: false, claude_desktop: false, claude_code: false,
+            workbuddy: false,
         };
         assert!(gate_allows("install-claude-code", &clients));
+        assert!(gate_allows("install-workbuddy", &clients));
         for action in ["install", "export", "unknown"] {
             assert!(!gate_allows(action, &clients));
         }
@@ -888,16 +989,22 @@ mod tests {
         let reset = ResetReport { backups: vec!["backup".into()] };
         assert_eq!(serde_json::to_value(&reset).unwrap(), serde_json::json!({"backups": ["backup"]}));
         let records = Records::default();
-        let reg = registration("recap", &records, &[], &records, &[], false, false);
+        let reg = registration(
+            "recap", &records, &[], &records, &[],
+            &Records::default(), &[], false, false, false,
+        );
         let value = serde_json::to_value(&reg).unwrap();
-        for key in ["codexUpdate", "claudeCodeUpdate", "codexResettable", "claudeCodeResettable"] {
+        for key in [
+            "codexUpdate", "claudeCodeUpdate", "workbuddyUpdate",
+            "codexResettable", "claudeCodeResettable", "workbuddyResettable",
+        ] {
             assert_eq!(value.get(key).and_then(Value::as_bool), Some(false));
         }
     }
 
     #[test]
     fn reset_kinds_selects_changed_copies_for_each_agent() {
-        for agent in ["codex", "claude-code"] {
+        for agent in ["codex", "claude-code", "workbuddy"] {
             assert_eq!(reset_kinds(agent, true, false), [agent]);
             assert_eq!(reset_kinds(agent, false, true), ["shared"]);
             assert_eq!(reset_kinds(agent, true, true), [agent, "shared"]);

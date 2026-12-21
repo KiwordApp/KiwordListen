@@ -19,7 +19,7 @@ import { McpSettingsModule } from "../mcp-settings/McpSettingsModule";
 import type { McpStatusSnapshot, Skill, SkillRecord } from "@/bindings";
 import { mcpLabel } from "./mcpStatus";
 import { OfficialPrompt } from "./SkillPrompts";
-type Agent = "codex" | "claude" | "claude-code";
+type Agent = "codex" | "claude" | "claude-code" | "workbuddy";
 import {
   readSkillSnapshot as load,
   refreshSkills,
@@ -94,7 +94,7 @@ export function SkillLibrary() {
     version: "local",
     category: "other",
     group: "after",
-    agents: ["codex", "claude-code"],
+    agents: ["codex", "claude-code", "workbuddy"],
     mcp: [],
     url: "",
     sha256: "",
@@ -121,13 +121,16 @@ export function SkillLibrary() {
   const available = (a: Agent) =>
     a === "codex"
       ? data?.clients.codex_cli || data?.clients.codex_desktop
-      : a === "claude-code"
+      : a === "claude-code" || a === "workbuddy"
         ? true
         : data?.clients.claude_desktop;
   const agents =
     current?.agents.filter(
       (a): a is Agent =>
-        (a === "codex" || a === "claude" || a === "claude-code") &&
+        (a === "codex" ||
+          a === "claude" ||
+          a === "claude-code" ||
+          a === "workbuddy") &&
         !!available(a),
     ) ?? [];
   const agent = target && agents.includes(target) ? target : agents[0];
@@ -138,9 +141,11 @@ export function SkillLibrary() {
       ? !!data?.intact.includes(id) || !!data?.registrations?.[id]?.codexIntact
       : client === "claude-code"
         ? !!data?.registrations?.[id]?.claudeCodeIntact
-        : client === "claude"
-          ? !!data?.records.claude_exports[id]
-          : false;
+        : client === "workbuddy"
+          ? !!data?.registrations?.[id]?.workbuddyIntact
+          : client === "claude"
+            ? !!data?.records.claude_exports[id]
+            : false;
   const installedFor = (id: string, clients: string[]) =>
     clients.some((c) => clientInstalled(id, c));
   // Preview card: a lightweight popover with a one-click install/update that
@@ -150,7 +155,10 @@ export function SkillLibrary() {
     : undefined;
   const previewAgents = (previewSkill?.agents ?? []).filter(
     (a): a is Agent =>
-      (a === "codex" || a === "claude" || a === "claude-code") &&
+      (a === "codex" ||
+        a === "claude" ||
+        a === "claude-code" ||
+        a === "workbuddy") &&
       !!available(a),
   );
   const previewAgent =
@@ -160,21 +168,38 @@ export function SkillLibrary() {
   const clientName = (a: Agent) =>
     a === "claude"
       ? label("clientClaudeDesktop")
-      : label(a === "codex" ? "clientCodex" : "clientClaudeCode");
+      : label(
+          a === "codex"
+            ? "clientCodex"
+            : a === "workbuddy"
+              ? "clientWorkbuddy"
+              : "clientClaudeCode",
+        );
   const previewAgentInstalled =
     !!preview && !!previewAgent && clientInstalled(preview, previewAgent);
   const previewReg = data?.registrations?.[preview];
   const previewUpdate =
     previewAgent === "codex"
       ? previewReg?.codexUpdate
-      : previewReg?.claudeCodeUpdate;
+      : previewAgent === "workbuddy"
+        ? previewReg?.workbuddyUpdate
+        : previewReg?.claudeCodeUpdate;
   const previewReset =
     previewAgent === "codex"
       ? previewReg?.codexResettable
-      : previewReg?.claudeCodeResettable;
+      : previewAgent === "workbuddy"
+        ? previewReg?.workbuddyResettable
+        : previewReg?.claudeCodeResettable;
   const needsProbe =
     !!agent && !!current?.mcp.length && !settings;
-  const mcpClient = agent === "claude" ? "claudeDesktop" : agent === "claude-code" ? "claudeCode" : "codex";
+  const mcpClient =
+    agent === "claude"
+      ? "claudeDesktop"
+      : agent === "claude-code"
+        ? "claudeCode"
+        : agent === "workbuddy"
+          ? "workbuddy"
+          : "codex";
   useEffect(() => {
     if (!needsProbe || mcp !== undefined) return;
     if (probe.current?.revision !== probeRevision) {
@@ -210,20 +235,28 @@ export function SkillLibrary() {
         claudeCode: boolean;
         claudeCodeIntact: boolean;
         claudeCodeLinked?: boolean;
+        workbuddy: boolean;
+        workbuddyIntact: boolean;
+        workbuddyLinked?: boolean;
         codexUpdate?: boolean;
         claudeCodeUpdate?: boolean;
+        workbuddyUpdate?: boolean;
         codexResettable?: boolean;
         claudeCodeResettable?: boolean;
+        workbuddyResettable?: boolean;
       }
     | undefined;
   const ccRegistered = !!reg?.claudeCode;
   const ccInstalled = !!reg?.claudeCodeIntact;
+  const wbRegistered = !!reg?.workbuddy;
+  const wbInstalled = !!reg?.workbuddyIntact;
   const catalogued = !!custom || listed.some((s) => s.id === selected);
   const canReset =
     catalogued &&
     !custom &&
     ((agent === "codex" && reg?.codexResettable) ||
-      (agent === "claude-code" && reg?.claudeCodeResettable));
+      (agent === "claude-code" && reg?.claudeCodeResettable) ||
+      (agent === "workbuddy" && reg?.workbuddyResettable));
   function select(id: string, chosenTarget?: Agent) {
     viewRevision.current++;
     setResetting(false);
@@ -439,7 +472,10 @@ export function SkillLibrary() {
           {current.agents
             .filter(
               (a): a is Agent =>
-                a === "codex" || a === "claude" || a === "claude-code",
+                a === "codex" ||
+                a === "claude" ||
+                a === "claude-code" ||
+                a === "workbuddy",
             )
             .map((a) => (
               <label key={a} className="mr-4">
@@ -461,6 +497,9 @@ export function SkillLibrary() {
           {agent === "claude-code" && !data?.clients.claude_code && (
             <p role="status">{label("claudeCodeNotDetected")}</p>
           )}
+          {agent === "workbuddy" && !data?.clients.workbuddy && (
+            <p role="status">{label("workbuddyNotDetected")}</p>
+          )}
           {btn(
             "detect",
             () => {
@@ -472,7 +511,11 @@ export function SkillLibrary() {
           {agent !== "claude" && (
             <p>
               {label(
-                agent === "codex" ? "codexSkillGuide" : "claudeCodeSkillGuide",
+                agent === "codex"
+                  ? "codexSkillGuide"
+                  : agent === "workbuddy"
+                    ? "workbuddySkillGuide"
+                    : "claudeCodeSkillGuide",
               )}
             </p>
           )}
@@ -493,6 +536,17 @@ export function SkillLibrary() {
                 ccInstalled
                   ? "installed"
                   : ccRegistered
+                    ? "changed"
+                    : "notInstalled",
+              )}
+            </p>
+          )}
+          {agent === "workbuddy" && (
+            <p>
+              {label(
+                wbInstalled
+                  ? "installed"
+                  : wbRegistered
                     ? "changed"
                     : "notInstalled",
               )}
@@ -540,25 +594,6 @@ export function SkillLibrary() {
               () => void action("uninstall"),
               !!busy || !(installed || reg?.codexLinked),
             )}
-          {agent === "claude" && (
-            <>
-              <p>{label("claudeGuide")}</p>
-              {catalogued &&
-                btn(
-                  data?.newZips.includes(selected) ? "newZip" : "export",
-                  () => void action("export"),
-                  !!busy,
-                  "outline",
-                )}
-              {exported && (
-                <p>
-                  {exported.skill.version} · {exported.location}
-                </p>
-              )}
-              {exported &&
-                btn("removeExport", () => setRemoving(true), !!busy, "outline")}
-            </>
-          )}
           {agent === "claude-code" && (
             <>
               {/* Claude Code discovers ~/.claude/skills live, so no guide or
@@ -588,6 +623,59 @@ export function SkillLibrary() {
                   "outline",
                 )}
             </>
+          )}
+          {agent === "workbuddy" && (
+            <>
+              {/* WorkBuddy reads ~/.workbuddy/skills at session start, so the
+                  skill applies in a new session. */}
+              {catalogued &&
+                ((!wbInstalled && !reg?.workbuddyResettable) ||
+                  (wbInstalled && reg?.workbuddyUpdate)) &&
+                btn(
+                  wbInstalled || wbRegistered ? "update" : "install",
+                  () => void action("install-workbuddy"),
+                  !!busy,
+                  "outline",
+                )}
+              {wbRegistered &&
+                btn(
+                  "uninstall",
+                  () => void action("uninstall-workbuddy"),
+                  !!busy || !(wbInstalled || reg?.workbuddyLinked),
+                )}
+              {catalogued &&
+                wbInstalled &&
+                reg?.workbuddyLinked === false &&
+                btn(
+                  "migrateSkill",
+                  () => void action("install-workbuddy"),
+                  !!busy,
+                  "outline",
+                )}
+            </>
+          )}
+          {/* Any client that cannot be wired up by code (for example Doubao)
+              installs the Skill by hand: export the ZIP here, then upload it
+              inside that app. Not tied to a detected client, so it is always
+              available for a catalogued Skill. */}
+          {catalogued && (
+            <div className="space-y-2 border-t border-kw-border pt-4">
+              <h4 className="text-sm font-semibold">{label("manualTitle")}</h4>
+              <p>{label("manualGuide")}</p>
+              {btn(
+                data?.newZips.includes(selected) ? "newZip" : "export",
+                () => void action("export"),
+                !!busy,
+                "outline",
+              )}
+              {exported && (
+                <p>
+                  {exported.skill.version} · {exported.location}
+                </p>
+              )}
+              {exported &&
+                btn("removeExport", () => setRemoving(true), !!busy, "outline")}
+            </div>
           )}
           {canReset && btn("reset", () => setResetting(true), !!busy)}
           {resetReport && (
@@ -874,7 +962,9 @@ export function SkillLibrary() {
                         ? "install"
                         : previewAgent === "claude-code"
                           ? "install-claude-code"
-                          : "export",
+                          : previewAgent === "workbuddy"
+                            ? "install-workbuddy"
+                            : "export",
                     )
                   }
                 >
@@ -895,7 +985,7 @@ export function SkillLibrary() {
                   <label className="relative inline-flex w-9 items-center justify-center rounded-e-kw-lg border-s border-kw-white/30 bg-kw-primary-500 text-kw-white hover:bg-kw-primary-600 focus-within:ring-2 focus-within:ring-inset focus-within:ring-kw-white">
                     <ChevronDown size={16} aria-hidden="true" />
                     <select
-                      className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                      className="absolute inset-0 h-full w-full cursor-pointer bg-kw-bg-input text-kw-text-primary opacity-0 [color-scheme:var(--kw-native-scheme)]"
                       aria-label={label("chooseAgent")}
                       disabled={!!busy}
                       value={previewAgent}
@@ -906,7 +996,7 @@ export function SkillLibrary() {
                       }
                     >
                       {previewAgents.map((a) => (
-                        <option key={a} value={a}>
+                        <option key={a} value={a} className="bg-kw-bg-input text-kw-text-primary">
                           {clientName(a)}
                         </option>
                       ))}

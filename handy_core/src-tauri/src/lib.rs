@@ -851,6 +851,9 @@ pub fn run(cli_args: CliArgs) {
             listen::commands::set_listen_segment_highlight,
             listen::commands::update_listen_meeting_scratchpad,
             listen::commands::update_listen_meeting_summary,
+            listen::commands::update_listen_task_status,
+            listen::commands::update_listen_task_text,
+            listen::commands::update_listen_task_assignee,
             listen::commands::list_listen_speakers,
             listen::commands::list_listen_people,
             listen::commands::get_listen_person,
@@ -889,7 +892,10 @@ pub fn run(cli_args: CliArgs) {
             listen::claude_connect::disconnect_listen_claude_code,
             listen::claude_connect::connect_listen_codex,
             listen::claude_connect::disconnect_listen_codex,
+            listen::claude_connect::connect_listen_workbuddy,
+            listen::claude_connect::disconnect_listen_workbuddy,
             listen::claude_connect::get_mcp_status,
+            listen::claude_connect::get_mcp_manual_config,
             listen::commands::list_listen_capture_processes,
             listen::commands::start_listen_session,
             listen::commands::start_listen_import_session,
@@ -986,9 +992,13 @@ pub fn run(cli_args: CliArgs) {
                             file_name: Some("handy".into()),
                         }
                     })
+                    // Drop the input layer's cursor-location chatter: at debug
+                    // verbosity it floods the file and rotates a meeting's
+                    // attribution lines away within minutes.
                     .filter(|metadata| {
                         let file_level = FILE_LOG_LEVEL.load(Ordering::Relaxed);
                         metadata.level() <= level_filter_from_u8(file_level)
+                            && !metadata.target().starts_with("enigo")
                     }),
                     // Stream logs to the webview (via the `log://log` event) so the
                     // debug panel's live log viewer can show them in real time. Only

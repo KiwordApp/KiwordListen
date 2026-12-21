@@ -159,32 +159,34 @@ fn write_claude_config(config_path: &Path, config: &Value) -> Result<(), ClaudeC
     })
 }
 
-#[tauri::command]
-#[specta::specta]
-pub fn connect_listen_claude_desktop(
-    app: AppHandle,
+/// Shared connect flow for the JSON-config desktop clients (Claude Desktop
+/// and WorkBuddy): both keep a `mcpServers` object in a per-client JSON file,
+/// so one implementation serves them. Idempotent, and preserves every
+/// unrelated entry the user may have.
+fn connect_desktop_like(
+    app: &AppHandle,
+    config_path: &Path,
     replace: Option<bool>,
 ) -> Result<ClaudeConnectResult, ClaudeConnectError> {
-    // Verify the sibling MCP server binary BEFORE touching Claude's config:
-    // an incomplete install must fail without any side effect (FR-16).
+    // Verify the sibling MCP server binary BEFORE touching the config: an
+    // incomplete install must fail without any side effect (FR-16).
     let exe_path = verified_server_exe_path()?;
 
     // The database location mirrors StorageManager::new: portable installs
     // keep data next to the exe, regular installs use the per-user app data
     // dir. The absolute path is passed via --db so the MCP server also works
     // for portable installs (it cannot re-derive portable layout itself).
-    let db_path = crate::portable::app_data_dir(&app)
+    let db_path = crate::portable::app_data_dir(app)
         .map_err(|e| ClaudeConnectError::Unexpected { message: e.to_string() })?
         .join("listen.db");
 
-    let config_path = claude_desktop_config_path(&app)?;
     let config_display = config_path.display().to_string();
     let exe_display = exe_path.display().to_string();
     let db_display = db_path.display().to_string();
 
     // A missing file is normal (first connect) and starts from an empty
     // object; an unparseable existing file must fail loudly.
-    let mut config = match std::fs::read_to_string(&config_path) {
+    let mut config = match std::fs::read_to_string(config_path) {
         Ok(text) => parse_claude_config(&config_display, &text)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(e) => return Err(ClaudeConnectError::InvalidConfig {
@@ -223,7 +225,7 @@ pub fn connect_listen_claude_desktop(
                 config_path: config_display.clone(),
                 message: e.to_string(),
             })?;
-        write_claude_config(&config_path, &config)?;
+        write_claude_config(config_path, &config)?;
     }
 
     Ok(ClaudeConnectResult {
@@ -231,6 +233,39 @@ pub fn connect_listen_claude_desktop(
         server_exe_path: exe_display,
         db_path: db_display,
     })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn connect_listen_claude_desktop(
+    app: AppHandle,
+    replace: Option<bool>,
+) -> Result<ClaudeConnectResult, ClaudeConnectError> {
+    let config_path = claude_desktop_config_path(&app)?;
+    connect_desktop_like(&app, &config_path, replace)
+}
+
+/// WorkBuddy keeps its MCP servers in `~/.workbuddy/mcp.json` under the same
+/// `mcpServers` JSON object shape as Claude Desktop.
+fn workbuddy_config_path(app: &AppHandle) -> Result<PathBuf, ClaudeConnectError> {
+    Ok(app
+        .path()
+        .home_dir()
+        .map_err(|e| ClaudeConnectError::Unexpected { message: e.to_string() })?
+        .join(".workbuddy")
+        .join("mcp.json"))
+}
+
+/// One-click connect for WorkBuddy: merges the kiword-listen entry into
+/// `~/.workbuddy/mcp.json` for the desktop app to launch over stdio.
+#[tauri::command]
+#[specta::specta]
+pub fn connect_listen_workbuddy(
+    app: AppHandle,
+    replace: Option<bool>,
+) -> Result<ClaudeConnectResult, ClaudeConnectError> {
+    let config_path = workbuddy_config_path(&app)?;
+    connect_desktop_like(&app, &config_path, replace)
 }
 
 /// Success metadata of the Claude Desktop disconnect command.
@@ -287,6 +322,17 @@ pub fn disconnect_listen_claude_desktop(
     app: AppHandle,
 ) -> Result<ClaudeDisconnectResult, ClaudeConnectError> {
     let config_path = claude_desktop_config_path(&app)?;
+    disconnect_claude_desktop_at(&config_path)
+}
+
+/// One-click disconnect for WorkBuddy: removes the kiword-listen entry from
+/// `~/.workbuddy/mcp.json`, leaving every other MCP server intact.
+#[tauri::command]
+#[specta::specta]
+pub fn disconnect_listen_workbuddy(
+    app: AppHandle,
+) -> Result<ClaudeDisconnectResult, ClaudeConnectError> {
+    let config_path = workbuddy_config_path(&app)?;
     disconnect_claude_desktop_at(&config_path)
 }
 
@@ -792,6 +838,7 @@ pub struct McpStatusSnapshot {
     pub codex: McpClientStatus,
     pub claude_desktop: McpClientStatus,
     pub claude_code: McpClientStatus,
+    pub workbuddy: McpClientStatus,
 }
 
 /// Expected MCP server exe and listen.db paths WITHOUT requiring the binary
@@ -939,12 +986,48 @@ pub async fn get_mcp_status(app: AppHandle) -> Result<McpStatusSnapshot, ClaudeC
     let (exe, db) = expected_server_paths(&app)?;
     let (exe, db) = (exe.display().to_string(), db.display().to_string());
     let config_path = claude_desktop_config_path(&app)?;
-    let desktop_present = app.path().home_dir().ok()
-        .is_some_and(|home| listen_skill_management::clients::detect(&home).claude_desktop);
+    let workbuddy_config = workbuddy_config_path(&app)?;
+    let home = app.path().home_dir().ok();
+    let desktop_present = home.as_ref()
+        .is_some_and(|home| listen_skill_management::clients::detect(home).claude_desktop);
+    let workbuddy_present = home.as_ref()
+        .is_some_and(|home| listen_skill_management::clients::detect(home).workbuddy);
     Ok(McpStatusSnapshot {
         codex: codex_probe(&exe, &db).unwrap_or(McpClientStatus::Unavailable),
         claude_desktop: if desktop_present { claude_desktop_status_at(&config_path, &exe, &db) } else { McpClientStatus::Unavailable },
         claude_code: claude_code_status_with(&real_cli_runner, &exe, &db),
+        workbuddy: if workbuddy_present { claude_desktop_status_at(&workbuddy_config, &exe, &db) } else { McpClientStatus::Unavailable },
+    })
+}
+
+/// Manual MCP values a user copies into a client that has no writable MCP
+/// config (FR-16). Mirrors the exact fields such clients ask for in their
+/// "add custom connector" form.
+#[derive(Debug, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct McpManualConfig {
+    /// Server name to enter in the client, e.g. `kiword-listen`.
+    pub server_name: String,
+    /// Transport type label the client expects for a local command.
+    pub transport: String,
+    /// Absolute path of the MCP server executable.
+    pub command: String,
+    /// Arguments passed to the command (`--db`, absolute listen.db path).
+    pub args: Vec<String>,
+}
+
+/// Read-only: the manual configuration for clients that cannot be configured
+/// by code. Reuses the same expected paths as the automated clients so the
+/// copyable values never drift from what kiword itself would write.
+#[tauri::command]
+#[specta::specta]
+pub fn get_mcp_manual_config(app: AppHandle) -> Result<McpManualConfig, ClaudeConnectError> {
+    let (exe, db) = expected_server_paths(&app)?;
+    Ok(McpManualConfig {
+        server_name: SERVER_KEY.to_string(),
+        transport: "stdio".to_string(),
+        command: exe.display().to_string(),
+        args: vec!["--db".to_string(), db.display().to_string()],
     })
 }
 

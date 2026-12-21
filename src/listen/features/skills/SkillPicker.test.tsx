@@ -40,6 +40,7 @@ test("the picker copies the installed command and links to the plaza", async () 
       codex_desktop: false,
       claude_desktop: false,
       claude_code: false,
+      workbuddy: false,
     },
     registrations: {},
     customSkills: [],
@@ -51,7 +52,7 @@ test("the picker copies the installed command and links to the plaza", async () 
   let configured = false;
   mockIPC(async (cmd) => {
     if (cmd === "get_mcp_status")
-      return { codex: configured ? "installed" : "not-installed", claudeCode: "unavailable", claudeDesktop: "unavailable" };
+      return { codex: configured ? "installed" : "not-installed", claudeCode: "unavailable", claudeDesktop: "unavailable", workbuddy: "unavailable" };
     if (cmd === "connect_listen_codex") {
       configured = true;
       return;

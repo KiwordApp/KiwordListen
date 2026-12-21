@@ -16,7 +16,16 @@ const McpSetup = lazy(async () => ({
   default: (await import("../mcp-settings/McpSettingsModule")).McpSettingsModule,
 }));
 
-type Target = "codex" | "claude-code";
+type Target = "codex" | "claude-code" | "workbuddy";
+// Maps a picker target to the matching MCP status snapshot key.
+const mcpClient = (
+  client: Target | undefined,
+): "codex" | "claudeCode" | "workbuddy" =>
+  client === "codex"
+    ? "codex"
+    : client === "workbuddy"
+      ? "workbuddy"
+      : "claudeCode";
 type Row = {
   id: string;
   name: string;
@@ -82,11 +91,13 @@ export function SkillPicker({
       client === "codex"
         ? !!data?.intact.includes(s.id) ||
           !!data?.registrations?.[s.id]?.codexIntact
-        : !!data?.registrations?.[s.id]?.claudeCodeIntact,
+        : client === "workbuddy"
+          ? !!data?.registrations?.[s.id]?.workbuddyIntact
+          : !!data?.registrations?.[s.id]?.claudeCodeIntact,
     );
   // A target only appears when it has at least one skill, so the picker never
   // offers a client the user would have nothing to run in.
-  const targets = (["codex", "claude-code"] as const).filter(
+  const targets = (["codex", "claude-code", "workbuddy"] as const).filter(
     (client) => installedFor(client).length > 0,
   );
   const active = target && targets.includes(target) ? target : targets[0];
@@ -129,7 +140,7 @@ export function SkillPicker({
       id: recording.id,
     });
     setError("");
-    if (skill.mcp?.length && status?.[active === "codex" ? "codex" : "claudeCode"] !== "installed") {
+    if (skill.mcp?.length && status?.[mcpClient(active)] !== "installed") {
       setSetup({ prompt, name: skill.name });
       return;
     }
@@ -197,7 +208,11 @@ export function SkillPicker({
                   )}
                 >
                   {label(
-                    client === "codex" ? "clientCodex" : "clientClaudeCode",
+                    client === "codex"
+                      ? "clientCodex"
+                      : client === "workbuddy"
+                        ? "clientWorkbuddy"
+                        : "clientClaudeCode",
                   )}
                 </button>
               ))}
@@ -207,7 +222,7 @@ export function SkillPicker({
             <>
               <p className="px-2 text-sm font-medium">{setup.name}</p>
               <Suspense fallback={<p role="status">{t("listen.mcp.state.checking")}</p>}>
-                <McpSetup initialClient={active === "codex" ? "codex" : "claudeCode"} invocation={setup.prompt} />
+                <McpSetup initialClient={mcpClient(active)} invocation={setup.prompt} />
               </Suspense>
             </>
           ) : rows.length === 0 ? (
