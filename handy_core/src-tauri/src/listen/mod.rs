@@ -72,7 +72,7 @@ pub fn init(app_handle: &AppHandle) {
         use tauri_specta::Event;
 
         let observer: Arc<dyn crate::adapters::MeetingObserver> =
-            Arc::new(crate::adapters::WinUiaObserver::new());
+            Arc::new(crate::adapters::AppMeetingObserver);
         // A meeting app whose audio process loopback cannot hear (Teams call
         // audio) is surfaced to the Meeting UI.
         let app = app_handle.clone();

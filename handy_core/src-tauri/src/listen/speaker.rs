@@ -15,7 +15,11 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::adapters::SpeakerEvent;
+use crate::adapters::{SpeakerEvent, SpeakerSignal};
+
+/// A tile renews its highlight on each poll. A lost stop event must not name
+/// unrelated speech for the rest of a meeting.
+pub(super) const HIGHLIGHT_TTL_MS: u64 = 4_000;
 
 /// A segment is far-end speech when the meeting app audibly played for at
 /// least this share of it; below it the voice came from the local mic.
@@ -37,6 +41,7 @@ pub(crate) const SIDE_MARGIN_MS: u64 = 500;
 #[derive(Debug, Default)]
 pub struct SpeakerTimeline {
     spans: BTreeMap<String, Vec<(u64, u64)>>,
+    highlights: BTreeMap<String, Vec<(u64, u64)>>,
     /// Display name of the local user's own tile, once the observer saw it.
     self_name: Option<String>,
 }
@@ -50,10 +55,21 @@ impl SpeakerTimeline {
     pub fn from_events(events: &[SpeakerEvent], timeline_end_ms: u64) -> Self {
         let mut spans: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
         let mut open: BTreeMap<String, u64> = BTreeMap::new();
+        let mut highlights: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
         let mut self_name = None;
         for event in events {
             if event.is_self {
                 self_name = Some(event.speaker_name.clone());
+            }
+            if event.signal == SpeakerSignal::ActiveSpeaker {
+                let spans = highlights.entry(event.speaker_name.clone()).or_default();
+                let ts = event.timestamp_ms;
+                if event.is_speaking {
+                    push_span(spans, ts, ts.saturating_add(HIGHLIGHT_TTL_MS).min(timeline_end_ms));
+                } else if let Some((start, end)) = spans.last_mut() {
+                    *end = (*end).min(ts.max(*start));
+                }
+                continue;
             }
             if event.is_speaking {
                 // A repeated "speaking" event keeps the original start.
@@ -75,7 +91,18 @@ impl SpeakerTimeline {
                 spans.entry(name).or_default().push((start, timeline_end_ms));
             }
         }
-        Self { spans, self_name }
+        Self { spans, highlights, self_name }
+    }
+
+    /// Only a single highlighted remote covering most of the line can displace
+    /// diarization. Keep multi-speaker lines on the normal splitting path.
+    pub(super) fn highlighted_remote(&self, start: u64, end: u64) -> Option<&str> {
+        let mut hits = self.highlights.iter()
+            .filter(|(name, _)| Some(name.as_str()) != self.self_name())
+            .map(|(name, spans)| (name, overlap_total(spans, start, end)))
+            .filter(|(_, ms)| *ms > 0);
+        let (name, ms) = hits.next()?;
+        (hits.next().is_none() && ms > end.saturating_sub(start) / 2).then_some(name)
     }
 
     /// Names that have at least one speaking span.
@@ -174,6 +201,9 @@ fn duration_winner(
     timeline: &SpeakerTimeline,
     excluded: Option<&str>,
 ) -> Attribution {
+    if let Some(name) = timeline.highlighted_remote(seg_start, seg_end) {
+        return Attribution { speaker_name: Some(name.to_owned()), is_overlapping: false };
+    }
     let hits = timeline
         .speakers()
         .filter(|name| Some(*name) != excluded)
@@ -317,11 +347,27 @@ mod tests {
 
     fn ev(ts: u64, name: &str, is_speaking: bool) -> SpeakerEvent {
         SpeakerEvent {
+            signal: SpeakerSignal::Microphone,
             timestamp_ms: ts,
             speaker_name: name.to_string(),
             is_speaking,
             is_self: false,
         }
+    }
+
+    #[test]
+    fn renewed_highlight_beats_two_open_mics_without_changing_their_spans() {
+        let highlight = |ts, name, active| SpeakerEvent {
+            signal: SpeakerSignal::ActiveSpeaker, ..ev(ts, name, active)
+        };
+        let events = [ev(0, "A", true), ev(0, "B", true), highlight(100, "B", true),
+            highlight(2100, "B", true), highlight(3000, "B", false), highlight(3000, "A", true)];
+        let t = SpeakerTimeline::from_events(&events, 12000);
+        assert_eq!(attribute_segment(500, 2500, &t, Some(1.0), None).speaker_name.as_deref(), Some("B"));
+        assert_eq!(t.highlighted_remote(2500, 3500), None);
+        assert_eq!(t.highlighted_remote(3500, 4500), Some("A"));
+        assert_eq!(t.highlighted_remote(7500, 9500), None);
+        assert_eq!(t.overlap_ms("B", 0, 12000), 12000);
     }
 
     // FR-5 AC 1: a single remote speaker signs directly.

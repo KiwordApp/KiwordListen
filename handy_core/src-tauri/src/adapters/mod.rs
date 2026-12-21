@@ -33,12 +33,19 @@ pub struct AudioChunk {
     pub channels: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerSignal {
+    Microphone,
+    ActiveSpeaker,
+}
+
 /// A speaker activity signal reported by a meeting app's accessibility tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeakerEvent {
     /// Observation timestamp in milliseconds since session start.
     pub timestamp_ms: u64,
     pub speaker_name: String,
+    pub signal: SpeakerSignal,
     pub is_speaking: bool,
     /// True when the event describes the local user's own tile (the Teams
     /// "Myself video" prefix). Only the gallery-tile polling channel sets
@@ -108,7 +115,41 @@ mod win_uia_observer;
 #[cfg(windows)]
 pub use win_loopback::WinCaptureEngine;
 #[cfg(windows)]
-pub use win_uia_observer::WinUiaObserver;
+pub struct AppMeetingObserver;
+
+#[cfg(windows)]
+fn speaker_observer_for(executable: &str) -> Option<Box<dyn MeetingObserver>> {
+    meeting_detection::providers::builtin_providers().into_iter()
+        .filter(|provider| provider.claims_executable(executable))
+        .find_map(|provider| provider.speaker_observer())
+}
+
+#[cfg(windows)]
+#[async_trait]
+impl MeetingObserver for AppMeetingObserver {
+    async fn observe(&self, pid: u32, tx: mpsc::Sender<SpeakerEvent>) -> anyhow::Result<()> {
+        if let Some(observer) = crate::listen::processes::process_image_name(pid)
+            .as_deref().and_then(speaker_observer_for) {
+            observer.observe(pid, tx).await?;
+        }
+        Ok(())
+    }
+
+    async fn query_visible_participants(&self, pid: u32) -> anyhow::Result<Vec<String>> {
+        match crate::listen::processes::process_image_name(pid).as_deref().and_then(speaker_observer_for) {
+            Some(observer) => observer.query_visible_participants(pid).await,
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn speaker_observer_is_scoped_to_the_meeting_app() {
+    assert!(speaker_observer_for("MS-Teams.exe").is_some());
+    assert!(speaker_observer_for("zoom.exe").is_none());
+    assert!(speaker_observer_for("chrome.exe").is_none());
+}
 
 /// Non-Windows placeholder engine: every capture request fails with a clear
 /// message. It keeps the session manager constructible, so the lifecycle

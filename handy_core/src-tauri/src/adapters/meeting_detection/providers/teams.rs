@@ -163,6 +163,11 @@ impl MeetingProvider for TeamsProvider {
         TEAMS_EXECUTABLES
     }
 
+    #[cfg(windows)]
+    fn speaker_observer(&self) -> Option<Box<dyn crate::adapters::MeetingObserver>> {
+        Some(Box::new(crate::adapters::win_uia_observer::TeamsObserver))
+    }
+
     fn inspect(&self, executable: &str, window_title: &str) -> Outcome {
         classify(executable, window_title)
     }

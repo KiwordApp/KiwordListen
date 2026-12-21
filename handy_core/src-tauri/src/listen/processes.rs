@@ -188,7 +188,7 @@ mod win_impl {
 
     /// Base file name of the process's executable, or `None` when the
     /// process cannot be opened (it may have exited) or queried.
-    fn process_image_name(pid: u32) -> Option<String> {
+    pub(crate) fn process_image_name(pid: u32) -> Option<String> {
         let path = process_image_path(pid)?;
         std::path::Path::new(&path).file_name()?.to_str().map(str::to_owned)
     }
@@ -265,7 +265,7 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub(crate) use win_impl::{enumerate_windows, resolve_executable_names, process_icon};
+pub(crate) use win_impl::{enumerate_windows, resolve_executable_names, process_icon, process_image_name};
 
 #[cfg(test)]
 mod tests {

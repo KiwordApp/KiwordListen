@@ -71,6 +71,12 @@ pub trait MeetingProvider: Send + Sync {
     /// `["ms-teams.exe"]`). Matched case-insensitively.
     fn executable_names(&self) -> &[&str];
 
+    /// Providers without a speaker adapter can still capture meeting audio.
+    #[cfg(windows)]
+    fn speaker_observer(&self) -> Option<Box<dyn super::MeetingObserver>> {
+        None
+    }
+
     /// Pure three-layer classifier (pipeline layers 1–2). Returns the
     /// [`Outcome`] for one candidate window; must not touch the OS.
     ///

@@ -25,7 +25,7 @@ use tauri_specta::Event;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 use crate::actions::process_transcription_output;
-use crate::adapters::{AudioCaptureEngine, AudioChunk, MeetingObserver, SpeakerEvent};
+use crate::adapters::{AudioCaptureEngine, AudioChunk, MeetingObserver, SpeakerEvent, SpeakerSignal};
 use crate::audio_toolkit::audio::{
     next_session_id, ExternalAudioFrame, ExternalAudioSession, PostProcessor, SegmentTranscriber,
     SessionId, SessionEvent as PipelineEvent, SessionOptions, TrackId, TranscribeError,
@@ -1853,6 +1853,7 @@ fn spawn_observer_tasks(
             // Currently unmuted participants; `live_speaker` picks the live
             // talker from them under the persisted attribution's rules.
             let mut unmuted: Vec<String> = Vec::new();
+            let mut highlighted = std::collections::BTreeMap::<String, Instant>::new();
             let mut emitted: Option<String> = None;
             // The local user's own tile name, once seen: with far-end
             // activity the label names them while the meeting app is quiet.
@@ -1872,9 +1873,15 @@ fn spawn_observer_tasks(
                             continue;
                         };
                         events.lock().await.push(event.clone());
-                        unmuted.retain(|n| n != &event.speaker_name);
-                        if event.is_speaking {
-                            unmuted.push(event.speaker_name.clone());
+                        match event.signal {
+                            SpeakerSignal::ActiveSpeaker if event.is_speaking => {
+                                highlighted.insert(event.speaker_name.clone(), Instant::now());
+                            }
+                            SpeakerSignal::ActiveSpeaker => { highlighted.remove(&event.speaker_name); }
+                            SpeakerSignal::Microphone => {
+                                unmuted.retain(|n| n != &event.speaker_name);
+                                if event.is_speaking { unmuted.push(event.speaker_name.clone()); }
+                            }
                         }
                         if event.is_self {
                             self_name = Some(event.speaker_name.clone());
@@ -1884,7 +1891,7 @@ fn spawn_observer_tasks(
                         // app's in-app mute. A mute auto-suspends the mic
                         // track; an unmute resumes it — but a manual toggle
                         // always wins over the auto path.
-                        if event.is_self {
+                        if event.is_self && event.signal == SpeakerSignal::Microphone {
                             if let Some(gate) = &mic_gate {
                                 let open = event.is_speaking;
                                 if self_mic_open != Some(open) {
@@ -1952,7 +1959,10 @@ fn spawn_observer_tasks(
                         Some(storage.meeting_speaker(meeting_id, &key).map(|c| c.display_name)
                             .unwrap_or(format!("Speaker {}", label.display_index?)))
                     });
-                let active = voice_name.or_else(|| speaker::live_speaker(
+                highlighted.retain(|_, seen| seen.elapsed() < Duration::from_millis(speaker::HIGHLIGHT_TTL_MS));
+                let mut remote = highlighted.keys().filter(|name| Some(*name) != self_name.as_ref());
+                let explicit = remote.next().filter(|_| remote.next().is_none() && far_end_now == Some(true));
+                let active = explicit.cloned().or(voice_name).or_else(|| speaker::live_speaker(
                     &unmuted,
                     self_name.as_deref(),
                     far_end_now,
@@ -2257,7 +2267,11 @@ fn spawn_collector(
                             request.and_then(|req| engine.shadow_line(req, speaker_name.clone()))
                         });
                         let label = ticket.and_then(|ticket| identity.as_ref()?.wait_label(ticket, line_wait));
-                        let voice_line = on && far && ticket.is_some() && !segment.text.trim().is_empty();
+                        let explicit = timeline.highlighted_remote(segment.start_ms, segment.end_ms);
+                        let single_voice = label.as_ref().is_none_or(|l| l.pieces.windows(2)
+                            .all(|p| p[0].cluster_key == p[1].cluster_key));
+                        let named_by_app = explicit.is_some() && explicit == speaker_name.as_deref() && single_voice;
+                        let voice_line = on && far && ticket.is_some() && !named_by_app && !segment.text.trim().is_empty();
                         if !voice_line || label.is_none() {
                             input.speaker_id = Some(uia_speaker_id(&storage, speaker_name.as_deref()));
                         }

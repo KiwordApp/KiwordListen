@@ -39,10 +39,10 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationPropertyChangedEventHandler_Impl, TreeScope, TreeScope_Children,
     TreeScope_Descendants, TreeScope_Subtree, UIA_AriaPropertiesPropertyId,
     UIA_ControlTypePropertyId, UIA_EVENT_ID, UIA_ImageControlTypeId, UIA_LiveRegionChangedEventId, UIA_MenuItemControlTypeId,
-    UIA_ProcessIdPropertyId, UIA_PROPERTY_ID, UIA_TextControlTypeId,
+    UIA_ItemStatusPropertyId, UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_PROPERTY_ID, UIA_TextControlTypeId,
 };
 
-use super::{MeetingObserver, SpeakerEvent};
+use super::{MeetingObserver, SpeakerEvent, SpeakerSignal};
 use std::collections::HashMap;
 
 /// How often the observer worker checks whether the session dropped the event
@@ -86,7 +86,7 @@ impl IAgileObject_Impl for UiaEventHandler_Impl {}
 impl UiaEventHandler_Impl {
     /// Common body for both callback flavors: read the element's name and
     /// forward a `SpeakerEvent` when it matches the Teams announce patterns.
-    fn report(&self, sender: Ref<'_, IUIAutomationElement>) {
+    fn report(&self, sender: Ref<'_, IUIAutomationElement>, changed: Option<&str>) {
         // Runs on a UIA worker thread (never inside the tokio runtime), so
         // blocking_send is safe. A closed channel means the session ended;
         // the worker polls the same condition and shuts down.
@@ -97,10 +97,7 @@ impl UiaEventHandler_Impl {
             return;
         };
         let text = name.to_string();
-        let Some((speaker_name, is_speaking)) = parse_speaker_text(&text) else {
-            // Diagnostic breadcrumbs: seeing raw texts here tells us what the
-            // Teams build actually announces when speaker events stay missing.
-            log::debug!("UIA event text did not match announce patterns: {text:?}");
+        let Some((speaker_name, is_speaking)) = teams_announcement(&text, changed) else {
             return;
         };
         log::info!(
@@ -108,6 +105,7 @@ impl UiaEventHandler_Impl {
             if is_speaking { "started speaking" } else { "stopped speaking" }
         );
         let _ = self.shared.tx.blocking_send(SpeakerEvent {
+            signal: SpeakerSignal::ActiveSpeaker,
             timestamp_ms: self.shared.t0.elapsed().as_millis() as u64,
             speaker_name,
             is_speaking,
@@ -123,7 +121,7 @@ impl IUIAutomationEventHandler_Impl for UiaEventHandler_Impl {
         sender: Ref<'_, IUIAutomationElement>,
         _eventid: UIA_EVENT_ID,
     ) -> windows::core::Result<()> {
-        self.report(sender);
+        self.report(sender, None);
         Ok(())
     }
 }
@@ -132,10 +130,14 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for UiaEventHandler_Impl {
     fn HandlePropertyChangedEvent(
         &self,
         sender: Ref<'_, IUIAutomationElement>,
-        _propertyid: UIA_PROPERTY_ID,
-        _newvalue: &VARIANT,
+        propertyid: UIA_PROPERTY_ID,
+        newvalue: &VARIANT,
     ) -> windows::core::Result<()> {
-        self.report(sender);
+        let changed = windows::core::BSTR::try_from(newvalue).ok().map(|s| s.to_string());
+        if propertyid == UIA_NamePropertyId && changed.as_deref().is_none_or(|name| {
+            parse_speaker_text(name).is_none() && !name.split(", ").skip(1).any(|s| tile_speaking_status(s).is_some())
+        }) { return Ok(()); }
+        self.report(sender, changed.as_deref());
         Ok(())
     }
 }
@@ -147,7 +149,7 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for UiaEventHandler_Impl {
 const SPEAKER_SUFFIXES: &[(&[&str], bool)] = &[
     (&[" is speaking"], true),
     (&[" stopped speaking"], false),
-    (&["正在发言", "正在说话"], true),
+    (&["正在发言", "正在说话", "正在讲话"], true),
     (
         &[
             "已停止发言",
@@ -178,6 +180,40 @@ fn parse_speaker_text(text: &str) -> Option<(String, bool)> {
         }
     }
     None
+}
+
+/// Only explicit speech markers count. Selection, focus and spotlight do not.
+fn tile_speaking_status(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "speaking" | "active speaker" | "正在发言" | "正在讲话" | "正在说话" => Some(true),
+        "not speaking" | "stopped speaking" | "已停止发言" => Some(false),
+        _ => None,
+    }
+}
+
+fn aria_label(properties: &str) -> Option<&str> {
+    properties.split(';').find_map(|field| {
+        let (key, value) = field.split_once('=')?;
+        key.trim().eq_ignore_ascii_case("label").then_some(value.trim())
+    })
+}
+
+fn teams_announcement(name: &str, changed: Option<&str>) -> Option<(String, bool)> {
+    if let Some(value) = changed {
+        let label = aria_label(value).or_else(|| (!value.contains('=')).then_some(value));
+        if let Some(label) = label {
+            if let (Some((name, _, _)), Some(active)) = (parse_tile_speaker(name), tile_speaking_status(label)) {
+                return Some((name, active));
+            }
+            if parse_tile_speaker(label).is_none() {
+                if let Some(state) = parse_speaker_text(label) { return Some(state); }
+            }
+        }
+    }
+    if let Some((participant, _, _)) = parse_tile_speaker(name) {
+        return Some((participant, name.split(", ").skip(1).find_map(tile_speaking_status)?));
+    }
+    parse_speaker_text(name)
 }
 
 /// Gallery-tile metadata tokens proving a MenuItem/Image name is a roster
@@ -260,6 +296,7 @@ fn parse_tile_speaker(text: &str) -> Option<(String, bool, bool)> {
 unsafe fn scan_tile_roster(
     automation: &IUIAutomation,
     root: &IUIAutomationElement,
+    mut on_highlight: impl FnMut(&str, bool, bool),
 ) -> Result<Vec<(String, bool, bool)>> {
     let menu_cond = automation
         .CreatePropertyCondition(
@@ -279,6 +316,13 @@ unsafe fn scan_tile_roster(
     let matches = root
         .FindAll(TreeScope_Descendants, &tiles)
         .map_err(|e| anyhow!("FindAll(MenuItem) failed: {e}"))?;
+    // Teams may put the speaking badge inside the tile instead of on the
+    // participant's accessible name. Scope badge names to their own tile.
+    let mut badge = automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("Speaking"))?;
+    for name in ["Active speaker", "正在讲话", "正在发言", "正在说话"] {
+        let variant = automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(name))?;
+        badge = automation.CreateOrCondition(&badge, &variant)?;
+    }
     let mut roster: Vec<(String, bool, bool)> = Vec::new();
     for i in 0..matches.Length().unwrap_or(0) {
         let Ok(item) = matches.GetElement(i) else {
@@ -287,7 +331,16 @@ unsafe fn scan_tile_roster(
         let Ok(name) = item.CurrentName() else {
             continue;
         };
-        if let Some((speaker, speaking, is_self)) = parse_tile_speaker(&name.to_string()) {
+        let text = name.to_string();
+        if let Some((speaker, speaking, is_self)) = parse_tile_speaker(&text) {
+            let status = text.split(", ").skip(1).find_map(tile_speaking_status)
+                .or_else(|| item.CurrentItemStatus().ok().and_then(|v| tile_speaking_status(&v.to_string())))
+                .or_else(|| item.CurrentAriaProperties().ok().and_then(|v| {
+                    let (who, active) = teams_announcement(&text, Some(&v.to_string()))?;
+                    (who == speaker).then_some(active)
+                }))
+                .or_else(|| item.FindFirst(TreeScope_Descendants, &badge).ok().map(|_| true));
+            if let Some(active) = status { on_highlight(&speaker, active, is_self); }
             match roster.iter_mut().find(|(known, _, _)| known == &speaker) {
                 Some((_, known_speaking, known_self)) => {
                     *known_speaking |= speaking;
@@ -309,8 +362,28 @@ fn emit_roster_transitions(
     tx: &mpsc::Sender<SpeakerEvent>,
     t0: Instant,
     prev_open: &mut HashMap<String, (bool, bool)>,
+    previous_highlights: &mut HashMap<String, bool>,
 ) -> usize {
-    let roster = unsafe { scan_tile_roster(&reg.automation, &reg.element) };
+    let mut highlights = HashMap::new();
+    let roster = unsafe {
+        scan_tile_roster(&reg.automation, &reg.element, |name, active, is_self| {
+            if active { highlights.insert(name.to_owned(), is_self); }
+        })
+    };
+    let now_ms = t0.elapsed().as_millis() as u64;
+    for (name, is_self, active) in previous_highlights.iter()
+        .filter(|(name, _)| !highlights.contains_key(*name))
+        .map(|(n, s)| (n, s, false))
+        .chain(highlights.iter().map(|(n, s)| (n, s, true))) {
+        if previous_highlights.contains_key(name) != active {
+            log::debug!("Teams speaker highlight: {name}, active={active}");
+        }
+        let _ = tx.blocking_send(SpeakerEvent {
+            timestamp_ms: now_ms, speaker_name: name.clone(), is_speaking: active,
+            is_self: *is_self, signal: SpeakerSignal::ActiveSpeaker,
+        });
+    }
+    *previous_highlights = highlights;
     let Ok(roster) = roster else {
         // The bound window is gone: close the spans its tiles left open.
         let now_ms = t0.elapsed().as_millis() as u64;
@@ -372,6 +445,7 @@ fn roster_transitions(
         match prev_open.get(name) {
             // First sighting of an open mic: open a backdated span.
             None if *open => events.push(SpeakerEvent {
+                signal: SpeakerSignal::Microphone,
                 timestamp_ms: started_at,
                 speaker_name: name.clone(),
                 is_speaking: true,
@@ -385,18 +459,21 @@ fn roster_transitions(
             // start from — a session that begins muted would otherwise record
             // the mic until the first unmute.
             None => events.push(SpeakerEvent {
+                signal: SpeakerSignal::Microphone,
                 timestamp_ms: now_ms,
                 speaker_name: name.clone(),
                 is_speaking: false,
                 is_self: *is_self,
             }),
             Some(&(false, _)) if *open => events.push(SpeakerEvent {
+                signal: SpeakerSignal::Microphone,
                 timestamp_ms: started_at,
                 speaker_name: name.clone(),
                 is_speaking: true,
                 is_self: *is_self,
             }),
             Some(&(true, _)) if !*open => events.push(SpeakerEvent {
+                signal: SpeakerSignal::Microphone,
                 timestamp_ms: now_ms,
                 speaker_name: name.clone(),
                 is_speaking: false,
@@ -409,6 +486,7 @@ fn roster_transitions(
     for (name, &(open, is_self)) in prev_open.iter() {
         if open && !roster.iter().any(|(known, _, _)| known == name) {
             events.push(SpeakerEvent {
+                signal: SpeakerSignal::Microphone,
                 timestamp_ms: now_ms,
                 speaker_name: name.clone(),
                 is_speaking: false,
@@ -482,13 +560,14 @@ unsafe fn observe_worker(
             let mut last_roster_poll = Instant::now() - Duration::from_millis(ROSTER_POLL_MS);
             let mut last_window_rescan = Instant::now();
             let mut prev_open: HashMap<String, (bool, bool)> = HashMap::new();
+            let mut highlights = HashMap::new();
             while !tx.is_closed() {
                 std::thread::sleep(Duration::from_millis(OBSERVER_POLL_MS));
                 if last_roster_poll.elapsed() < Duration::from_millis(ROSTER_POLL_MS) {
                     continue;
                 }
                 last_roster_poll = Instant::now();
-                let tiles = emit_roster_transitions(&reg, &tx, t0, &mut prev_open);
+                let tiles = emit_roster_transitions(&reg, &tx, t0, &mut prev_open, &mut highlights);
                 // Two re-bind triggers, both throttled: (a) the session may
                 // start on a tile-less window (pre-join screen or the Teams
                 // main window) before the meeting window exists; (b) once
@@ -579,7 +658,9 @@ unsafe fn register_on_element(
 
     // Property-change is best effort: the live region channel is the primary
     // signal and some Teams builds never touch ARIA properties.
-    let prop_registered = match property_array(&[UIA_AriaPropertiesPropertyId]) {
+    let prop_registered = match property_array(&[
+        UIA_AriaPropertiesPropertyId, UIA_NamePropertyId, UIA_ItemStatusPropertyId,
+    ]) {
         Ok(props) => {
             let ok = automation
                 .AddPropertyChangedEventHandler(
@@ -597,7 +678,7 @@ unsafe fn register_on_element(
     };
     log::info!(
         "UIA channels registered on process {process_id}: LiveRegionChanged=yes, \
-         AriaProperties={}",
+         speaking properties={}",
         if prop_registered { "yes" } else { "no" }
     );
 
@@ -709,7 +790,7 @@ unsafe fn find_process_element(
             .FindAll(TreeScope_Descendants, &true_cond)
             .and_then(|found| found.Length())
             .unwrap_or(0);
-        let tiles = unsafe { scan_tile_roster(automation, &el) }
+        let tiles = unsafe { scan_tile_roster(automation, &el, |_, _, _| {}) }
             .map(|roster| roster.len() as i32)
             .unwrap_or(0);
         log::debug!(
@@ -759,7 +840,7 @@ unsafe fn query_participants_sync(process_id: u32) -> Result<Vec<String>> {
             }
         }
     }
-    for (name, speaking, _) in unsafe { scan_tile_roster(&automation, &element) }? {
+    for (name, speaking, _) in unsafe { scan_tile_roster(&automation, &element, |_, _, _| {}) }? {
         if speaking && !names.contains(&name) {
             names.push(name);
         }
@@ -767,17 +848,11 @@ unsafe fn query_participants_sync(process_id: u32) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// UIA-based [`MeetingObserver`] for Windows.
-pub struct WinUiaObserver;
-
-impl WinUiaObserver {
-    pub fn new() -> Self {
-        Self
-    }
-}
+/// Reads Microsoft Teams accessibility signals, never another app's UI.
+pub(super) struct TeamsObserver;
 
 #[async_trait]
-impl MeetingObserver for WinUiaObserver {
+impl MeetingObserver for TeamsObserver {
     async fn observe(
         &self,
         process_id: u32,
@@ -813,6 +888,16 @@ impl MeetingObserver for WinUiaObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_aria_update_uses_the_changed_label_not_the_mic_state() {
+        let tile = "Alex, Unmuted, video is on";
+        assert_eq!(teams_announcement(tile, Some("live=polite;label=Alex is speaking")), Some(("Alex".into(), true)));
+        assert_eq!(teams_announcement(tile, Some("label=已停止发言")), Some(("Alex".into(), false)));
+        assert_eq!(teams_announcement(tile, Some("selected=true;label=Unmuted")), None);
+        assert_eq!(teams_announcement(tile, Some("description=Alex is speaking")), None);
+        assert_eq!(teams_announcement("Alex, video is on, Speaking", None), Some(("Alex".into(), true)));
+    }
 
     #[test]
     fn parses_speaking_suffix() {
@@ -911,6 +996,7 @@ mod tests {
 
     fn event(name: &str, speaking: bool, at: u64) -> SpeakerEvent {
         SpeakerEvent {
+            signal: SpeakerSignal::Microphone,
             timestamp_ms: at,
             speaker_name: name.to_string(),
             is_speaking: speaking,
