@@ -138,6 +138,7 @@ export const RecordNote = memo(function RecordNote({
           <LazyKiwordEditor
             initialBlocks={initialBlocks}
             ariaLabel={t("listen.record.tabs.myNote")}
+            meetingId={meetingId}
             placeholder={t("listen.record.notePlaceholder")}
             onSettled={onSettled}
           />

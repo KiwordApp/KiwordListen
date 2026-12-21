@@ -89,6 +89,8 @@ whatlang = "0.16"
 isolang = "2"
 chrono = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
+# Note attachment file names (design: the stored name is a fresh UUID).
+uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 libc = "0.2"
 # Every model runs through transcribe-cpp (GGUF/ggml, native backends).
@@ -110,6 +112,7 @@ tauri-plugin-dialog = "2.6"
 hf-hub = { git = "https://github.com/cjpais/hf-hub", branch = "cancellable-downloads", features = [
   "tokio",
 ] }
+flacenc = "0.5.1"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"

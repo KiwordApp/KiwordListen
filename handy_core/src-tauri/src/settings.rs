@@ -594,6 +594,15 @@ pub struct AppSettings {
     /// only records the cluster result alongside UIA; `on` applies it.
     #[serde(default = "default_speaker_attribution_mode")]
     pub speaker_attribution_mode: SpeakerAttributionMode,
+    /// Master switch for saved recordings (design D9): off means a session
+    /// writes no audio file at all.
+    #[serde(default = "default_save_recordings")]
+    pub save_recordings: bool,
+    /// How many days a recording is kept; `None` keeps them indefinitely. The
+    /// startup sweep prunes recordings older than this and never touches the
+    /// meeting or its transcript.
+    #[serde(default)]
+    pub retention_days: Option<u32>,
 }
 
 fn default_model() -> String {
@@ -620,6 +629,10 @@ fn default_auto_detect_meetings() -> bool {
 
 fn default_speaker_attribution_mode() -> SpeakerAttributionMode {
     SpeakerAttributionMode::Shadow
+}
+
+fn default_save_recordings() -> bool {
+    true
 }
 
 fn default_translate_to_english() -> bool {
@@ -1108,6 +1121,8 @@ pub fn get_default_settings() -> AppSettings {
         overlay_style: default_overlay_style(),
         auto_detect_meetings: default_auto_detect_meetings(),
         speaker_attribution_mode: default_speaker_attribution_mode(),
+        save_recordings: default_save_recordings(),
+        retention_days: None,
     }
 }
 

@@ -37,10 +37,11 @@ use crate::managers::transcription::{
 };
 use crate::settings::{get_settings, SpeakerAttributionMode};
 
+use super::audio_recorder::{self, AudioRecorder};
 use super::mixer::{MixerTapFrame, TAP_CHANNEL_FRAMES, TrackMixer};
 use super::side_tap::{Side, SideTap};
 use super::speaker::{self, SIDE_MARGIN_MS, FarEndActivity, SpeakerTimeline};
-use super::storage::{SegmentInput, StorageManager};
+use super::storage::{AudioRecording, SegmentInput, StorageManager};
 use super::voice::identity::{
     dominant_side, log_shadow_line, CampplusEmbedder, IdentityConfig, LineRequest, ProbeRequest,
     SpeakerIdentity, LINE_TIMEOUT,
@@ -425,6 +426,10 @@ struct ActiveSession {
     /// the capture-side mixer (writer, via the tap channel) and the
     /// attribution readers (live label, segment share queries).
     side_tap: Arc<Mutex<Option<SideTap>>>,
+    /// The session's audio recorder, `None` when `save_recordings` is off or
+    /// the file could not be created. One per session (not per epoch), so a
+    /// recording spans a pause; `stop` finalizes it and `cancel` discards it.
+    recorder: Option<Arc<AudioRecorder>>,
 }
 
 pub struct SessionManager {
@@ -981,6 +986,28 @@ impl SessionManager {
             }
         };
 
+        // Record the session's own mixed stream to disk (design decisions 1/2):
+        // one file per meeting, next to `listen.db`, kept alive across a pause
+        // by storing the handle on the session rather than on an epoch. A
+        // recording is optional — a failed file creation or the master switch
+        // off just means this meeting has no audio.
+        let recorder = match app.map(|app| get_settings(app).save_recordings).unwrap_or(true) {
+            true => {
+                let path = self
+                    .storage
+                    .audio_dir()
+                    .join(format!("meeting-{meeting_id}.flac"));
+                match AudioRecorder::spawn(&path) {
+                    Ok(recorder) => Some(Arc::new(recorder)),
+                    Err(e) => {
+                        log::warn!("listen recording unavailable for meeting {meeting_id}: {e:#}");
+                        None
+                    }
+                }
+            }
+            false => None,
+        };
+
         let segments = Arc::new(AsyncMutex::new(CollectorRetry::default()));
         let speaker_events = Arc::new(AsyncMutex::new(Vec::new()));
         let far_end = self.engine.far_end_activity();
@@ -1032,12 +1059,18 @@ impl SessionManager {
                 tap_tx.clone(),
                 loopback_rx,
                 mic_rx,
+                recorder.clone(),
             ),
             // The streaming source takes the same mixed 16 kHz mono stream the
             // segmented mixed path produces, so one pump layout serves both.
-            SessionPipeline::Streaming(tm) => {
-                spawn_stream_pumps(tm.stream_router(), mic_gate.clone(), tap_tx, loopback_rx, mic_rx)
-            }
+            SessionPipeline::Streaming(tm) => spawn_stream_pumps(
+                tm.stream_router(),
+                mic_gate.clone(),
+                tap_tx,
+                loopback_rx,
+                mic_rx,
+                recorder.clone(),
+            ),
         };
 
         // Insert the session slot, or roll our capture back when a
@@ -1047,6 +1080,7 @@ impl SessionManager {
         // still tear them down after the winning branch moved them in.
         let mut pending_pipeline = Some(pipeline);
         let mut pending_bridge = bridge;
+        let mut pending_recorder = recorder;
         let capture_source = process_id.and_then(|pid| {
             let mut source = super::processes::list_capture_processes()
                 .ok()?.into_iter().find(|p| p.process_id == pid)?;
@@ -1080,6 +1114,7 @@ impl SessionManager {
                     observer_tasks,
                     vad_factory: vad_factory_keep,
                     side_tap,
+                    recorder: pending_recorder.take(),
                 });
                 false
             }
@@ -1097,6 +1132,10 @@ impl SessionManager {
             }
             if let Err(e) = self.storage.delete_meeting(meeting_id) {
                 log::warn!("failed to remove raced-out active meeting: {e:#}");
+            }
+            // No session owns this recording: discard the partial file.
+            if let Some(recorder) = pending_recorder {
+                recorder.discard();
             }
             let _ = self.engine.stop().await;
             anyhow::bail!("a listen session is already running");
@@ -1172,6 +1211,7 @@ impl SessionManager {
             mic_gate,
             vad_factory,
             side_tap,
+            recorder,
         ) = {
             let guard = self.lock();
             let active = guard
@@ -1208,6 +1248,7 @@ impl SessionManager {
                 active.mic_gate.clone(),
                 active.vad_factory.clone(),
                 Arc::clone(&active.side_tap),
+                active.recorder.clone(),
             )
         };
 
@@ -1280,6 +1321,7 @@ impl SessionManager {
                         tap_tx,
                         loopback_rx,
                         mic_rx,
+                        recorder,
                     ),
                     None,
                 )
@@ -1295,7 +1337,14 @@ impl SessionManager {
                     anyhow::bail!("paused session lost its pipeline channel");
                 };
                 (
-                    spawn_stream_pumps(tm.stream_router(), mic_gate, tap_tx, loopback_rx, mic_rx),
+                    spawn_stream_pumps(
+                        tm.stream_router(),
+                        mic_gate,
+                        tap_tx,
+                        loopback_rx,
+                        mic_rx,
+                        recorder,
+                    ),
                     Some(spawn_stream_bridge(lines_rx, pipeline_tx, post_processor)),
                 )
             }
@@ -1379,6 +1428,7 @@ impl SessionManager {
             bridge,
             pipeline_tx,
             side_tap,
+            recorder,
         ) = {
             let mut guard = self.lock();
             let active = guard
@@ -1405,6 +1455,7 @@ impl SessionManager {
                 active.bridge.take(),
                 active.pipeline_tx.take(),
                 Arc::clone(&active.side_tap),
+                active.recorder.clone(),
             )
         };
 
@@ -1497,6 +1548,40 @@ impl SessionManager {
         auto_names::run(&self.storage, None, meeting_id, &events, (ended_at - started_at).max(0) as u64);
         self.storage.complete_meeting(meeting_id, ended_at)?;
 
+        // Finalize the session's recording last: the engine stop above closed
+        // the capture channels, so no more chunks can be pushed and the
+        // encoder can be drained safely. A meeting that captured no audio
+        // (muted mic, master switch off, capture failure) simply has no
+        // recording row; the file is part of this meeting and is removed with
+        // it. A finalize failure never fails the stop — the transcript is
+        // already saved and the recording is best-effort.
+        if let Some(recorder) = recorder {
+            match recorder.finish() {
+                Ok(Some(summary)) => {
+                    let (sample_rate, channels) = audio_recorder::codec_params();
+                    let audio = AudioRecording {
+                        meeting_id,
+                        path: recorder.path().to_string_lossy().into_owned(),
+                        codec: "flac".to_string(),
+                        sample_rate,
+                        channels,
+                        duration_ms: summary.duration_ms() as i64,
+                        bytes: summary.bytes as i64,
+                        created_at: ended_at,
+                    };
+                    if let Err(e) = self.storage.save_audio(&audio) {
+                        log::warn!(
+                            "failed to save recording metadata for meeting {meeting_id}: {e:#}"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("failed to finalize recording for meeting {meeting_id}: {e:#}")
+                }
+            }
+        }
+
         // Mark the slot Done; the `stop` shell broadcasts the state and
         // restores the shortcuts.
         let mut guard = self.lock();
@@ -1550,6 +1635,11 @@ impl SessionManager {
             // so no new segments can appear after the delete.
             if let Err(e) = self.storage.delete_meeting(active.meeting_id) {
                 log::warn!("failed to delete cancelled meeting row: {e:#}");
+            }
+            // Cancel is an explicit discard: drop the recording's partial file
+            // too, since the meeting row it belongs to is gone.
+            if let Some(recorder) = active.recorder {
+                recorder.discard();
             }
         }
     }
@@ -2387,6 +2477,7 @@ fn spawn_frame_pumps(
     tap_tx: std::sync::mpsc::SyncSender<MixerTapFrame>,
     loopback_rx: mpsc::Receiver<AudioChunk>,
     mic_rx: mpsc::Receiver<AudioChunk>,
+    recorder: Option<Arc<AudioRecorder>>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     if mix {
         // Align and sum both tracks into ONE stream before the pipeline
@@ -2394,17 +2485,20 @@ fn spawn_frame_pumps(
         let (mixed_tx, mixed_rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
         return vec![
             tokio::spawn(mix_tracks(loopback_rx, mic_rx, mixed_tx, mic_gate, tap_tx)),
-            tokio::spawn(pump_track(TrackId::Mixed, session_id, mixed_rx, input)),
+            tokio::spawn(pump_track(TrackId::Mixed, session_id, mixed_rx, input, recorder)),
         ];
     }
+    // Single-live-track sessions: only one channel ever delivers, the other
+    // pump returns immediately, so both can share the recorder handle.
     vec![
         tokio::spawn(pump_track(
             TrackId::Loopback,
             session_id,
             loopback_rx,
             input.clone(),
+            recorder.clone(),
         )),
-        tokio::spawn(pump_track(TrackId::Mic, session_id, mic_rx, input)),
+        tokio::spawn(pump_track(TrackId::Mic, session_id, mic_rx, input, recorder)),
     ]
 }
 
@@ -2475,8 +2569,15 @@ async fn pump_track(
     session_id: SessionId,
     mut rx: mpsc::Receiver<AudioChunk>,
     input: mpsc::Sender<ExternalAudioFrame>,
+    recorder: Option<Arc<AudioRecorder>>,
 ) {
     while let Some(chunk) = rx.recv().await {
+        // Tap every captured chunk into the session recording (mixed sessions
+        // tap the mixed stream here; single-track sessions tap their one live
+        // track). The recorder downmixes/resamples on its own worker thread.
+        if let Some(recorder) = &recorder {
+            recorder.push(&chunk);
+        }
         let frame = ExternalAudioFrame {
             session_id,
             track_id: track,
@@ -2503,11 +2604,12 @@ fn spawn_stream_pumps(
     tap_tx: std::sync::mpsc::SyncSender<MixerTapFrame>,
     loopback_rx: mpsc::Receiver<AudioChunk>,
     mic_rx: mpsc::Receiver<AudioChunk>,
+    recorder: Option<Arc<AudioRecorder>>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let (mixed_tx, mixed_rx) = mpsc::channel(TRACK_CHANNEL_CAPACITY);
     vec![
         tokio::spawn(mix_tracks(loopback_rx, mic_rx, mixed_tx, mic_gate, tap_tx)),
-        tokio::spawn(feed_stream(mixed_rx, router)),
+        tokio::spawn(feed_stream(mixed_rx, router, recorder)),
     ]
 }
 
@@ -2537,8 +2639,15 @@ fn spawn_side_tap(
 
 /// Forwards mixed 16 kHz mono chunks to the live stream worker. Exits when the
 /// engine closes the capture channels (pause/stop).
-async fn feed_stream(mut mixed_rx: mpsc::Receiver<AudioChunk>, router: Arc<StreamRouter>) {
+async fn feed_stream(
+    mut mixed_rx: mpsc::Receiver<AudioChunk>,
+    router: Arc<StreamRouter>,
+    recorder: Option<Arc<AudioRecorder>>,
+) {
     while let Some(chunk) = mixed_rx.recv().await {
+        if let Some(recorder) = &recorder {
+            recorder.push(&chunk);
+        }
         router.feed(&chunk.pcm_data);
     }
 }

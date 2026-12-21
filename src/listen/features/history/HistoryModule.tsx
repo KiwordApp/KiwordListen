@@ -9,7 +9,9 @@ import { useTranslation } from "react-i18next";
 import { save } from "@tauri-apps/plugin-dialog";
 import { SkillPicker } from "@listen/features/skills/SkillPicker";
 import {
+  ArrowDownToLine,
   ArrowLeft,
+  Bookmark,
   CheckCircle2,
   Circle,
   Download,
@@ -19,11 +21,19 @@ import {
   Trash2,
   UserPlus,
 } from "lucide-react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { commands } from "@/bindings";
-import type { MeetingDetail, MeetingSpeaker, MeetingSummary } from "@/bindings";
+import type {
+  MeetingDetail,
+  MeetingSpeaker,
+  MeetingSummary,
+  StoredSegment,
+} from "@/bindings";
 import { Modal } from "@listen/ui/components/Modal";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
+import { ListenAudioPlayer } from "@listen/ui/components/ListenAudioPlayer";
+import type { ListenAudioPlayerHandle } from "@listen/ui/components/ListenAudioPlayer";
 import { cn } from "@listen/ui/utils/cn";
 import { RecordActionItems } from "@listen/features/record/RecordActionItems";
 import { RecordNote } from "@listen/features/record/RecordNote";
@@ -199,18 +209,58 @@ function MeetingList({
   );
 }
 
+/// A line click seeks to the segment's start; the playhead can read back a
+/// hair before that through the ms<->s round-trip, so the lookup gets a small
+/// forward bias and a click on line N keeps line N lit.
+const SEEK_TOLERANCE_S = 0.05;
+/// A scroll event within this window of our own `scrollIntoView` is its echo,
+/// not the user taking over.
+const SCROLL_ECHO_MS = 800;
+
+// The nearest ancestor that actually scrolls the transcript (the page owns the
+// scrollbar, not the list), so a manual scroll can be told apart from the
+// follow-along auto-scroll.
+function scrollableParent(node: HTMLElement | null): HTMLElement | null {
+  for (let el = node?.parentElement ?? null; el; el = el.parentElement) {
+    const overflowY = getComputedStyle(el).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll") return el;
+  }
+  return null;
+}
+
+// The transcript panel: reading the transcript while naming or batch-assigning
+// the speakers of a line, plus sound sync. Owns the player so a line click can
+// drive the playhead (audio t=0 is the meeting's start, a segment's offset is
+// `start_ms - started_at`); while playing, the line under the playhead is
+// emphasised and scrolled into view, clearing on pause. Each line can be
+// highlighted, and a filter narrows the list to highlights only.
 function DetailSegments({
   detail,
   speakers,
+  onChanged,
 }: {
   detail: MeetingDetail;
   speakers: MeetingSpeaker[];
+  onChanged: () => void;
 }) {
   const { t } = useTranslation();
+  const playerRef = useRef<ListenAudioPlayerHandle>(null);
+  const lineRefs = useRef(new Map<number, HTMLElement>());
+  const listRef = useRef<HTMLDivElement>(null);
+  const programmaticScrollAt = useRef(0);
+  const [playhead, setPlayhead] = useState<number | null>(null);
+  const [highlightsOnly, setHighlightsOnly] = useState(false);
+  const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<MeetingSpeaker | null>(null);
   const [assignIds, setAssignIds] = useState<number[] | null>(null);
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
+  const [error, setError] = useState<string | null>(null);
+
+  const audioSrc = detail.audio
+    ? convertFileSrc(detail.audio.path, "asset")
+    : null;
   const byCluster = useMemo(
     () => new Map(speakers.map((s) => [s.cluster_key, s])),
     [speakers],
@@ -240,75 +290,206 @@ function DetailSegments({
   const allSelected =
     assignableIds.length > 0 && selected.size === assignableIds.length;
 
+  const visibleSegments = highlightsOnly
+    ? detail.segments.filter((seg) => seg.highlighted)
+    : detail.segments;
+
+  // The line the playhead sits inside. Compared in seconds on the player's own
+  // timeline (offset from the meeting start) so a click on line N — which
+  // seeks to that line's start — keeps line N lit instead of the line before
+  // it, which the ms<->s round-trip could otherwise select.
+  const activeId = useMemo(() => {
+    if (playhead === null) return null;
+    const at = playhead + SEEK_TOLERANCE_S;
+    return (
+      detail.segments.find(
+        (seg) =>
+          at >= (seg.start_ms - detail.started_at) / 1000 &&
+          at < (seg.end_ms - detail.started_at) / 1000,
+      )?.id ?? null
+    );
+  }, [playhead, detail.segments, detail.started_at]);
+
+  const scrollLineIntoView = useCallback((id: number) => {
+    const el = lineRefs.current.get(id);
+    if (!el) return;
+    programmaticScrollAt.current = performance.now();
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, []);
+
+  // Hand control back to the user the moment they scroll the list themselves,
+  // so playback stops yanking the list back to the playhead.
+  useEffect(() => {
+    const scroller = scrollableParent(listRef.current);
+    if (!scroller) return;
+    const onScroll = () => {
+      if (performance.now() - programmaticScrollAt.current < SCROLL_ECHO_MS) {
+        return;
+      }
+      setFollowPlayhead(false);
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    if (activeId === null || !followPlayhead) return;
+    scrollLineIntoView(activeId);
+  }, [activeId, followPlayhead, scrollLineIntoView]);
+
+  const jumpToPlayhead = () => {
+    setFollowPlayhead(true);
+    if (activeId !== null) scrollLineIntoView(activeId);
+  };
+
+  const seekTo = (startMs: number) => {
+    const player = playerRef.current;
+    if (!player) return;
+    player.seek(Math.max(0, (startMs - detail.started_at) / 1000));
+    player.play();
+  };
+
+  const toggleHighlight = async (seg: StoredSegment) => {
+    const res = await commands.setListenSegmentHighlight(
+      seg.id,
+      !seg.highlighted,
+    );
+    if (res.status === "error") {
+      setError(res.error);
+      return;
+    }
+    setError(null);
+    onChanged();
+  };
+
+  const deleteRecording = async () => {
+    const res = await commands.deleteListenMeetingAudio(detail.id);
+    setDeleteOpen(false);
+    if (res.status === "error") {
+      setError(res.error);
+      return;
+    }
+    playerRef.current?.pause();
+    setPlayhead(null);
+    onChanged();
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Fixed above the transcript: naming a line, or acting on a selection,
-          never means scrolling back up to the Speakers card. Only the lines
-          below this block scroll. */}
+      {/* Fixed above the transcript: playback, naming a line, or acting on a
+          selection never means scrolling back up to the Speakers card. Only
+          the lines below this block scroll. */}
       <div className="shrink-0 pb-3">
         <MeetingSpeakers meetingId={detail.id} speakers={speakers} />
-        {assignableIds.length > 0 && (
-          <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-end gap-2">
-            {selecting ? (
-              <>
-                <span className="mr-auto text-xs text-kw-text-secondary">
-                  {t("listen.history.speakers.selectedCount", {
-                    count: selected.size,
-                  })}
-                </span>
+        {audioSrc && (
+          <div className="mx-auto mt-3 flex max-w-3xl items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
+            <ListenAudioPlayer
+              ref={playerRef}
+              src={audioSrc}
+              onTimeUpdate={setPlayhead}
+              onPlayingChange={(playing) => {
+                if (!playing) setPlayhead(null);
+              }}
+              className="min-w-0 flex-1"
+            />
+            <KiwordButton
+              variant="ghost"
+              size="icon"
+              onClick={() => setDeleteOpen(true)}
+              aria-label={t("listen.history.deleteRecording")}
+            >
+              <Trash2 className="h-4 w-4" aria-hidden="true" />
+            </KiwordButton>
+          </div>
+        )}
+        {detail.segments.length > 0 && (
+          <div className="mx-auto mt-3 flex max-w-3xl flex-wrap items-center justify-end gap-2">
+            <KiwordButton
+              variant={highlightsOnly ? "default" : "outline"}
+              size="sm"
+              aria-pressed={highlightsOnly}
+              onClick={() => setHighlightsOnly((prev) => !prev)}
+              className="mr-auto"
+            >
+              <Bookmark className="mr-1 h-4 w-4" aria-hidden="true" />
+              {t("listen.history.highlight.only")}
+            </KiwordButton>
+            {assignableIds.length > 0 &&
+              (selecting ? (
+                <>
+                  <span className="text-xs text-kw-text-secondary">
+                    {t("listen.history.speakers.selectedCount", {
+                      count: selected.size,
+                    })}
+                  </span>
+                  <KiwordButton
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      setSelected(
+                        allSelected ? new Set() : new Set(assignableIds),
+                      )
+                    }
+                  >
+                    {t(
+                      allSelected
+                        ? "listen.history.speakers.selectNone"
+                        : "listen.history.speakers.selectAll",
+                    )}
+                  </KiwordButton>
+                  <KiwordButton
+                    size="sm"
+                    disabled={selected.size === 0}
+                    onClick={() => setAssignIds([...selected])}
+                  >
+                    {t("listen.history.speakers.assignSelected")}
+                  </KiwordButton>
+                  <KiwordButton
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setSelecting(false);
+                      setSelected(new Set());
+                    }}
+                  >
+                    {t("listen.history.speakers.selectCancel")}
+                  </KiwordButton>
+                </>
+              ) : (
                 <KiwordButton
                   variant="ghost"
                   size="sm"
-                  onClick={() =>
-                    setSelected(
-                      allSelected ? new Set() : new Set(assignableIds),
-                    )
-                  }
+                  onClick={() => setSelecting(true)}
                 >
-                  {t(
-                    allSelected
-                      ? "listen.history.speakers.selectNone"
-                      : "listen.history.speakers.selectAll",
-                  )}
+                  {t("listen.history.speakers.selectStart")}
                 </KiwordButton>
-                <KiwordButton
-                  size="sm"
-                  disabled={selected.size === 0}
-                  onClick={() => setAssignIds([...selected])}
-                >
-                  {t("listen.history.speakers.assignSelected")}
-                </KiwordButton>
-                <KiwordButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setSelecting(false);
-                    setSelected(new Set());
-                  }}
-                >
-                  {t("listen.history.speakers.selectCancel")}
-                </KiwordButton>
-              </>
-            ) : (
-              <KiwordButton
-                variant="ghost"
-                size="sm"
-                onClick={() => setSelecting(true)}
-              >
-                {t("listen.history.speakers.selectStart")}
-              </KiwordButton>
-            )}
+              ))}
           </div>
         )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {detail.segments.length === 0 ? (
-          <p className="mx-auto w-full max-w-3xl py-16 text-center text-sm text-kw-text-secondary">
-            {t("listen.history.noSegments")}
+        {error && (
+          <p
+            role="alert"
+            className="mx-auto mb-4 max-w-3xl rounded-kw-md bg-kw-error/10 p-3 text-sm text-kw-error"
+          >
+            {t("listen.history.loadError")} ({error})
           </p>
-        ) : (
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
-            {detail.segments.map((seg) => {
+        )}
+        <div
+          ref={listRef}
+          className="mx-auto flex w-full max-w-3xl flex-col gap-3"
+        >
+          {visibleSegments.length === 0 ? (
+            <p className="w-full py-16 text-center text-sm text-kw-text-secondary">
+              {t(
+                highlightsOnly && detail.segments.length > 0
+                  ? "listen.history.highlight.none"
+                  : "listen.history.noSegments",
+              )}
+            </p>
+          ) : (
+            visibleSegments.map((seg) => {
               // A line that belongs to a voice cluster is named right here, so
               // reading down the transcript never means scrolling back to the card.
               const speaker =
@@ -322,6 +503,10 @@ function DetailSegments({
               return (
                 <KiwordCard
                   key={seg.id}
+                  ref={(el) => {
+                    if (el) lineRefs.current.set(seg.id, el);
+                    else lineRefs.current.delete(seg.id);
+                  }}
                   role={picking ? "checkbox" : undefined}
                   aria-checked={picking ? isSelected : undefined}
                   aria-label={
@@ -340,9 +525,11 @@ function DetailSegments({
                       : undefined
                   }
                   className={cn(
-                    "p-4",
+                    "p-4 transition-colors",
+                    seg.highlighted && "border-kw-warning/60 bg-kw-warning/10",
                     picking && "cursor-pointer",
                     picking && isSelected && "ring-2 ring-kw-primary-500",
+                    !picking && activeId === seg.id && "ring-2 ring-kw-primary-500",
                     selecting && !canAssign && "opacity-50",
                   )}
                 >
@@ -398,13 +585,65 @@ function DetailSegments({
                     <span className="ml-auto tabular-nums">
                       {formatTimestamp(seg.start_ms)}
                     </span>
+                    {!picking && (
+                      <KiwordButton
+                        variant="ghost"
+                        size="icon"
+                        aria-pressed={seg.highlighted}
+                        aria-label={t(
+                          seg.highlighted
+                            ? "listen.history.highlight.unmark"
+                            : "listen.history.highlight.mark",
+                        )}
+                        onClick={() => void toggleHighlight(seg)}
+                      >
+                        <Bookmark
+                          className={cn(
+                            "h-4 w-4",
+                            seg.highlighted && "text-kw-warning",
+                          )}
+                          aria-hidden="true"
+                        />
+                      </KiwordButton>
+                    )}
                   </div>
-                  <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-kw-text-primary">
-                    {seg.text}
-                  </p>
+                  {picking ? (
+                    <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-kw-text-primary">
+                      {seg.text}
+                    </p>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!audioSrc}
+                      onClick={() => seekTo(seg.start_ms)}
+                      className={cn(
+                        "mt-2 block w-full rounded-kw-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kw-primary-500",
+                        audioSrc && "cursor-pointer hover:bg-kw-bg-hover",
+                      )}
+                    >
+                      <span className="block whitespace-pre-wrap text-sm leading-relaxed text-kw-text-primary">
+                        {seg.text}
+                      </span>
+                    </button>
+                  )}
                 </KiwordCard>
               );
-            })}
+            })
+          )}
+        </div>
+        {/* Shown once the user has scrolled by hand: playback no longer drags
+            the list, but this floats them back to the playing line on demand. */}
+        {!followPlayhead && activeId !== null && (
+          <div className="sticky bottom-4 z-10 mx-auto flex max-w-3xl justify-end">
+            <KiwordButton
+              variant="default"
+              size="sm"
+              onClick={jumpToPlayhead}
+              className="shadow-kw-md"
+            >
+              <ArrowDownToLine className="mr-1 h-4 w-4" aria-hidden="true" />
+              {t("listen.history.playback.jumpToPlayhead")}
+            </KiwordButton>
           </div>
         )}
       </div>
@@ -426,6 +665,34 @@ function DetailSegments({
           }}
         />
       )}
+      <Modal
+        isOpen={deleteOpen}
+        label={t("listen.history.deleteRecordingConfirmTitle")}
+        onClose={() => setDeleteOpen(false)}
+        className="w-full max-w-md"
+      >
+        <div className="p-6">
+          <h3 className="font-kw-display text-lg font-semibold text-kw-text-primary">
+            {t("listen.history.deleteRecordingConfirmTitle")}
+          </h3>
+          <p className="mt-2 text-sm text-kw-text-secondary">
+            {t("listen.history.deleteRecordingConfirmBody", {
+              title: detail.title,
+            })}
+          </p>
+          <div className="mt-6 flex justify-end gap-2">
+            <KiwordButton
+              variant="outline"
+              onClick={() => setDeleteOpen(false)}
+            >
+              {t("listen.history.cancel")}
+            </KiwordButton>
+            <KiwordButton variant="danger" onClick={() => void deleteRecording()}>
+              {t("listen.history.deleteRecordingConfirmAction")}
+            </KiwordButton>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
@@ -451,7 +718,13 @@ function RecordDetailView({
       onChange={setTab}
       fillHeight
       panels={{
-        transcript: <DetailSegments detail={detail} speakers={speakers} />,
+        transcript: (
+          <DetailSegments
+            detail={detail}
+            speakers={speakers}
+            onChanged={onChanged}
+          />
+        ),
         myNote: (
           <RecordNote
             meetingId={detail.id}

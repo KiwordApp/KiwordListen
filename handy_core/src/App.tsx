@@ -31,6 +31,7 @@ import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
 import { ListenApp } from "@listen/ui/ListenApp";
 import { KiwordAboutSettings } from "@listen/features/settings/KiwordAboutSettings";
 import { MeetingDetectionSettings } from "@listen/features/settings/MeetingDetectionSettings";
+import { ListenRecordingsSettings } from "@listen/features/settings/ListenRecordingsSettings";
 import { SpeakerAttributionSettings } from "@listen/features/settings/SpeakerAttributionSettings";
 
 // flow is first-run onboarding; the rest are single screens for returning users.
@@ -79,6 +80,7 @@ const renderSettingsContent = (
       <div className="mx-auto w-full max-w-3xl space-y-6">
         <SECTIONS_CONFIG.general.component />
         <MeetingDetectionSettings />
+        <ListenRecordingsSettings />
         <SpeakerAttributionSettings />
       </div>
     );
