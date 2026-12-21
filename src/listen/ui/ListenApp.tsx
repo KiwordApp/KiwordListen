@@ -85,7 +85,7 @@ function KiwordSettingsNav({
   );
 
   return (
-    <div className="flex items-center gap-1 overflow-x-auto border-b border-kw-border px-4 py-2">
+    <div className="flex select-none items-center gap-1 overflow-x-auto border-b border-kw-border px-4 py-2">
       <h2 className="me-4 shrink-0 font-kw-display text-sm font-semibold text-kw-text-primary">
         {t("listen.app.nav.settings")}
       </h2>
@@ -154,10 +154,10 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
   const showHistory = useCallback(() => setActive("history"), []);
 
   return (
-    <div className="kiword-theme flex h-screen cursor-default select-none bg-kw-bg-page text-kw-text-primary">
+    <div className="kiword-theme flex h-screen cursor-default bg-kw-bg-page text-kw-text-primary">
       <nav
         aria-label={t("listen.app.navAriaLabel")}
-        className="flex w-56 shrink-0 flex-col gap-1 border-e border-kw-border bg-kw-bg-card p-3"
+        className="flex w-56 shrink-0 select-none flex-col gap-1 border-e border-kw-border bg-kw-bg-card p-3"
       >
         <div className="px-2 pb-4 pt-2">
           <KiwordLogo />
