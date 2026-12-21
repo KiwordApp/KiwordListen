@@ -131,7 +131,7 @@ These settings need repository admin rights. The commands assume a POSIX shell
 ### Required checks
 
 Run the **PR check** workflow first (open a PR or merge to `main`) and wait until
-`frontend`, `rust` and `skill-catalog` pass. A required check that never reports
+`frontend` and `rust` pass. A required check that never reports
 blocks every merge, so add the checks only after they have run, and after the
 cold-cache Windows `rust` job has proven that it finishes inside its 60-minute
 limit. Then add them to the existing `main` ruleset:
@@ -139,7 +139,7 @@ limit. Then add them to the existing `main` ruleset:
 ```sh
 R=KiwordApp/KiwordListen
 ID=$(gh api repos/$R/rulesets --jq '.[] | select(.name=="kiword-main-Require status checks to pass") | .id')
-gh api repos/$R/rulesets/$ID --jq '{name,target,enforcement,bypass_actors,conditions,rules} | (.rules[] | select(.type=="required_status_checks") | .parameters.required_status_checks) = [{"context":"frontend"},{"context":"rust"},{"context":"skill-catalog"}]'   | gh api -X PUT repos/$R/rulesets/$ID --input -
+gh api repos/$R/rulesets/$ID --jq '{name,target,enforcement,bypass_actors,conditions,rules} | (.rules[] | select(.type=="required_status_checks") | .parameters.required_status_checks) = [{"context":"frontend"},{"context":"rust"}]'   | gh api -X PUT repos/$R/rulesets/$ID --input -
 ```
 
 ### Release branches

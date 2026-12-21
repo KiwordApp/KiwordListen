@@ -62,9 +62,8 @@ on both lines. Before each release cut from a release branch, run
 
 ## Testing and labels
 
-**PR check** runs on PRs to `main` and `release/**`, and again on every push to `main`. All three jobs must pass:
-`frontend` (ESLint and TypeScript), `rust` (Windows library tests), and
-`skill-catalog` (catalog tests, version check and dry-run build).
+**PR check** runs on PRs to `main` and `release/**`, and again on every push to `main`. Both jobs must pass:
+`frontend` (ESLint and TypeScript) and `rust` (Windows library tests).
 
 | Label | When to apply it |
 | --- | --- |
@@ -116,16 +115,6 @@ cargo test --lib
 
 The sync command stages the MCP sidecar. The frontend build supplies the
 `dist` directory used by Tauri at compile time.
-
-**Skill catalog.** In Bash at the repository root, set `BASE_SHA` to the target
-branch's current commit SHA and use Python 3.12. These commands write the
-catalog artifacts to a temporary directory.
-
-```bash
-python skill-catalog/test_build.py
-python skill-catalog/check_versions.py "$BASE_SHA"
-python skill-catalog/build.py --repository KiwordApp/KiwordListen --tag "skills-$(git rev-parse HEAD)" --output "$(mktemp -d)"
-```
 
 Maintainers can find the freeze, patch, publication and retirement procedures
 in [Releasing](RELEASING.md).

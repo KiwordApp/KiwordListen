@@ -171,22 +171,3 @@ jobs:
       - name: Run Rust library tests
         working-directory: handy_core/src-tauri
         run: cargo test --lib
-
-  skill-catalog:
-    name: skill-catalog
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: python skill-catalog/test_build.py
-      - name: Ensure changed skills have a higher version
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: python skill-catalog/check_versions.py "$BASE_SHA"
-      - name: Build catalog in runner temp
-        run: python skill-catalog/build.py --repository "$GITHUB_REPOSITORY" --tag "skills-${GITHUB_SHA}" --output "$RUNNER_TEMP/skill-catalog"

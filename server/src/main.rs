@@ -8,7 +8,9 @@
 // Read (8):
 // - `get_live_transcript`: segments from the meeting in progress, or from
 //   the last N minutes (default 10) of completed meetings
-// - `get_active_participants`: speakers heard in the meeting in progress
+// - `get_active_participants`: speakers heard in the meeting in progress, each
+//   with its resolved personId (`null` when the speaker is not linked to a
+//   person)
 // - `list_meetings`: paginated meeting index with date/status/mode filters
 // - `search_meetings`: FTS5 transcript search plus scratchpad/summary
 //   keyword search with short excerpts
@@ -340,8 +342,10 @@ impl ListenServer {
 
     #[tool(
         description = "List the participants kiword Listen has heard in the meeting currently \
-                       in progress. Returns meetingInProgress=false when no Meeting is active; \
-                       an active Meeting with no speech yet returns an empty roster."
+                       in progress, each with the personId it resolves to (`null` when the \
+                       speaker is not linked to a person) for a follow-up get_person call. \
+                       Returns meetingInProgress=false when no Meeting is active; an active \
+                       Meeting with no speech yet returns an empty roster."
     )]
     fn get_active_participants(&self) -> Result<CallToolResult, McpError> {
         let conn = self.open_db()?;
@@ -349,22 +353,21 @@ impl ListenServer {
         // Only a Meeting in progress counts; dictation/lecture rows never do.
         let active_meeting = find_active_meeting(&conn).map_err(query_err)?;
 
-        let participants: Vec<String> = match active_meeting {
+        let participants: Vec<serde_json::Value> = match active_meeting {
             None => Vec::new(),
             Some(meeting_id) => {
-                let mut stmt = conn
-                    .prepare(
-                        // Fall back to the segment's inline label when no
-                        // identified speaker row exists, then to Unknown.
-                        HEARD_SPEAKERS_SQL,
-                    )
-                    .map_err(query_err)?;
-                let names = stmt
-                    .query_map(rusqlite::params![meeting_id], |row| row.get(0))
+                let mut stmt = conn.prepare(HEARD_SPEAKERS_SQL).map_err(query_err)?;
+                let rows = stmt
+                    .query_map(rusqlite::params![meeting_id], |row| {
+                        Ok(serde_json::json!({
+                            "name": row.get::<_, String>(0)?,
+                            "personId": row.get::<_, Option<i64>>(1)?,
+                        }))
+                    })
                     .map_err(query_err)?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(query_err)?;
-                names
+                rows
             }
         };
 
@@ -1240,7 +1243,8 @@ impl ServerHandler for ListenServer {
              attendees, AI summary, action items, user scratchpad with note-image references \
              resolved to absolute local paths plus an attachments list), get_transcript_segment \
              (speech slices), search_meetings (FTS5 transcripts plus scratchpad/summary \
-             search), get_live_transcript and get_active_participants (meeting in progress), \
+             search), get_live_transcript and get_active_participants (meeting in progress; \
+             each heard participant carries its resolved personId for get_person), \
              list_action_items (action items by assignee/requester/status/date across meetings) \
              and get_person (one person's name and email identifiers, companies, recent \
              meetings, open action items and frequent co-attendees; phone, WeChat and \
@@ -1437,9 +1441,16 @@ fn meeting_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
     }))
 }
 
-/// Speakers actually heard in a meeting, resolved through the segment view.
-const HEARD_SPEAKERS_SQL: &str = "SELECT DISTINCT COALESCE(speaker_name, legacy_label, 'Unknown Speaker')
-    FROM resolved_listen_segments WHERE meeting_id=?1 ORDER BY 1 COLLATE NOCASE";
+/// Speakers actually heard in a meeting, with the person each line resolves to
+/// (`null` when the speaker is not linked to a person). Names come from
+/// `resolved_listen_segments` so labels stay identical across the server.
+const HEARD_SPEAKERS_SQL: &str = "SELECT DISTINCT COALESCE(v.speaker_name, v.legacy_label, 'Unknown Speaker') AS name, \
+     CASE WHEN COALESCE(v.speaker_name, v.legacy_label, 'Unknown Speaker') = 'Unknown Speaker' \
+          THEN NULL ELSE s.speaker_id END AS person_id \
+     FROM resolved_listen_segments v \
+     JOIN segments s ON s.id = v.id \
+     WHERE v.meeting_id = ?1 \
+     ORDER BY name COLLATE NOCASE";
 
 /// Everyone recorded as a participant, silently present attendees included.
 const PARTICIPANTS_SQL: &str = "SELECT p.id, p.name, mp.spoke, p.kind \
@@ -2274,7 +2285,11 @@ mod tests {
         assert_eq!(value["meetingInProgress"], serde_json::json!(true));
         assert_eq!(
             value["participants"],
-            serde_json::json!(["Alice", "Bob", "Unknown Speaker"])
+            serde_json::json!([
+                {"name": "Alice", "personId": null},
+                {"name": "Bob", "personId": bob},
+                {"name": "Unknown Speaker", "personId": null}
+            ])
         );
     }
 

@@ -19,7 +19,7 @@
 
 ## Test plan
 
-- [ ] Automated checks pass (`frontend`, `rust`, `skill-catalog`).
+- [ ] Automated checks pass (`frontend`, `rust`).
 - [ ] Manual tests completed. Describe the steps, environment and result below.
 - [ ] `needs-device-test` applies. Add the label and record what was tested and on which device or setup.
 
