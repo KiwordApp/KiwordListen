@@ -1,13 +1,7 @@
 import type { McpClientStatus } from "@/bindings";
 
-export function claudeCodeMcpLabel(
-  claudeCode: McpClientStatus,
-  claudeDesktop: McpClientStatus,
-): "configured" | "unconfigured" | "unknown" {
-  if (claudeCode === "installed") return "configured";
-  if (claudeCode === "not-installed" || claudeCode === "diverged")
-    return "unconfigured";
-  if (claudeCode === "unavailable" && claudeDesktop === "installed")
-    return "configured";
+export function mcpLabel(status: McpClientStatus | undefined) {
+  if (status === "installed") return "configured";
+  if (status === "not-installed" || status === "diverged") return "unconfigured";
   return "unknown";
 }

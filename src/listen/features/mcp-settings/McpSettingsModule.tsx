@@ -1,456 +1,347 @@
-// MCP settings module (FR-16): each supported MCP client gets one row driven
-// by the per-client status snapshot. A row's connect button only merges the
-// kiword-listen entry into that client's own config; kiword never launches
-// the MCP server itself (design §6.3). Backend writes are idempotent, so
-// clicking repeatedly is always safe.
-//
-// The Claude Desktop restart button is an optional fallback: Claude Desktop
-// only reads its config at launch, so after connecting we offer to
-// force-close and relaunch it. Force-killing interrupts running
-// conversations, so it always goes through an explicit confirmation dialog
-// and can be cancelled.
-//
-// The Claude Code row registers through the `claude` CLI. Replacing a
-// diverged entry and disconnecting both modify existing CLI config, so both
-// require an explicit confirmation. When the CLI is missing, the row shows
-// the backend-rendered manual `claude mcp add` command (design D2) so the
-// copyable string always matches what the backend itself would run.
-
-import { useCallback, useEffect, useState } from "react";
+import {
+  Check,
+  ChevronDown,
+  Circle,
+  Layers,
+  RefreshCw,
+  Unplug,
+} from "lucide-react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, Copy, PlugZap, RefreshCw, Unplug } from "lucide-react";
-import { commands } from "@/bindings";
-import type {
-  ClaudeCodeError,
-  ClaudeConnectError,
-  ClaudeConnectResult,
-  ClaudeRestartError,
-  McpClientStatus,
-  McpStatusSnapshot,
-} from "@/bindings";
+import { commands, type McpStatusSnapshot } from "@/bindings";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
+import { KiwordDropdownMenu } from "@listen/ui/components/KiwordDropdownMenu";
 import { Modal } from "@listen/ui/components/Modal";
 
-// Shared per-client status → i18n key mapping for both client rows.
-const STATUS_KEYS: Record<McpClientStatus, string> = {
-  "not-installed": "listen.mcp.statusNotInstalled",
-  installed: "listen.mcp.statusInstalled",
-  diverged: "listen.mcp.statusDiverged",
-  unavailable: "listen.mcp.statusUnavailable",
+const clients = ["codex", "claudeCode", "claudeDesktop"] as const;
+type Client = (typeof clients)[number];
+const names = {
+  codex: "clientCodex",
+  claudeCode: "clientClaudeCode",
+  claudeDesktop: "clientClaudeDesktop",
 };
 
-// Map each failure kind to its localized recovery guidance so the user gets
-// an actionable message instead of a raw backend dump.
-function useConnectErrorMessage() {
+export function McpSettingsModule({
+  initialClient = "codex",
+  invocation,
+}: {
+  initialClient?: Client;
+  invocation?: string;
+}) {
   const { t } = useTranslation();
-  return (err: ClaudeConnectError): string => {
-    switch (err.kind) {
-      case "missingServerExecutable":
-        return t("listen.mcp.errorMissingServerExecutable", {
-          exePath: err.detail.exe_path,
-        });
-      case "invalidConfig":
-        return t("listen.mcp.errorInvalidConfig", {
-          configPath: err.detail.config_path,
-          message: err.detail.message,
-        });
-      case "configWriteFailed":
-        return t("listen.mcp.errorConfigWriteFailed", {
-          configPath: err.detail.config_path,
-          message: err.detail.message,
-        });
-      case "unexpected":
-        return t("listen.mcp.errorUnexpected", { message: err.detail.message });
-    }
-  };
-}
-
-// Map restart failure kinds to localized guidance (manual steps as fallback).
-function useRestartErrorMessage() {
-  const { t } = useTranslation();
-  return (err: ClaudeRestartError): string => {
-    switch (err.kind) {
-      case "killFailed":
-        return t("listen.mcp.errorRestartKill", { message: err.detail.message });
-      case "launchFailed":
-        return t("listen.mcp.errorRestartLaunch", {
-          message: err.detail.message,
-        });
-      case "unsupported":
-        return t("listen.mcp.errorRestartUnsupported");
-    }
-  };
-}
-
-// Outcome tones for the inline restart feedback line.
-type RestartTone = "success" | "info" | "error";
-
-export function McpSettingsModule() {
-  const { t } = useTranslation();
-  const formatError = useConnectErrorMessage();
-  const formatRestartError = useRestartErrorMessage();
-  const [pending, setPending] = useState(false);
-  const [result, setResult] = useState<ClaudeConnectResult | null>(null);
-  const [error, setError] = useState<ClaudeConnectError | null>(null);
-  const [confirming, setConfirming] = useState(false);
-  const [restarting, setRestarting] = useState(false);
-  const [restartMessage, setRestartMessage] = useState<{
-    tone: RestartTone;
-    message: string;
-  } | null>(null);
-  // Shared per-client status snapshot both rows render from.
-  const [status, setStatus] = useState<McpStatusSnapshot | null>(null);
-  // Claude Code row state.
-  const [ccBusy, setCcBusy] = useState(false);
-  const [ccError, setCcError] = useState<string | null>(null);
-  const [ccManual, setCcManual] = useState<string | null>(null);
-  const [ccConfirm, setCcConfirm] = useState<"connect" | "disconnect" | null>(
-    null,
-  );
-  const [copied, setCopied] = useState(false);
-
-  const refreshStatus = useCallback(async () => {
-    const res = await commands.getMcpStatus();
-    if (res.status === "ok") setStatus(res.data);
-  }, []);
+  const name = (c: Client) => t(`listen.skills.${names[c]}`);
+  const [client, setClient] = useState(initialClient);
+  const [status, setStatus] = useState<McpStatusSnapshot>();
+  const [menu, setMenu] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState<"repair" | "disconnect" | "restart">();
+  const [feedback, setFeedback] = useState("");
+  const [manual, setManual] = useState("");
+  const [revision, setRevision] = useState(0);
   useEffect(() => {
-    void refreshStatus();
-  }, [refreshStatus]);
-
-  const connect = async () => {
-    setPending(true);
-    setError(null);
-    setRestartMessage(null);
-    const res = await commands.connectListenClaudeDesktop();
-    setPending(false);
-    if (res.status === "error") {
-      setError(res.error);
-      return;
-    }
-    setResult(res.data);
-    void refreshStatus();
-  };
-
-  // Called after the user explicitly confirms the force-close in the dialog.
-  const restart = async () => {
-    setConfirming(false);
-    setRestarting(true);
-    const res = await commands.restartListenClaudeDesktop();
-    setRestarting(false);
-    if (res.status === "error") {
-      setRestartMessage({
-        tone: "error",
-        message: formatRestartError(res.error),
+    let active = true;
+    setStatus(undefined);
+    void commands
+      .getMcpStatus()
+      .then((result) => {
+        if (!active) return;
+        setStatus(
+          result.status === "ok"
+            ? result.data
+            : {
+                codex: "unavailable",
+                claudeCode: "unavailable",
+                claudeDesktop: "unavailable",
+              },
+        );
+      })
+      .catch(() => {
+        if (active)
+          setStatus({
+            codex: "unavailable",
+            claudeCode: "unavailable",
+            claudeDesktop: "unavailable",
+          });
       });
-      return;
-    }
-    setRestartMessage(
-      res.data.launched
-        ? { tone: "success", message: t("listen.mcp.restarted") }
-        : { tone: "info", message: t("listen.mcp.restartNotRunning") },
-    );
+    return () => {
+      active = false;
+    };
+  }, [revision]);
+  const refresh = () => {
+    setStatus(undefined);
+    setRevision((v) => v + 1);
   };
-
-  // Map a ClaudeCodeError to localized guidance. The CLI-unavailable case is
-  // not an error line: it switches the row to the manual-guidance view
-  // showing the backend-rendered command verbatim (design D2).
-  const ccFail = (err: ClaudeCodeError) => {
-    setCcManual(null);
-    switch (err.kind) {
-      case "missingServerExecutable":
-        setCcError(
-          t("listen.mcp.errorMissingServerExecutable", {
-            exePath: err.detail.exe_path,
-          }),
+  const state = status?.[client];
+  const missing = clients.filter((c) => status?.[c] === "not-installed");
+  const label = (c: Client) =>
+    t(`listen.mcp.state.${status?.[c] ?? "checking"}`);
+  const doWork = async (work: () => Promise<void>) => {
+    setFeedback("");
+    setManual("");
+    setConfirm(undefined);
+    setBusy(true);
+    try {
+      await work();
+    } catch (e) {
+      setFeedback(String(e));
+    } finally {
+      refresh();
+      setBusy(false);
+    }
+  };
+  async function configure(targets: readonly Client[], replace = false) {
+    await doWork(async () => {
+      const messages: string[] = [];
+      for (const target of targets) {
+        try {
+          const result =
+            target === "codex"
+              ? await commands.connectListenCodex(replace)
+              : target === "claudeCode"
+                ? await commands.connectListenClaudeCode(replace)
+                : await commands.connectListenClaudeDesktop(replace);
+          if (result.status === "error") {
+            const e = result.error;
+            if (e.kind === "cliUnavailable") setManual(e.detail.manual_command);
+            const reason =
+              e.kind === "missingServerExecutable"
+                ? t("listen.mcp.errorMissingServerExecutable", {
+                    exePath: e.detail.exe_path,
+                  })
+                : "message" in e.detail
+                  ? e.detail.message
+                  : t("listen.mcp.state.unavailable");
+            messages.push(`${name(target)}: ${reason}`);
+          } else {
+            messages.push(
+              `${name(target)}: ${t(target === "claudeDesktop" ? "listen.mcp.desktopReady" : "listen.mcp.sessionReady")}`,
+            );
+          }
+        } catch (e) {
+          messages.push(`${name(target)}: ${String(e)}`);
+        }
+      }
+      setFeedback(messages.join("\n"));
+    });
+  }
+  async function manage() {
+    if (confirm === "repair") return configure([client], true);
+    await doWork(async () => {
+      if (confirm === "restart") {
+        const r = await commands.restartListenClaudeDesktop();
+        if (r.status === "error")
+          throw new Error(t("listen.mcp.restartWarningManual"));
+        setFeedback(
+          t(
+            r.data.launched
+              ? "listen.mcp.restarted"
+              : "listen.mcp.restartNotRunning",
+          ),
         );
-        break;
-      case "cliUnavailable":
-        setCcError(null);
-        setCcManual(err.detail.manual_command);
-        break;
-      case "cliFailed":
-        setCcError(
-          t("listen.mcp.errorCliFailed", {
-            operation: err.detail.operation,
-            message: err.detail.message,
-          }),
-        );
-        break;
-      case "unexpected":
-        setCcError(t("listen.mcp.errorUnexpected", { message: err.detail.message }));
-        break;
-    }
+      } else {
+        const r =
+          client === "codex"
+            ? await commands.disconnectListenCodex()
+            : client === "claudeDesktop"
+              ? await commands.disconnectListenClaudeDesktop()
+              : await commands.disconnectListenClaudeCode();
+        if (r.status === "error") {
+          if (typeof r.error === "string") throw new Error(r.error);
+          if (r.error.kind === "cliUnavailable")
+            setManual(r.error.detail.manual_command);
+          throw new Error(
+            "message" in r.error.detail
+              ? r.error.detail.message
+              : t("listen.mcp.state.unavailable"),
+          );
+        }
+      }
+    });
+  }
+  const select = (c: Client) => {
+    setClient(c);
+    setFeedback("");
+    setManual("");
   };
-
-  const ccConnect = async () => {
-    setCcBusy(true);
-    setCcError(null);
-    setCcManual(null);
-    const res = await commands.connectListenClaudeCode();
-    setCcBusy(false);
-    if (res.status === "error") {
-      ccFail(res.error);
-      return;
-    }
-    void refreshStatus();
-  };
-
-  const ccDisconnect = async () => {
-    setCcConfirm(null);
-    setCcBusy(true);
-    setCcError(null);
-    setCcManual(null);
-    const res = await commands.disconnectListenClaudeCode();
-    setCcBusy(false);
-    if (res.status === "error") {
-      ccFail(res.error);
-      return;
-    }
-    void refreshStatus();
-  };
-
-  // A diverged entry is only ever replaced after an explicit confirmation.
-  const ccConnectClicked = () => {
-    if (status?.claudeCode === "diverged") {
-      setCcConfirm("connect");
-      return;
-    }
-    void ccConnect();
-  };
-
-  const copyManual = async () => {
-    if (!ccManual) return;
-    await navigator.clipboard.writeText(ccManual);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
-  };
-
-  const ccStatus = status?.claudeCode ?? null;
-  const ccRegistered = ccStatus === "installed" || ccStatus === "diverged";
-
-  const toneClass =
-    restartMessage?.tone === "error"
-      ? "text-kw-error"
-      : restartMessage?.tone === "info"
-        ? "text-kw-text-secondary"
-        : "text-kw-success";
-
   return (
     <KiwordCard className="mx-6 mt-4 shrink-0 p-4">
       <div
-        className="flex items-center gap-4"
-        aria-busy={pending || restarting}
-        aria-live="polite"
+        className="flex flex-wrap items-center gap-2"
+        aria-busy={busy || !status}
       >
         <div className="min-w-0 flex-1">
-          <h3 className="font-kw-display text-sm font-semibold text-kw-text-primary">
-            {t("listen.mcp.title")}
-          </h3>
-          <p className="mt-1 text-xs text-kw-text-secondary">
-            {t("listen.mcp.description")}
+          <h3 className="font-semibold">{t("listen.mcp.heading")}</h3>
+          <p aria-live="polite" className="text-xs text-kw-text-secondary">
+            {name(client)} · {label(client)}
           </p>
-          {status && (
-            <p className="mt-2 text-xs text-kw-text-secondary">
-              {t(STATUS_KEYS[status.claudeDesktop])}
-            </p>
-          )}
-          {error && (
-            <p role="alert" className="mt-2 text-xs text-kw-error">
-              {formatError(error)}
-            </p>
-          )}
-          {result && !error && (
-            <div className="mt-2 text-xs text-kw-success">
-              <p>{t("listen.mcp.connected")}</p>
-              <p className="mt-1 text-kw-text-secondary">
-                {t("listen.mcp.configPath", { path: result.configPath })}
-              </p>
-              <div className="mt-2">
-                <KiwordButton
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    setRestartMessage(null);
-                    setConfirming(true);
-                  }}
-                  disabled={restarting}
-                >
-                  <RefreshCw
-                    className={`h-4 w-4${restarting ? " animate-spin" : ""}`}
-                    aria-hidden="true"
-                  />
-                  {restarting
-                    ? t("listen.mcp.restartPending")
-                    : t("listen.mcp.restart")}
-                </KiwordButton>
-              </div>
-              {restartMessage && (
-                <p
-                  role={restartMessage.tone === "error" ? "alert" : "status"}
-                  className={`mt-2 ${toneClass}`}
-                >
-                  {restartMessage.message}
-                </p>
-              )}
-            </div>
-          )}
         </div>
         <KiwordButton
-          className="shrink-0"
-          onClick={() => void connect()}
-          disabled={pending}
+          size="sm"
+          variant="ghost"
+          aria-label={t("listen.skills.detect")}
+          disabled={busy || !status}
+          onClick={refresh}
         >
-          {result ? (
-            <Check className="h-4 w-4" aria-hidden="true" />
-          ) : (
-            <PlugZap className="h-4 w-4" aria-hidden="true" />
-          )}
-          {t("listen.mcp.action")}
+          <RefreshCw size={15} />
         </KiwordButton>
-      </div>
-
-      <div className="my-4 border-t border-kw-border" />
-
-      {/* Claude Code row: registers through the claude CLI and shows the
-          backend-rendered manual command when the CLI is unavailable. */}
-      <div className="flex items-center gap-4" aria-busy={ccBusy}>
-        <div className="min-w-0 flex-1">
-          <h3 className="font-kw-display text-sm font-semibold text-kw-text-primary">
-            {t("listen.mcp.claudeCodeTitle")}
-          </h3>
-          <p className="mt-1 text-xs text-kw-text-secondary">
-            {t("listen.mcp.claudeCodeDescription")}
-          </p>
-          {ccStatus && (
-            <p className="mt-2 text-xs text-kw-text-secondary">
-              {t(STATUS_KEYS[ccStatus])}
-            </p>
-          )}
-          {ccError && (
-            <p role="alert" className="mt-2 text-xs text-kw-error">
-              {ccError}
-            </p>
-          )}
-          {ccManual && (
-            <div className="mt-2 text-xs text-kw-text-secondary">
-              <p>{t("listen.mcp.manualIntro")}</p>
-              <div className="mt-1 flex items-start gap-2">
-                <code className="min-w-0 flex-1 break-all rounded-kw-md bg-kw-bg-page px-2 py-1 text-kw-text-primary">
-                  {ccManual}
-                </code>
-                <KiwordButton
-                  className="shrink-0"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void copyManual()}
-                >
-                  <Copy className="h-4 w-4" aria-hidden="true" />
-                  {copied ? t("listen.mcp.copied") : t("listen.mcp.copy")}
-                </KiwordButton>
-              </div>
-            </div>
-          )}
-        </div>
-        <div className="flex shrink-0 gap-2">
-          {ccRegistered && (
-            <KiwordButton
-              variant="outline"
-              onClick={() => setCcConfirm("disconnect")}
-              disabled={ccBusy}
-            >
-              <Unplug className="h-4 w-4" aria-hidden="true" />
-              {t("listen.mcp.claudeCodeDisconnect")}
-            </KiwordButton>
-          )}
-          {ccStatus !== "installed" && (
-            <KiwordButton
-              onClick={ccConnectClicked}
-              disabled={ccBusy || ccStatus === null}
-            >
-              <PlugZap className="h-4 w-4" aria-hidden="true" />
-              {t("listen.mcp.claudeCodeConnect")}
-            </KiwordButton>
-          )}
-        </div>
-      </div>
-
-      {/* Force-close confirmation: interrupting conversations must be an
-          explicit user decision, never a side effect of clicking restart. */}
-      <Modal
-        isOpen={confirming}
-        label={t("listen.mcp.restart")}
-        onClose={() => setConfirming(false)}
-        className="w-96 max-w-[90vw] p-5"
-      >
-        <h4 className="font-kw-display pr-6 text-sm font-semibold text-kw-text-primary">
-          {t("listen.mcp.restart")}
-        </h4>
-        <p className="mt-2 text-xs text-kw-text-secondary">
-          {t("listen.mcp.restartWarning")}
-        </p>
-        <div className="mt-4 flex justify-end gap-2">
+        <KiwordButton
+          size="sm"
+          disabled={
+            busy ||
+            !state ||
+            state === "installed" ||
+            (state === "unavailable" && client === "claudeDesktop")
+          }
+          onClick={() =>
+            state === "diverged"
+              ? setConfirm("repair")
+              : void configure([client])
+          }
+        >
+          {state === "installed" ? <Check size={15} /> : null}
+          {state === "installed"
+            ? label(client)
+            : t(
+                state === "diverged"
+                  ? "listen.mcp.repair"
+                  : "listen.mcp.configure",
+                { agent: name(client) },
+              )}
+        </KiwordButton>
+        <div className="relative">
           <KiwordButton
             size="sm"
             variant="outline"
-            onClick={() => setConfirming(false)}
+            aria-expanded={menu}
+            aria-label={t("listen.mcp.targets")}
+            disabled={busy || !status}
+            onClick={() => setMenu((v) => !v)}
           >
-            {t("listen.mcp.cancel")}
+            <ChevronDown size={16} />
           </KiwordButton>
-          <KiwordButton size="sm" onClick={() => void restart()}>
-            {t("listen.mcp.restartConfirm")}
-          </KiwordButton>
+          <KiwordDropdownMenu
+            isOpen={menu}
+            onClose={() => setMenu(false)}
+            align="bottom-end"
+            groups={[
+              {
+                items: clients.map((c) => ({
+                  id: c,
+                  icon: status?.[c] === "installed" ? Check : Circle,
+                  label: `${name(c)} · ${label(c)}`,
+                  onClick: () => select(c),
+                })),
+              },
+              {
+                items: missing.length
+                  ? [
+                      {
+                        id: "all",
+                        icon: Layers,
+                        label: t("listen.mcp.configureAll", {
+                          count: missing.length,
+                        }),
+                        onClick: () => void configure(missing),
+                      },
+                    ]
+                  : [],
+              },
+              {
+                items:
+                  state === "installed" || state === "diverged"
+                    ? [
+                        {
+                          id: "disconnect",
+                          icon: Unplug,
+                          label: t("listen.mcp.disconnect"),
+                          onClick: () => setConfirm("disconnect"),
+                        },
+                        ...(client === "claudeDesktop"
+                          ? [
+                              {
+                                id: "restart",
+                                icon: RefreshCw,
+                                label: t("listen.mcp.restart"),
+                                onClick: () => setConfirm("restart"),
+                              },
+                            ]
+                          : []),
+                      ]
+                    : [],
+              },
+            ].filter((group) => group.items.length > 0)}
+          />
         </div>
-      </Modal>
-
-      {/* Claude Code confirmations: replacing a diverged entry and removing
-          our registration both destroy existing CLI config, so both are
-          explicit user decisions. */}
+      </div>
+      {feedback && (
+        <p
+          role="status"
+          className="mt-2 whitespace-pre-line break-words text-xs"
+        >
+          {feedback}
+        </p>
+      )}
+      {manual && (
+        <KiwordButton
+          variant="outline"
+          onClick={() =>
+            void navigator.clipboard
+              .writeText(manual)
+              .catch(() => setFeedback(manual))
+          }
+        >
+          {t("listen.mcp.copyManual")}
+        </KiwordButton>
+      )}
+      {invocation && state === "installed" && client === initialClient && (
+        <KiwordButton
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            void navigator.clipboard
+              .writeText(invocation)
+              .then(() => setFeedback(t("listen.skills.promptCopied")))
+              .catch(() => setFeedback(invocation));
+          }}
+        >
+          {t("listen.mcp.copyInvocation")}
+        </KiwordButton>
+      )}
       <Modal
-        isOpen={ccConfirm !== null}
-        label={t(
-          ccConfirm === "disconnect"
-            ? "listen.mcp.claudeCodeDisconnect"
-            : "listen.mcp.claudeCodeReconnect",
-        )}
-        onClose={() => setCcConfirm(null)}
+        isOpen={!!confirm}
+        label={t("listen.mcp.heading")}
+        onClose={() => setConfirm(undefined)}
         className="w-96 max-w-[90vw] p-5"
       >
-        <h4 className="font-kw-display pr-6 text-sm font-semibold text-kw-text-primary">
+        <p>
           {t(
-            ccConfirm === "disconnect"
-              ? "listen.mcp.claudeCodeDisconnect"
-              : "listen.mcp.claudeCodeReconnect",
+            confirm === "restart"
+              ? "listen.mcp.restartWarning"
+              : confirm === "repair"
+                ? "listen.mcp.confirmRepair"
+                : "listen.mcp.confirmDisconnect",
+            { agent: name(client) },
           )}
-        </h4>
-        <p className="mt-2 text-xs text-kw-text-secondary">
-          {ccConfirm === "disconnect"
-            ? t("listen.mcp.claudeCodeDisconnectWarning")
-            : t("listen.mcp.claudeCodeDivergedWarning")}
         </p>
         <div className="mt-4 flex justify-end gap-2">
           <KiwordButton
             size="sm"
             variant="outline"
-            onClick={() => setCcConfirm(null)}
+            onClick={() => setConfirm(undefined)}
           >
             {t("listen.mcp.cancel")}
           </KiwordButton>
-          {ccConfirm === "disconnect" ? (
-            <KiwordButton size="sm" onClick={() => void ccDisconnect()}>
-              {t("listen.mcp.claudeCodeDisconnect")}
-            </KiwordButton>
-          ) : (
-            <KiwordButton
-              size="sm"
-              onClick={() => {
-                setCcConfirm(null);
-                void ccConnect();
-              }}
-            >
-              {t("listen.mcp.claudeCodeReconnect")}
-            </KiwordButton>
-          )}
+          <KiwordButton size="sm" onClick={() => void manage()}>
+            {t(
+              confirm === "restart"
+                ? "listen.mcp.restartConfirm"
+                : confirm === "repair"
+                  ? "listen.mcp.repair"
+                  : "listen.mcp.disconnect",
+              { agent: name(client) },
+            )}
+          </KiwordButton>
         </div>
       </Modal>
     </KiwordCard>

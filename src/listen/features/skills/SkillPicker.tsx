@@ -4,12 +4,17 @@
 // and updating stays in the plaza; this only hands a command to the agent.
 
 import { Check, ChevronDown, Copy } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { KiwordButton } from "../../ui/components/KiwordButton";
 import { cn } from "../../ui/utils/cn";
 import { useSkillCatalog, warmSkillCatalog } from "./skillCatalogStore";
+import type { McpStatusSnapshot } from "@/bindings";
+
+const McpSetup = lazy(async () => ({
+  default: (await import("../mcp-settings/McpSettingsModule")).McpSettingsModule,
+}));
 
 type Target = "codex" | "claude-code";
 type Row = {
@@ -18,6 +23,7 @@ type Row = {
   description: string;
   category: string;
   group: string;
+  mcp?: string[];
 };
 
 export function SkillPicker({
@@ -34,6 +40,8 @@ export function SkillPicker({
   const [target, setTarget] = useState<Target>();
   const [copied, setCopied] = useState("");
   const [error, setError] = useState("");
+  const [setup, setSetup] = useState<{ prompt: string; name: string }>();
+  const [status, setStatus] = useState<McpStatusSnapshot | null>();
   const root = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -94,8 +102,21 @@ export function SkillPicker({
       )
     : [];
   const agent = active === "codex" && !!data?.clients.codex_desktop;
+  const needsMcp = open && rows.some(s => s.mcp?.length);
+  useEffect(() => {
+    let current = true;
+    setStatus(undefined);
+    if (needsMcp) {
+      void invoke<McpStatusSnapshot>("get_mcp_status").then(
+        value => { if (current) setStatus(value); },
+        () => { if (current) setStatus(null); },
+      );
+    }
+    return () => { current = false; };
+  }, [needsMcp]);
 
   function reset() {
+    setSetup(undefined);
     setCopied("");
     setError("");
   }
@@ -108,6 +129,10 @@ export function SkillPicker({
       id: recording.id,
     });
     setError("");
+    if (skill.mcp?.length && status?.[active === "codex" ? "codex" : "claudeCode"] !== "installed") {
+      setSetup({ prompt, name: skill.name });
+      return;
+    }
     try {
       await navigator.clipboard.writeText(prompt);
     } catch (e) {
@@ -178,7 +203,14 @@ export function SkillPicker({
               ))}
             </div>
           )}
-          {rows.length === 0 ? (
+          {setup ? (
+            <>
+              <p className="px-2 text-sm font-medium">{setup.name}</p>
+              <Suspense fallback={<p role="status">{t("listen.mcp.state.checking")}</p>}>
+                <McpSetup initialClient={active === "codex" ? "codex" : "claudeCode"} invocation={setup.prompt} />
+              </Suspense>
+            </>
+          ) : rows.length === 0 ? (
             <p className="shrink-0 px-2 py-3 text-xs text-kw-text-secondary">
               {label("pickerEmpty")}
             </p>
@@ -188,6 +220,7 @@ export function SkillPicker({
                 <li key={skill.id}>
                   <button
                     type="button"
+                    disabled={!!skill.mcp?.length && status === undefined}
                     onClick={() => void pick(skill)}
                     className="flex w-full items-center gap-2 rounded-kw-lg px-2 py-2 text-left transition-colors hover:bg-kw-bg-hover"
                   >

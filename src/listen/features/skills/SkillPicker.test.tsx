@@ -48,7 +48,14 @@ test("the picker copies the installed command and links to the plaza", async () 
     updates: [],
     newZips: [],
   };
+  let configured = false;
   mockIPC(async (cmd) => {
+    if (cmd === "get_mcp_status")
+      return { codex: configured ? "installed" : "not-installed", claudeCode: "unavailable", claudeDesktop: "unavailable" };
+    if (cmd === "connect_listen_codex") {
+      configured = true;
+      return;
+    }
     if (cmd === "listen_skill_snapshot") return snapshot;
     if (cmd === "refresh_listen_skills") throw new Error("offline");
     throw new Error(cmd);
@@ -90,6 +97,16 @@ test("the picker copies the installed command and links to the plaza", async () 
     expect(host.textContent).toContain(en.listen.skills.promptCopied);
     await act(async () => find(en.listen.skills.others)!.click());
     expect(jumps).toBe(1);
+    await act(async () => find("Use a skill")!.click());
+    await navigator.clipboard.writeText("");
+    skill.mcp.push("get_live_transcript");
+    await act(async () => readSkillSnapshot());
+    await act(async () => find("Use a skill")!.click());
+    await act(async () => find("Meeting recap")!.click());
+    expect(host.textContent).toContain("Configure Codex");
+    await act(async () => find("Configure Codex")!.click());
+    await act(async () => find("Copy skill command")!.click());
+    expect(await navigator.clipboard.readText()).toBe(copied);
   } finally {
     await act(async () => root.unmount());
     host.remove();

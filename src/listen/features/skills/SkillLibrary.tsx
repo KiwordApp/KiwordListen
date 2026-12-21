@@ -1,6 +1,7 @@
 import {
   ArrowLeft,
   Check,
+  ChevronDown,
   ChevronRight,
   RefreshCw,
   Search,
@@ -16,7 +17,7 @@ import { cn } from "../../ui/utils/cn";
 import { McpSettingsModule } from "../mcp-settings/McpSettingsModule";
 
 import type { McpStatusSnapshot, Skill, SkillRecord } from "@/bindings";
-import { claudeCodeMcpLabel } from "./mcpStatus";
+import { mcpLabel } from "./mcpStatus";
 import { OfficialPrompt } from "./SkillPrompts";
 type Agent = "codex" | "claude" | "claude-code";
 import {
@@ -30,7 +31,6 @@ type UpdateReport = {
   failed: { id: string; message: string }[];
 };
 type ResetReport = { backups: string[] };
-type McpLabel = ReturnType<typeof claudeCodeMcpLabel>;
 // Trail mark for filter options whose group contains an available update.
 const UPDATE_MARKER = " ●";
 
@@ -51,9 +51,9 @@ export function SkillLibrary() {
   const [resetReport, setResetReport] = useState<ResetReport>();
   const [updateReport, setUpdateReport] = useState<UpdateReport>();
   const viewRevision = useRef(0);
-  const [ccMcp, setCcMcp] = useState<McpLabel>();
+  const [mcp, setMcp] = useState<McpStatusSnapshot | null>();
   const [probeRevision, setProbeRevision] = useState(0);
-  const probe = useRef<{ revision: number; result: Promise<McpLabel> }>();
+  const probe = useRef<{ revision: number; result: Promise<McpStatusSnapshot | null> }>();
   const [settings, setSettings] = useState(false);
   const [filter, setFilter] = useState("");
   const [editing, setEditing] = useState(false);
@@ -153,34 +153,47 @@ export function SkillLibrary() {
       (a === "codex" || a === "claude" || a === "claude-code") &&
       !!available(a),
   );
-  const previewAgent = previewAgents.includes("codex")
-    ? "codex"
-    : previewAgents[0];
+  const previewAgent =
+    target && previewAgents.includes(target)
+      ? target
+      : (previewAgents.find((a) => a === "codex") ?? previewAgents[0]);
+  const clientName = (a: Agent) =>
+    a === "claude"
+      ? label("clientClaudeDesktop")
+      : label(a === "codex" ? "clientCodex" : "clientClaudeCode");
   const previewAgentInstalled =
     !!preview && !!previewAgent && clientInstalled(preview, previewAgent);
-  const previewUpdate = !!preview && !!data?.updates.includes(preview);
+  const previewReg = data?.registrations?.[preview];
+  const previewUpdate =
+    previewAgent === "codex"
+      ? previewReg?.codexUpdate
+      : previewReg?.claudeCodeUpdate;
+  const previewReset =
+    previewAgent === "codex"
+      ? previewReg?.codexResettable
+      : previewReg?.claudeCodeResettable;
   const needsProbe =
-    agent === "claude-code" && !!current?.mcp.length && !settings;
+    !!agent && !!current?.mcp.length && !settings;
+  const mcpClient = agent === "claude" ? "claudeDesktop" : agent === "claude-code" ? "claudeCode" : "codex";
   useEffect(() => {
-    if (!needsProbe || ccMcp !== undefined) return;
+    if (!needsProbe || mcp !== undefined) return;
     if (probe.current?.revision !== probeRevision) {
       // An explicit recheck waits for any earlier request to finish.
       const result = Promise.resolve(probe.current?.result)
         .then(() => invoke<McpStatusSnapshot>("get_mcp_status"))
-        .then((s) => claudeCodeMcpLabel(s.claudeCode, s.claudeDesktop))
-        .catch(() => "unknown" as const);
+        .catch(() => null);
       probe.current = { revision: probeRevision, result };
     }
     let active = true;
     void probe.current.result.then((value) => {
-      if (active) setCcMcp(value);
+      if (active) setMcp(value);
     });
     return () => {
       active = false;
     };
-  }, [needsProbe, ccMcp, probeRevision]);
+  }, [needsProbe, mcp, probeRevision]);
   function recheckMcp() {
-    setCcMcp(undefined);
+    setMcp(undefined);
     setProbeRevision((revision) => revision + 1);
   }
   const custom = customSkills.find((s) => s.id === selected);
@@ -211,13 +224,13 @@ export function SkillLibrary() {
     !custom &&
     ((agent === "codex" && reg?.codexResettable) ||
       (agent === "claude-code" && reg?.claudeCodeResettable));
-  function select(id: string) {
+  function select(id: string, chosenTarget?: Agent) {
     viewRevision.current++;
     setResetting(false);
     setResetReport(undefined);
     setUpdateReport(undefined);
     setSelected(id);
-    setTarget(undefined);
+    setTarget(chosenTarget);
     setRemoving(false);
     setError("");
   }
@@ -342,11 +355,7 @@ export function SkillLibrary() {
             recheckMcp();
             void load().catch((e) => setError(String(e)));
           })}
-          {agent === "codex" ? (
-            <p>{label("codexMcp")}</p>
-          ) : (
-            <McpSettingsModule />
-          )}
+          <McpSettingsModule initialClient={mcpClient} invocation={agent && agent !== "claude" && clientInstalled(selected, agent) ? `${agent === "codex" ? "$" : "/"}${selected}` : undefined} />
         </>
       ) : editing ? (
         <div className="skill-detail space-y-4">
@@ -492,9 +501,7 @@ export function SkillLibrary() {
           {current.mcp.length > 0 && (
             <p>
               {label(
-                agent === "claude-code"
-                  ? (ccMcp ?? "unknown")
-                  : (data?.mcp[agent ?? "codex"] ?? "unknown"),
+                mcpLabel(mcp?.[mcpClient]),
               )}{" "}
               {label("mcp")} {btn("settings", () => setSettings(true))}
             </p>
@@ -741,7 +748,10 @@ export function SkillLibrary() {
                     .map((s) => (
                       <button
                         key={s.id}
-                        onClick={() => setPreview(s.id)}
+                        onClick={() => {
+                          setTarget(undefined);
+                          setPreview(s.id);
+                        }}
                         className="skill-row"
                       >
                         <div className="skill-row-copy">
@@ -772,7 +782,7 @@ export function SkillLibrary() {
                               )}
                               title={label(
                                 clientInstalled(s.id, a)
-                                  ? "installed"
+                                  ? (a === "claude" ? "exported" : "installed")
                                   : "notInstalled",
                               )}
                             >
@@ -824,7 +834,7 @@ export function SkillLibrary() {
                   )}
                   title={label(
                     clientInstalled(previewSkill.id, a)
-                      ? "installed"
+                      ? (a === "claude" ? "exported" : "installed")
                       : "notInstalled",
                   )}
                 >
@@ -840,39 +850,70 @@ export function SkillLibrary() {
             {btn(
               "details",
               () => {
-                select(preview);
+                select(preview, target);
                 setPreview("");
               },
               false,
               "outline",
             )}
             {previewAgent && (
-              <KiwordButton
-                disabled={
-                  previewAgent !== "claude" &&
-                  previewAgentInstalled &&
-                  !previewUpdate
-                }
-                onClick={() =>
-                  void previewAction(
-                    previewAgent === "codex"
-                      ? "install"
-                      : previewAgent === "claude-code"
-                        ? "install-claude-code"
-                        : "export",
-                  )
-                }
-              >
-                {label(
-                  previewAgent === "claude"
-                    ? "export"
-                    : previewAgentInstalled
-                      ? previewUpdate
-                        ? "update"
-                        : "installed"
-                      : "install",
+              <div className="inline-flex items-stretch">
+                <KiwordButton
+                  className={
+                    previewAgents.length > 1 ? "rounded-e-none" : undefined
+                  }
+                  disabled={
+                    !!busy ||
+                    (previewAgent !== "claude" &&
+                      (previewReset ||
+                        (previewAgentInstalled && !previewUpdate)))
+                  }
+                  onClick={() =>
+                    void previewAction(
+                      previewAgent === "codex"
+                        ? "install"
+                        : previewAgent === "claude-code"
+                          ? "install-claude-code"
+                          : "export",
+                    )
+                  }
+                >
+                  {t(
+                    `listen.skills.${
+                      previewAgent === "claude"
+                        ? "exportFor"
+                        : previewAgentInstalled
+                          ? previewUpdate
+                            ? "updateFor"
+                            : "installedFor"
+                          : "installFor"
+                    }`,
+                    { agent: clientName(previewAgent) },
+                  )}
+                </KiwordButton>
+                {previewAgents.length > 1 && (
+                  <label className="relative inline-flex w-9 items-center justify-center rounded-e-kw-lg border-s border-kw-white/30 bg-kw-primary-500 text-kw-white hover:bg-kw-primary-600 focus-within:ring-2 focus-within:ring-inset focus-within:ring-kw-white">
+                    <ChevronDown size={16} aria-hidden="true" />
+                    <select
+                      className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                      aria-label={label("chooseAgent")}
+                      disabled={!!busy}
+                      value={previewAgent}
+                      onChange={(event) =>
+                        setTarget(
+                          previewAgents.find((a) => a === event.target.value),
+                        )
+                      }
+                    >
+                      {previewAgents.map((a) => (
+                        <option key={a} value={a}>
+                          {clientName(a)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                 )}
-              </KiwordButton>
+              </div>
             )}
           </div>
         </Modal>

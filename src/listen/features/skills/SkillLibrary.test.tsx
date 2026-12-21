@@ -78,6 +78,8 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
     finishCheck = resolve;
   });
   mockIPC(async (cmd, args) => {
+    if (cmd === "get_mcp_status")
+      return { codex: "installed", claudeCode: "not-installed", claudeDesktop: "unavailable" };
     if (cmd === "read_listen_skill_prompt")
       return "---\nname: recap\n---\nSummarize decisions.";
     if (cmd === "listen_skill_snapshot")
@@ -100,9 +102,6 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
     }
     throw new Error(cmd);
   });
-  mock.module("../mcp-settings/McpSettingsModule", () => ({
-    McpSettingsModule: () => null,
-  }));
   const { SkillLibrary } = await import("./SkillLibrary");
   const host = document.createElement("div");
   document.body.append(host);
@@ -117,6 +116,9 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
     await act(async () => button!.click());
   };
   try {
+    // Another screen may already have warmed the session-wide catalog store.
+    await readSkillSnapshot();
+    void checkSkillCatalog();
     await act(async () => root.render(createElement(SkillLibrary)));
     expect(host.textContent).toContain("Meeting recap");
     expect(host.textContent).not.toContain("Working…");
@@ -158,7 +160,6 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
       root.render(createElement(SkillLibrary, { key: "empty" })),
     );
     expect(checks).toBe(1);
-    const { readSkillSnapshot } = await import("./skillCatalogStore");
     await act(async () => readSkillSnapshot());
     await click("Refresh");
     expect(checks).toBe(2);
@@ -275,9 +276,6 @@ async function withSkillsPage(
     mockIPC(async (cmd, args) =>
       cmd === "listen_skill_snapshot" ? snapshot : onCommand(cmd, args),
     );
-    mock.module("../mcp-settings/McpSettingsModule", () => ({
-      McpSettingsModule: () => null,
-    }));
     const { SkillLibrary } = await import("./SkillLibrary");
     await act(async () =>
       root.render(
@@ -317,6 +315,32 @@ async function openSkill(host: Element, name = "Skill A") {
   // The row opens a preview card; the full detail view is one step further.
   await clickButton(host, "Details");
 }
+
+test("preview actions apply only to the chosen agent", async () => {
+  const { snapshot, skill, registration } = skillFixture();
+  skill.agents.push("claude");
+  snapshot.clients.codex_cli = snapshot.clients.claude_desktop = true;
+  registration.codexIntact = registration.claudeCodeIntact = true;
+  registration.claudeCodeUpdate = true;
+  snapshot.updates.push("a");
+  const manage = mock((_cmd: string, _args: unknown) => undefined);
+  await withSkillsPage(snapshot, async (host) => {
+    await act(async () => host.querySelector<HTMLButtonElement>(".skill-row")!.click());
+    expect(buttonIn(host, "Installed for Codex")?.disabled).toBe(true);
+    const picker = host.querySelector<HTMLSelectElement>("[role=dialog] select")!;
+    for (const [agent, text, action] of [
+      ["claude-code", "Update for Claude Code", "install-claude-code"],
+      ["claude", "Export ZIP for Claude Desktop", "export"],
+    ]) {
+      await act(async () => {
+        picker.value = agent;
+        picker.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await clickButton(host, text);
+      expect(manage).toHaveBeenCalledWith("manage_listen_skill", { id: "a", action });
+    }
+  }, manage);
+});
 
 test("Claude Code installation is available when no clients are detected", async () => {
   const { snapshot } = skillFixture();
@@ -515,7 +539,7 @@ test("Claude Code MCP status is reused across skills and rechecked on demand and
   const probe = mock(async (cmd: string) => {
     expect(cmd).toBe("get_mcp_status");
     await pending;
-    return { claudeCode: "not-installed", claudeDesktop: "unavailable" };
+    return { codex: "installed", claudeCode: "not-installed", claudeDesktop: "unavailable" };
   });
   await withSkillsPage(
     snapshot,
@@ -533,7 +557,7 @@ test("Claude Code MCP status is reused across skills and rechecked on demand and
       await clickButton(host, "MCP settings");
       expect(host.textContent).not.toContain("Open Codex MCP settings");
       await clickButton(host, "Back");
-      expect(probe).toHaveBeenCalledTimes(3);
+      expect(probe).toHaveBeenCalledTimes(4);
       expect(host.textContent).toContain("MCP is not configured.");
     },
     probe,

@@ -163,6 +163,7 @@ fn write_claude_config(config_path: &Path, config: &Value) -> Result<(), ClaudeC
 #[specta::specta]
 pub fn connect_listen_claude_desktop(
     app: AppHandle,
+    replace: Option<bool>,
 ) -> Result<ClaudeConnectResult, ClaudeConnectError> {
     // Verify the sibling MCP server binary BEFORE touching Claude's config:
     // an incomplete install must fail without any side effect (FR-16).
@@ -185,7 +186,10 @@ pub fn connect_listen_claude_desktop(
     // object; an unparseable existing file must fail loudly.
     let mut config = match std::fs::read_to_string(&config_path) {
         Ok(text) => parse_claude_config(&config_display, &text)?,
-        Err(_) => serde_json::json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(ClaudeConnectError::InvalidConfig {
+            config_path: config_display, message: e.to_string(),
+        }),
     };
 
     let entry = serde_json::json!({
@@ -209,6 +213,9 @@ pub fn connect_listen_claude_desktop(
         };
         // Keyed insert overwrites our own previous entry; every unrelated
         // entry the user may have is preserved as-is.
+        if servers_obj.contains_key(SERVER_KEY) && replace != Some(true) {
+            return Err(ClaudeConnectError::Unexpected { message: "Registration changed; check again before replacing it.".into() });
+        }
         servers_obj.insert(SERVER_KEY.to_string(), entry);
 
         std::fs::create_dir_all(config_path.parent().expect("config path has a parent"))
@@ -479,11 +486,11 @@ fn manual_remove_command() -> String {
 
 /// Locates the Claude Code CLI on PATH, probing the native executable before
 /// the npm shim (the same names the `Clients` detection uses).
-fn resolve_claude_cli() -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
-        &["claude.exe", "claude.cmd"]
+fn resolve_cli(name: &str) -> Option<PathBuf> {
+    let names = if cfg!(windows) {
+        vec![format!("{name}.exe"), format!("{name}.cmd")]
     } else {
-        &["claude"]
+        vec![name.to_owned()]
     };
     std::env::split_paths(std::env::var_os("PATH").as_ref()?).find_map(|dir| {
         names
@@ -496,10 +503,14 @@ fn resolve_claude_cli() -> Option<PathBuf> {
 /// The real CLI executor: resolves `claude` on PATH and captures its output
 /// without flashing a console window.
 fn real_cli_runner(args: &[&str]) -> std::io::Result<CliRun> {
-    let Some(cli) = resolve_claude_cli() else {
+    run_client_cli("claude", args)
+}
+
+fn run_client_cli(name: &str, args: &[&str]) -> std::io::Result<CliRun> {
+    let Some(cli) = resolve_cli(name) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "claude CLI not found on PATH",
+            format!("{name} CLI not found on PATH"),
         ));
     };
     let mut cmd = std::process::Command::new(&cli);
@@ -667,12 +678,16 @@ fn connect_claude_code_with(
     runner: CliRunner,
     exe: &str,
     db: &str,
+    replace: bool,
 ) -> Result<ClaudeCodeConnectResult, ClaudeCodeError> {
     let manual_command = manual_add_command(exe, db);
     match probe_existing_entry(runner, exe, db, &manual_command)? {
         ExistingEntry::Identical => {}
         ExistingEntry::Missing => add_claude_code_entry(runner, exe, db, &manual_command)?,
         ExistingEntry::Diverged => {
+            if !replace {
+                return Err(ClaudeCodeError::Unexpected { message: "Registration changed; check again before replacing it.".into() });
+            }
             remove_claude_code_entry(runner, &manual_command)?;
             add_claude_code_entry(runner, exe, db, &manual_command)?;
         }
@@ -691,6 +706,7 @@ fn connect_claude_code_with(
 #[specta::specta]
 pub fn connect_listen_claude_code(
     app: AppHandle,
+    replace: Option<bool>,
 ) -> Result<ClaudeCodeConnectResult, ClaudeCodeError> {
     // Validate the sibling MCP server binary BEFORE spawning the CLI.
     let exe_path = verified_server_exe_path().map_err(|e| match e {
@@ -712,6 +728,7 @@ pub fn connect_listen_claude_code(
         &real_cli_runner,
         &exe_path.display().to_string(),
         &db_path.display().to_string(),
+        replace == Some(true),
     )
 }
 
@@ -772,6 +789,7 @@ pub enum McpClientStatus {
 #[derive(Debug, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStatusSnapshot {
+    pub codex: McpClientStatus,
     pub claude_desktop: McpClientStatus,
     pub claude_code: McpClientStatus,
 }
@@ -836,18 +854,96 @@ fn claude_code_status_with(runner: CliRunner, exe: &str, db: &str) -> McpClientS
     }
 }
 
+fn codex_entry_status(entry: &Value, exe: &str, db: &str) -> McpClientStatus {
+    let transport = &entry["transport"];
+    if entry["enabled"] == true
+        && transport["type"] == "stdio"
+        && transport["command"] == exe
+        && transport["args"] == serde_json::json!(["--db", db])
+    {
+        McpClientStatus::Installed
+    } else {
+        McpClientStatus::Diverged
+    }
+}
+
+fn codex_probe(exe: &str, db: &str) -> Result<McpClientStatus, String> {
+    let run = run_client_cli("codex", &["mcp", "get", SERVER_KEY, "--json"])
+        .map_err(|e| e.to_string())?;
+    if run.exit_code != 0 {
+        if run.text().contains("No MCP server named 'kiword-listen' found") {
+            return Ok(McpClientStatus::NotInstalled);
+        }
+        return Err(run.text());
+    }
+    let entry = serde_json::from_str(&run.stdout).map_err(|e| e.to_string())?;
+    Ok(codex_entry_status(&entry, exe, db))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn connect_listen_codex(app: AppHandle, replace: bool) -> Result<(), ClaudeCodeError> {
+    let unexpected = |message| ClaudeCodeError::Unexpected { message };
+    let (exe, db) = expected_server_paths(&app).map_err(|e| unexpected(format!("{e:?}")))?;
+    if !exe.is_file() {
+        return Err(ClaudeCodeError::MissingServerExecutable { exe_path: exe.display().to_string() });
+    }
+    let (exe, db) = (exe.display().to_string(), db.display().to_string());
+    if resolve_cli("codex").is_none() {
+        return Err(ClaudeCodeError::CliUnavailable {
+            manual_command: format!("codex mcp add {SERVER_KEY} -- \"{exe}\" --db \"{db}\""),
+        });
+    }
+    match codex_probe(&exe, &db).map_err(unexpected)? {
+        McpClientStatus::Installed => return Ok(()),
+        McpClientStatus::NotInstalled => {}
+        McpClientStatus::Diverged if replace => {}
+        _ => return Err(unexpected("Registration changed; check again before replacing it.".into())),
+    }
+    let run = run_client_cli("codex", &["mcp", "add", SERVER_KEY, "--", &exe, "--db", &db])
+        .map_err(|e| unexpected(e.to_string()))?;
+    if run.exit_code != 0 {
+        return Err(unexpected(run.text()));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn disconnect_listen_codex() -> Result<(), String> {
+    let run = run_client_cli("codex", &["mcp", "remove", SERVER_KEY]).map_err(|e| e.to_string())?;
+    if run.exit_code == 0 { Ok(()) } else { Err(run.text()) }
+}
+
+#[cfg(test)]
+#[test]
+fn codex_checks_transport_arguments_and_enabled_state() {
+    let exe = r"C:\Program Files\Kiword\server.exe";
+    let db = r"C:\My data\listen.db";
+    let mut entry = serde_json::json!({
+        "enabled": true, "transport": {"type":"stdio", "command":exe, "args":["--db", db]}
+    });
+    assert_eq!(codex_entry_status(&entry, exe, db), McpClientStatus::Installed);
+    assert_eq!(codex_entry_status(&entry, exe, "other.db"), McpClientStatus::Diverged);
+    entry["enabled"] = false.into();
+    assert_eq!(codex_entry_status(&entry, exe, db), McpClientStatus::Diverged);
+}
+
 /// Per-client MCP connection status snapshot for the settings UI (design D3,
 /// FR-16): each supported client reports whether the kiword-listen entry is
 /// registered, so the UI can render the correct action (connect vs
 /// disconnect).
 #[tauri::command]
 #[specta::specta]
-pub fn get_mcp_status(app: AppHandle) -> Result<McpStatusSnapshot, ClaudeConnectError> {
+pub async fn get_mcp_status(app: AppHandle) -> Result<McpStatusSnapshot, ClaudeConnectError> {
     let (exe, db) = expected_server_paths(&app)?;
     let (exe, db) = (exe.display().to_string(), db.display().to_string());
     let config_path = claude_desktop_config_path(&app)?;
+    let desktop_present = app.path().home_dir().ok()
+        .is_some_and(|home| listen_skill_management::clients::detect(&home).claude_desktop);
     Ok(McpStatusSnapshot {
-        claude_desktop: claude_desktop_status_at(&config_path, &exe, &db),
+        codex: codex_probe(&exe, &db).unwrap_or(McpClientStatus::Unavailable),
+        claude_desktop: if desktop_present { claude_desktop_status_at(&config_path, &exe, &db) } else { McpClientStatus::Unavailable },
         claude_code: claude_code_status_with(&real_cli_runner, &exe, &db),
     })
 }
@@ -908,7 +1004,7 @@ mod claude_code_tests {
                 },
             ],
         };
-        let result = connect_claude_code_with(&|args: &[&str]| runner.respond(args), EXE, DB)
+        let result = connect_claude_code_with(&|args: &[&str]| runner.respond(args), EXE, DB, false)
             .expect("connect must succeed");
         assert_eq!(result.scope, "user");
         assert_eq!(result.server_exe_path, EXE);
@@ -949,7 +1045,7 @@ mod claude_code_tests {
                 },
             ],
         };
-        connect_claude_code_with(&|args: &[&str]| runner.respond(args), EXE, DB)
+        connect_claude_code_with(&|args: &[&str]| runner.respond(args), EXE, DB, false)
             .expect("idempotent reconnect must succeed");
         assert_eq!(runner.recorded(), vec![argv(&["mcp", "get", SERVER_KEY])]);
     }
@@ -983,7 +1079,7 @@ mod claude_code_tests {
                 },
             ],
         };
-        connect_claude_code_with(&|args: &[&str]| runner.respond(args), EXE, DB)
+        connect_claude_code_with(&|args: &[&str]| runner.respond(args), EXE, DB, true)
             .expect("diverged replacement must succeed");
         assert_eq!(
             runner.recorded(),
@@ -1026,7 +1122,7 @@ mod claude_code_tests {
                 "claude CLI not found on PATH",
             ))
         };
-        match connect_claude_code_with(&runner, EXE, DB) {
+        match connect_claude_code_with(&runner, EXE, DB, false) {
             Err(ClaudeCodeError::CliUnavailable { manual_command }) => assert_eq!(
                 manual_command,
                 format!("claude mcp add --scope user {SERVER_KEY} -- \"{EXE}\" --db \"{DB}\"")
@@ -1048,7 +1144,7 @@ mod claude_code_tests {
                 },
             ],
         };
-        match connect_claude_code_with(&|args: &[&str]| runner.respond(args), EXE, DB) {
+        match connect_claude_code_with(&|args: &[&str]| runner.respond(args), EXE, DB, false) {
             Err(ClaudeCodeError::CliFailed { operation, message }) => {
                 assert_eq!(operation, "mcp get");
                 assert_eq!(message, "config file corrupted");

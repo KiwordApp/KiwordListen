@@ -13,3 +13,8 @@
 ## 3. End-to-end verification
 
 - [ ] 3.1 Validate all seven workflows with a real Listen database and supported agent clients, including installation or export and modified-file protection; record observed results.
+
+## 4. Per-agent MCP setup
+
+- [x] 4.1 Detect Codex, Claude Code and Claude Desktop registrations independently; protect diverged entries during batch configuration.
+- [x] 4.2 Share the target selector and configuration actions across settings and skill entry points, preserving the chosen invocation.

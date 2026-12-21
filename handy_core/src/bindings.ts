@@ -1496,9 +1496,9 @@ async openListenSkillAgent(agent: string) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async connectListenClaudeDesktop() : Promise<Result<ClaudeConnectResult, ClaudeConnectError>> {
+async connectListenClaudeDesktop(replace: boolean | null) : Promise<Result<ClaudeConnectResult, ClaudeConnectError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("connect_listen_claude_desktop") };
+    return { status: "ok", data: await TAURI_INVOKE("connect_listen_claude_desktop", { replace }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1535,9 +1535,9 @@ async restartListenClaudeDesktop() : Promise<Result<ClaudeRestartResult, ClaudeR
  * at user scope via `claude mcp add` so the standalone server binary is
  * launched by Claude Code on demand over stdio.
  */
-async connectListenClaudeCode() : Promise<Result<ClaudeCodeConnectResult, ClaudeCodeError>> {
+async connectListenClaudeCode(replace: boolean | null) : Promise<Result<ClaudeCodeConnectResult, ClaudeCodeError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("connect_listen_claude_code") };
+    return { status: "ok", data: await TAURI_INVOKE("connect_listen_claude_code", { replace }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1551,6 +1551,22 @@ async connectListenClaudeCode() : Promise<Result<ClaudeCodeConnectResult, Claude
 async disconnectListenClaudeCode() : Promise<Result<ClaudeCodeDisconnectResult, ClaudeCodeError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("disconnect_listen_claude_code") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async connectListenCodex(replace: boolean) : Promise<Result<null, ClaudeCodeError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("connect_listen_codex", { replace }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async disconnectListenCodex() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("disconnect_listen_codex") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2282,7 +2298,7 @@ export type McpClientStatus =
 /**
  * Per-client status snapshot consumed by the settings UI (design D3).
  */
-export type McpStatusSnapshot = { claudeDesktop: McpClientStatus; claudeCode: McpClientStatus }
+export type McpStatusSnapshot = { codex: McpClientStatus; claudeDesktop: McpClientStatus; claudeCode: McpClientStatus }
 /**
  * Detail payload for one meeting: metadata plus its segments on the
  * capture timeline (P1), sorted by `start_ms` so both tracks interleave

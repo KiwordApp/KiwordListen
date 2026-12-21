@@ -887,6 +887,8 @@ pub fn run(cli_args: CliArgs) {
             listen::claude_connect::restart_listen_claude_desktop,
             listen::claude_connect::connect_listen_claude_code,
             listen::claude_connect::disconnect_listen_claude_code,
+            listen::claude_connect::connect_listen_codex,
+            listen::claude_connect::disconnect_listen_codex,
             listen::claude_connect::get_mcp_status,
             listen::commands::list_listen_capture_processes,
             listen::commands::start_listen_session,
@@ -933,6 +935,11 @@ pub fn run(cli_args: CliArgs) {
             "../src/bindings.ts",
         )
         .expect("Failed to export typescript bindings");
+
+    #[cfg(debug_assertions)]
+    if cli_args.export_bindings {
+        return;
+    }
 
     let invoke_handler = specta_builder.invoke_handler();
 
