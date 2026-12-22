@@ -653,6 +653,19 @@ impl StorageManager {
         Ok(())
     }
 
+    /// Rename one meeting (task 2.1). The caller owns normalization; the row
+    /// must exist, so renaming an unknown id is an error instead of a silent
+    /// no-op (matching `complete_meeting`).
+    pub fn set_meeting_title(&self, meeting_id: i64, title: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE meetings SET title = ?2 WHERE id = ?1",
+            rusqlite::params![meeting_id, title],
+        )?;
+        anyhow::ensure!(updated == 1, "meeting {meeting_id} not found");
+        Ok(())
+    }
+
     /// All finished sessions, newest first (FR-11 list view).
     pub fn list_meetings(&self) -> Result<Vec<MeetingSummary>> {
         let conn = self.lock_conn();
@@ -880,31 +893,53 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Full-text search over segment text, returned as meeting summaries
-    /// (FR-11). Each whitespace-separated term is double-quoted so user
-    /// input can never inject FTS5 syntax; terms combine with AND.
+    /// Search the transcript and the meeting titles, returned as meeting
+    /// summaries (FR-11, task 2.1). Each whitespace-separated term is
+    /// double-quoted for FTS5 so user input can never inject its syntax; a
+    /// meeting is returned when every term appears in its transcript text
+    /// *or* in its title (case-insensitive), so zero-segment meetings stay
+    /// findable by name.
     pub fn search_meetings(&self, query: &str) -> Result<Vec<MeetingSummary>> {
-        let match_expr = query
-            .split_whitespace()
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let match_expr = terms
+            .iter()
             .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" ");
-        if match_expr.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+
+        // One literal `%term%` pattern per term, ANDed: the title must hold
+        // every term. Indices are explicit so the FTS parameter can follow.
+        let title_conditions = (1..=terms.len())
+            .map(|i| format!("LOWER(m.title) LIKE ?{i} ESCAPE '\\'"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let match_index = terms.len() + 1;
+        let sql = format!(
             "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
+                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
+             FROM meetings m
+             WHERE {title_conditions}
+             UNION
+             SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
                     (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
              FROM segments_fts f
              JOIN segments seg ON seg.id = f.rowid
              JOIN meetings m ON m.id = seg.meeting_id
-             WHERE segments_fts MATCH ?1
+             WHERE segments_fts MATCH ?{match_index}
              GROUP BY m.id
-             ORDER BY m.started_at DESC",
-        )?;
+             ORDER BY started_at DESC"
+        );
+
+        let patterns: Vec<String> = terms.iter().map(|term| like_pattern(term)).collect();
+        let params = patterns.iter().chain(std::iter::once(&match_expr));
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(&sql)?;
         let meetings = stmt
-            .query_map([match_expr], row_to_summary)?
+            .query_map(rusqlite::params_from_iter(params), row_to_summary)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(meetings)
     }
@@ -1359,6 +1394,23 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSummary> {
         ended_at: row.get(4)?,
         segment_count: row.get(5)?,
     })
+}
+
+/// Build the `%term%` pattern `search_meetings` feeds to `LIKE ... ESCAPE '\'`:
+/// the wildcards `\`, `%` and `_` are escaped so a term only ever matches its
+/// literal characters. The term is ASCII-lowercased to line up with
+/// `LOWER(m.title)`, which SQLite also folds for ASCII only.
+fn like_pattern(term: &str) -> String {
+    let mut pattern = String::with_capacity(term.len() + 2);
+    pattern.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch.to_ascii_lowercase());
+    }
+    pattern.push('%');
+    pattern
 }
 
 /// Parse the `enhanced_summary` JSON column into its typed form; `None`/empty
@@ -2116,6 +2168,84 @@ mod tests {
             mgr.search_meetings("budget").unwrap().is_empty(),
             "FTS index must be cleaned on delete (NFR-4)"
         );
+    }
+
+    /// Renaming persists the caller's title and refuses an unknown id instead
+    /// of silently doing nothing (task 2.1).
+    #[test]
+    fn set_meeting_title_updates_and_rejects_unknown_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr
+            .save_meeting("meeting", "2026-01-01 09:00", 0, 1, &[])
+            .unwrap();
+
+        mgr.set_meeting_title(id, "Sprint planning").unwrap();
+        assert_eq!(mgr.list_meetings().unwrap()[0].title, "Sprint planning");
+
+        assert!(mgr.set_meeting_title(999, "x").is_err());
+    }
+
+    /// Titles are searchable alongside transcript text, so a meeting with no
+    /// segments is still findable by name, and a rename moves the hit.
+    #[test]
+    fn search_matches_titles_including_zero_segment_meetings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let named = mgr
+            .save_meeting("meeting", "Quarterly Budget Review", 1000, 2000, &[])
+            .unwrap();
+        let other = mgr
+            .save_meeting("meeting", "1:1 with Dana", 3000, 4000, &[segment("roadmap notes", 0)])
+            .unwrap();
+
+        let ids = |rows: Vec<MeetingSummary>| -> Vec<i64> {
+            rows.into_iter().map(|m| m.id).collect()
+        };
+
+        // Case-insensitive title hit on a zero-segment meeting.
+        assert_eq!(ids(mgr.search_meetings("budget").unwrap()), vec![named]);
+        // Multi-term AND across the title.
+        assert_eq!(ids(mgr.search_meetings("quarterly review").unwrap()), vec![named]);
+        // Every term must appear somewhere: an absent term matches nothing.
+        assert!(mgr.search_meetings("quarterly roadmap").unwrap().is_empty());
+        // Transcript text still matches through FTS.
+        assert_eq!(ids(mgr.search_meetings("roadmap").unwrap()), vec![other]);
+
+        // A rename makes the new title searchable and drops the old one.
+        mgr.set_meeting_title(named, "Team offsite").unwrap();
+        assert_eq!(ids(mgr.search_meetings("offsite").unwrap()), vec![named]);
+        assert!(mgr.search_meetings("budget").unwrap().is_empty());
+    }
+
+    /// `%` and `_` in a query are literal characters, never LIKE wildcards.
+    #[test]
+    fn search_treats_like_wildcards_as_literals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let percent = mgr
+            .save_meeting("meeting", "100% done", 1000, 2000, &[])
+            .unwrap();
+        let plain = mgr
+            .save_meeting("meeting", "100 done", 3000, 4000, &[])
+            .unwrap();
+        let underscore = mgr
+            .save_meeting("meeting", "snake_case", 5000, 6000, &[])
+            .unwrap();
+        let spaces = mgr
+            .save_meeting("meeting", "snake case", 7000, 8000, &[])
+            .unwrap();
+
+        let only = |query: &str| -> i64 {
+            let rows = mgr.search_meetings(query).unwrap();
+            assert_eq!(rows.len(), 1, "{query:?} should match exactly one title");
+            rows[0].id
+        };
+
+        assert_eq!(only("100%"), percent);
+        assert_eq!(only("snake_case"), underscore);
+        assert_ne!(only("100%"), plain);
+        assert_ne!(only("snake_case"), spaces);
     }
 
     /// Active-row lifecycle (tasks 1.1/2.4): create leaves the row open,

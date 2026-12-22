@@ -1285,6 +1285,22 @@
       "deleteConfirmAction": "Delete",
       "cancel": "Cancel",
       "back": "Back",
+      "renameTitle": "Rename session",
+      "renamePlaceholder": "Session title",
+      "renameSave": "Save title",
+      "renameEmpty": "A session title can't be empty.",
+      "calendar": {
+        "open": "Calendar",
+        "previousMonth": "Previous month",
+        "nextMonth": "Next month",
+        "clear": "Clear date",
+        "emptyDay": "No sessions on this day.",
+        "hasSessions": "has sessions",
+        "today": "Today"
+      },
+      "group": {
+        "showDay": "Show sessions from {{date}}"
+      },
       "noSegments": "No transcript in this session.",
       "export": "Export",
       "exportMarkdown": "Export as Markdown",

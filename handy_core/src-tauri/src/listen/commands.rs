@@ -271,6 +271,35 @@ pub fn set_listen_segment_highlight(
         .map_err(|e| e.to_string())
 }
 
+/// Rename a meeting from the History detail header (FR-11). Sanitized at the
+/// trust boundary: control characters and line breaks become single spaces
+/// and the result is trimmed, so a pasted title can never smuggle layout or
+/// logging noise into the database. An all-whitespace title is rejected.
+#[tauri::command]
+#[specta::specta]
+pub fn rename_listen_meeting(
+    storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64,
+    title: String,
+) -> Result<(), String> {
+    let title =
+        normalize_meeting_title(&title).ok_or_else(|| "meeting title cannot be empty".to_string())?;
+    storage
+        .set_meeting_title(meeting_id, &title)
+        .map_err(|e| e.to_string())
+}
+
+/// Collapse control characters (including line breaks and tabs) to spaces and
+/// trim; `None` when nothing but whitespace is left.
+fn normalize_meeting_title(raw: &str) -> Option<String> {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = collapsed.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Set or clear the user scratchpad of a meeting (FR-5): `None` clears it.
 /// Unknown meeting ids surface as an explicit error string.
 #[tauri::command]
@@ -564,6 +593,14 @@ pub fn change_auto_detect_meetings_setting(app: AppHandle, enabled: bool) -> Res
     settings.auto_detect_meetings = enabled;
     crate::settings::write_settings(&app, settings);
 
+    // Turning detection off drops the monitor's stale entries so a
+    // long-lived conference process (e.g. Teams) cannot carry a previous
+    // meeting's subject into a later manual start.
+    #[cfg(windows)]
+    if !enabled {
+        crate::adapters::meeting_detection::win_monitor::clear(&app);
+    }
+
     // Notify the frontend (settingsStore refreshes on this event).
     let _ = app.emit(
         "settings-changed",
@@ -741,4 +778,31 @@ pub fn set_listen_mic_gate(
     gated: bool,
 ) -> Result<(), String> {
     manager.set_mic_gate(&app, gated).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_meeting_title;
+
+    #[test]
+    fn meeting_title_keeps_printable_text_and_trims_edges() {
+        assert_eq!(
+            normalize_meeting_title("  Sprint planning  ").as_deref(),
+            Some("Sprint planning")
+        );
+    }
+
+    #[test]
+    fn meeting_title_flattens_control_characters_to_spaces() {
+        assert_eq!(
+            normalize_meeting_title("line one\nline two\ttabbed\r\n").as_deref(),
+            Some("line one line two tabbed")
+        );
+    }
+
+    #[test]
+    fn empty_or_whitespace_meeting_title_is_rejected() {
+        assert_eq!(normalize_meeting_title(""), None);
+        assert_eq!(normalize_meeting_title("   \n\t "), None);
+    }
 }

@@ -1282,6 +1282,22 @@
       "deleteConfirmAction": "删除",
       "cancel": "取消",
       "back": "返回",
+      "renameTitle": "重命名会话",
+      "renamePlaceholder": "会话标题",
+      "renameSave": "保存标题",
+      "renameEmpty": "会话标题不能为空。",
+      "calendar": {
+        "open": "日历",
+        "previousMonth": "上个月",
+        "nextMonth": "下个月",
+        "clear": "清除日期",
+        "emptyDay": "这一天没有会话。",
+        "hasSessions": "有会话",
+        "today": "今天"
+      },
+      "group": {
+        "showDay": "只看 {{date}} 的会话"
+      },
       "noSegments": "该会话没有转写内容。",
       "export": "导出",
       "exportMarkdown": "导出为 Markdown",

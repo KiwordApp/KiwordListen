@@ -14,17 +14,22 @@ import {
   ArrowDownToLine,
   ArrowLeft,
   Bookmark,
+  Check,
   CheckCircle2,
   Circle,
   Download,
   FileCode,
   FileText,
+  GraduationCap,
   Loader2,
   Mail,
+  Mic,
   Pencil,
   Search,
   Trash2,
   UserPlus,
+  Users,
+  X,
 } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { commands } from "@/bindings";
@@ -52,6 +57,10 @@ import {
   SpeakerRenameDialog,
   useMeetingSpeakers,
 } from "@listen/features/history/MeetingSpeakers";
+import {
+  HistoryCalendar,
+  localDayKey,
+} from "@listen/features/history/HistoryCalendar";
 import { formatTimestamp } from "@listen/ui/utils/formatTimestamp";
 
 // The mode strings stored in the DB ("meeting"/"lecture"/"dictation") reuse
@@ -77,11 +86,28 @@ function formatDuration(startMs: number, endMs: number | null): string {
   return h > 0 ? `${h}:${m}:${s}` : `${m}:${s}`;
 }
 
-// A meeting title becomes the export's file name, so characters Windows and
-// macOS forbid are replaced and an empty title still yields a usable name.
+// A session's start time only; the day it started on lives in the group
+// heading, so a row never repeats the date.
+function formatTime(ms: number): string {
+  return new Date(ms).toLocaleTimeString(undefined, { timeStyle: "short" });
+}
+
+// Windows refuses these device names whatever the extension, so a file named
+// after one can never be created; the OS's own convention is a leading prefix.
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+// A meeting title becomes the export's file name, so control characters are
+// dropped, characters Windows and macOS forbid are replaced, the result is
+// capped at 120 characters with any trailing dot or space stripped, reserved
+// device names are prefixed, and an empty title still yields a usable name.
 function safeFileName(title: string): string {
-  const cleaned = title.replace(/[\\/:*?"<>|]/g, "_").trim();
-  return cleaned.length > 0 ? cleaned : "meeting";
+  const cleaned = title
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[\\/:*?"<>|]/g, "_")
+    .slice(0, 120)
+    .replace(/[. ]+$/g, "");
+  const guarded = WINDOWS_RESERVED_NAME.test(cleaned) ? `_${cleaned}` : cleaned;
+  return guarded.length > 0 ? guarded : "meeting";
 }
 
 // The "mode · date · duration" line shared by the markdown and HTML exports.
@@ -523,10 +549,53 @@ function ExportMenu({
   );
 }
 
+// One section per local day, newest day first, keeping the order sessions
+// arrive in inside a day. The same `localDayKey` the calendar marks with, so a
+// heading and a calendar cell always mean the same day.
+function groupByLocalDay(
+  meetings: MeetingSummary[],
+): Array<[string, MeetingSummary[]]> {
+  const groups = new Map<string, MeetingSummary[]>();
+  for (const meeting of meetings) {
+    const key = localDayKey(meeting.started_at);
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(meeting);
+    else groups.set(key, [meeting]);
+  }
+  return [...groups.entries()].sort(
+    (a, b) => b[1][0].started_at - a[1][0].started_at,
+  );
+}
+
+// A day key as the heading above that day's sessions, e.g. "Thu, Oct 15", in
+// the user's language.
+function dayHeadingLabel(key: string, locale: string | undefined): string {
+  const [year, month, day] = key.split("-").map(Number);
+  return new Intl.DateTimeFormat(locale, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  }).format(new Date(year, month - 1, day));
+}
+
+// A decorative tile marking a row's session type, mirroring the mode named in
+// the meta line. Purely visual, so it stays hidden from assistive tech.
+function ModeIcon({ mode }: { mode: string }) {
+  const Icon =
+    mode === "lecture" ? GraduationCap : mode === "dictation" ? Mic : Users;
+  return (
+    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-kw-lg bg-kw-bg-hover text-kw-text-secondary">
+      <Icon className="h-4 w-4" aria-hidden="true" />
+    </span>
+  );
+}
+
 function MeetingList({
   meetings,
   hasQuery,
+  hasSelectedDay,
   exportingId,
+  onSelectDay,
   onOpen,
   onExport,
   onCopyEmail,
@@ -534,63 +603,103 @@ function MeetingList({
 }: {
   meetings: MeetingSummary[] | null;
   hasQuery: boolean;
+  hasSelectedDay: boolean;
   exportingId: number | null;
+  onSelectDay: (day: string) => void;
   onOpen: (meetingId: number) => void;
   onExport: (meeting: MeetingSummary, format: ExportFormat) => void;
   onCopyEmail: (meeting: MeetingSummary) => void;
   onDelete: (meeting: MeetingSummary) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   if (meetings === null) return null;
   if (meetings.length === 0) {
+    // A query (alone or combined with a date) reports "no matches"; a date
+    // with no query and no meetings that day reports the day-specific state;
+    // with neither, History simply has no sessions yet.
+    const messageKey = hasQuery
+      ? "listen.history.noResults"
+      : hasSelectedDay
+        ? "listen.history.calendar.emptyDay"
+        : "listen.history.empty";
     return (
       <p className="py-16 text-center text-sm text-kw-text-secondary">
-        {t(hasQuery ? "listen.history.noResults" : "listen.history.empty")}
+        {t(messageKey)}
       </p>
     );
   }
+  const locale = i18n.language || undefined;
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-3">
-      {meetings.map((m) => (
-        <KiwordCard key={m.id} className="flex items-center gap-2 p-2">
-          <KiwordButton
-            variant="ghost"
-            onClick={() => onOpen(m.id)}
-            className="h-auto min-w-0 flex-1 flex-col items-start gap-1 rounded-kw-lg px-3 py-2 text-left"
-          >
-            <span className="flex w-full items-center gap-2">
-              <span className="truncate text-sm font-medium text-kw-text-primary">
-                {m.title}
-              </span>
-              <span className="shrink-0 rounded-kw-full bg-kw-bg-hover px-2 py-0.5 text-xs text-kw-text-secondary">
-                {t(modeLabelKey(m.mode))}
-              </span>
-            </span>
-            <span className="text-xs text-kw-text-secondary">
-              {formatDateTime(m.started_at)}
-              {" · "}
-              {formatDuration(m.started_at, m.ended_at)}
-              {" · "}
-              {t("listen.history.segmentsCount", { count: m.segment_count })}
-            </span>
-          </KiwordButton>
-          <ExportMenu
-            busy={exportingId === m.id}
-            onExportMarkdown={() => onExport(m, "markdown")}
-            onExportHtml={() => onExport(m, "html")}
-            onCopyEmail={() => onCopyEmail(m)}
-          />
-          <KiwordButton
-            variant="ghost"
-            size="icon"
-            onClick={() => onDelete(m)}
-            aria-label={t("listen.history.delete")}
-            className="shrink-0"
-          >
-            <Trash2 className="h-4 w-4" aria-hidden="true" />
-          </KiwordButton>
-        </KiwordCard>
-      ))}
+      {groupByLocalDay(meetings).map(([day, dayMeetings]) => {
+        const heading = dayHeadingLabel(day, locale);
+        return (
+          <KiwordCard key={day} className="p-2">
+            {/* The heading filters the list to its own day, exactly as picking
+                that day in the calendar does. */}
+            <KiwordButton
+              variant="ghost"
+              onClick={() => onSelectDay(day)}
+              aria-label={t("listen.history.group.showDay", { date: heading })}
+              className="h-auto px-2 py-1 text-xs font-medium text-kw-text-secondary"
+            >
+              {heading}
+            </KiwordButton>
+            <div className="mt-1 flex flex-col">
+              {dayMeetings.map((m) => (
+                <div
+                  key={m.id}
+                  className="group flex items-center gap-1 rounded-kw-lg px-2 py-1.5 transition-colors hover:bg-kw-bg-hover focus-within:bg-kw-bg-hover"
+                >
+                  <KiwordButton
+                    variant="ghost"
+                    onClick={() => onOpen(m.id)}
+                    className="h-auto min-w-0 flex-1 items-center justify-start gap-3 rounded-kw-lg px-1 py-1 text-left hover:bg-transparent"
+                  >
+                    <ModeIcon mode={m.mode} />
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="truncate text-sm font-medium text-kw-text-primary">
+                        {m.title}
+                      </span>
+                      <span className="text-xs text-kw-text-secondary">
+                        {t(modeLabelKey(m.mode))}
+                        {" · "}
+                        {formatDuration(m.started_at, m.ended_at)}
+                        {" · "}
+                        {t("listen.history.segmentsCount", {
+                          count: m.segment_count,
+                        })}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-xs tabular-nums text-kw-text-secondary">
+                      {formatTime(m.started_at)}
+                    </span>
+                  </KiwordButton>
+                  {/* Kept in the tab order while hidden, so a keyboard user
+                      reveals them by focusing rather than hovering. */}
+                  <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                    <ExportMenu
+                      busy={exportingId === m.id}
+                      onExportMarkdown={() => onExport(m, "markdown")}
+                      onExportHtml={() => onExport(m, "html")}
+                      onCopyEmail={() => onCopyEmail(m)}
+                    />
+                    <KiwordButton
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => onDelete(m)}
+                      aria-label={t("listen.history.delete")}
+                      className="shrink-0"
+                    >
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    </KiwordButton>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </KiwordCard>
+        );
+      })}
     </div>
   );
 }
@@ -1148,11 +1257,19 @@ export function HistoryModule({
   /** Opens the Skills plaza from the detail view's skill picker. */
   onOpenSkills?: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [meetings, setMeetings] = useState<MeetingSummary[] | null>(null);
+  // The complete list behind the search filter (see `refresh`), kept even while
+  // a query narrows `meetings`.
+  const [allMeetings, setAllMeetings] = useState<MeetingSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  // Active date filter from the calendar popover (a `localDayKey`), or `null`
+  // when the list is not filtered by day.
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
+  // Inline rename draft of the detail header's title; `null` means read-only.
+  const [titleDraft, setTitleDraft] = useState<string | null>(null);
   // Active tab inside the detail view. Lifted here so the single header export
   // button can target the section of whichever tab is open.
   const [detailTab, setDetailTab] = useState<RecordTabId>("transcript");
@@ -1183,7 +1300,43 @@ export function HistoryModule({
     }
     setError(null);
     setMeetings(res.data);
+    // An unfiltered list doubles as the calendar's meeting-day source, so it
+    // stays the whole set even while a query narrows what is on screen.
+    if (!trimmed) setAllMeetings(res.data);
   }, []);
+
+  // Days that hold at least one session, marked by the calendar. Built from the
+  // unfiltered list so a text query never blanks out the month.
+  const markedDays = useMemo(
+    () => new Set(allMeetings.map((m) => localDayKey(m.started_at))),
+    [allMeetings],
+  );
+
+  // What the list shows: the active source (query results while searching,
+  // otherwise the full list) intersected with the selected local day.
+  const visibleMeetings = useMemo(() => {
+    if (meetings === null) return null;
+    const base = query.trim().length > 0 ? meetings : allMeetings;
+    return selectedDay === null
+      ? base
+      : base.filter((m) => localDayKey(m.started_at) === selectedDay);
+  }, [meetings, allMeetings, query, selectedDay]);
+
+  // The selected day rendered in the user's language, shown beside the search
+  // input as the active date filter.
+  const selectedDayLabel = useMemo(() => {
+    if (selectedDay === null) return null;
+    const [year, month, day] = selectedDay.split("-").map(Number);
+    return new Intl.DateTimeFormat(i18n.language || undefined, {
+      dateStyle: "medium",
+    }).format(new Date(year, month - 1, day));
+  }, [selectedDay, i18n.language]);
+
+  // Opening another meeting leaves any half-typed title behind, so a stale
+  // draft can never be saved onto the wrong row.
+  useEffect(() => {
+    setTitleDraft(null);
+  }, [detail?.id]);
 
   // Re-run on every query change; FTS over a local SQLite DB is fast enough
   // for as-you-type search. Runs in an effect so re-renders triggered by the
@@ -1230,6 +1383,36 @@ export function HistoryModule({
       return;
     }
     if (detail?.id === deleteTarget.id) setDetail(null);
+    setAllMeetings((prev) => prev.filter((m) => m.id !== deleteTarget.id));
+    void refresh(query);
+  };
+
+  // Inline rename from the detail header (FR-11). An empty title is refused
+  // here as well as in the backend, and the new name is patched into the
+  // detail and both lists before the search re-runs, so an active query
+  // re-filters against the name the user just typed.
+  const saveTitle = async () => {
+    if (!detail || titleDraft === null) return;
+    const title = titleDraft.trim();
+    if (title.length === 0) {
+      setError(t("listen.history.renameEmpty"));
+      return;
+    }
+    if (title === detail.title) {
+      setTitleDraft(null);
+      return;
+    }
+    const res = await commands.renameListenMeeting(detail.id, title);
+    if (res.status === "error") {
+      setError(res.error);
+      return;
+    }
+    const meetingId = detail.id;
+    setError(null);
+    setDetail({ ...detail, title });
+    setMeetings((prev) => prev?.map((m) => (m.id === meetingId ? { ...m, title } : m)) ?? prev);
+    setAllMeetings((prev) => prev.map((m) => (m.id === meetingId ? { ...m, title } : m)));
+    setTitleDraft(null);
     void refresh(query);
   };
 
@@ -1362,10 +1545,64 @@ export function HistoryModule({
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
               {t("listen.history.back")}
             </KiwordButton>
-            <div className="min-w-0">
-              <h2 className="truncate font-kw-display text-lg font-semibold text-kw-text-primary">
-                {detail.title}
-              </h2>
+            <div className="flex min-w-0 flex-1 flex-col">
+              {titleDraft === null ? (
+                <div className="flex min-w-0 items-center gap-1">
+                  <h2 className="truncate font-kw-display text-lg font-semibold text-kw-text-primary">
+                    {detail.title}
+                  </h2>
+                  <KiwordButton
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 shrink-0"
+                    onClick={() => setTitleDraft(detail.title)}
+                    aria-label={t("listen.history.renameTitle")}
+                    title={t("listen.history.renameTitle")}
+                  >
+                    <Pencil className="h-4 w-4" aria-hidden="true" />
+                  </KiwordButton>
+                </div>
+              ) : (
+                <div className="flex min-w-0 items-center gap-1">
+                  <input
+                    autoFocus
+                    value={titleDraft}
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void saveTitle();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setTitleDraft(null);
+                      }
+                    }}
+                    placeholder={t("listen.history.renamePlaceholder")}
+                    aria-label={t("listen.history.renameTitle")}
+                    className="h-8 min-w-0 flex-1 rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
+                  />
+                  <KiwordButton
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 shrink-0"
+                    onClick={() => void saveTitle()}
+                    aria-label={t("listen.history.renameSave")}
+                    title={t("listen.history.renameSave")}
+                  >
+                    <Check className="h-4 w-4" aria-hidden="true" />
+                  </KiwordButton>
+                  <KiwordButton
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 shrink-0"
+                    onClick={() => setTitleDraft(null)}
+                    aria-label={t("listen.history.cancel")}
+                    title={t("listen.history.cancel")}
+                  >
+                    <X className="h-4 w-4" aria-hidden="true" />
+                  </KiwordButton>
+                </div>
+              )}
               <p className="text-xs text-kw-text-secondary">
                 {t(modeLabelKey(detail.mode))}
                 {" · "}
@@ -1407,18 +1644,36 @@ export function HistoryModule({
             <h2 className="font-kw-display text-lg font-semibold text-kw-text-primary">
               {t("listen.app.nav.history")}
             </h2>
-            <div className="relative ml-auto w-72">
-              <Search
-                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-kw-text-secondary"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={t("listen.history.searchPlaceholder")}
-                aria-label={t("listen.history.searchAriaLabel")}
-                className="h-9 w-full rounded-kw-md border border-kw-border bg-kw-bg-page pl-9 pr-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
+            <div className="ml-auto flex items-center gap-2">
+              <div className="relative w-72">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-kw-text-secondary"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t("listen.history.searchPlaceholder")}
+                  aria-label={t("listen.history.searchAriaLabel")}
+                  className="h-9 w-full rounded-kw-md border border-kw-border bg-kw-bg-page pl-9 pr-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
+                />
+              </div>
+              {selectedDayLabel !== null && (
+                <KiwordButton
+                  variant="ghost"
+                  onClick={() => setSelectedDay(null)}
+                  aria-label={t("listen.history.calendar.clear")}
+                  className="shrink-0 gap-1.5 text-xs text-kw-primary-600"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  {selectedDayLabel}
+                </KiwordButton>
+              )}
+              <HistoryCalendar
+                markedDays={markedDays}
+                selectedDay={selectedDay}
+                onSelectDay={setSelectedDay}
               />
             </div>
           </>
@@ -1459,9 +1714,11 @@ export function HistoryModule({
           />
         ) : (
           <MeetingList
-            meetings={meetings}
+            meetings={visibleMeetings}
             hasQuery={query.trim().length > 0}
+            hasSelectedDay={selectedDay !== null}
             exportingId={exportingId}
+            onSelectDay={setSelectedDay}
             onOpen={(id) => void openDetail(id)}
             onExport={(m, format) => void exportMeeting(m.id, m.title, format)}
             onCopyEmail={(m) => void copyMeetingEmail(m.id)}

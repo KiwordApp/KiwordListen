@@ -1073,6 +1073,20 @@ async getListenMeeting(meetingId: number) : Promise<Result<MeetingDetail | null,
 }
 },
 /**
+ * Rename a meeting from the History detail header (FR-11). Sanitized at the
+ * trust boundary: control characters and line breaks become single spaces
+ * and the result is trimmed, so a pasted title can never smuggle layout or
+ * logging noise into the database. An all-whitespace title is rejected.
+ */
+async renameListenMeeting(meetingId: number, title: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("rename_listen_meeting", { meetingId, title }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Writes the History export (markdown built on the frontend, so its headers
  * follow the UI language) to the path the user picked in the native save
  * dialog. Written through Rust because the fs plugin cannot reach a path

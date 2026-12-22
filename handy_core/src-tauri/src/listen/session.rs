@@ -109,6 +109,53 @@ fn line_wait_for(import_feed: bool) -> Duration {
     }
 }
 
+/// Timestamp fallback title, formatted from the row's `started_at` so the
+/// title and the stored timestamp can never drift across a minute boundary.
+fn timestamp_title(started_at_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(started_at_ms)
+        .map(|utc| utc.with_timezone(&Local))
+        .unwrap_or_else(Local::now)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+/// A Meeting session takes the subject captured from its target app's
+/// window when one is available; every other mode (and an absent or blank
+/// subject) falls back to the timestamp title. `lookup` is injected so
+/// tests never touch the global meeting monitor.
+fn resolve_session_title(
+    mode: SessionMode,
+    process_id: Option<u32>,
+    started_at_ms: i64,
+    lookup: impl FnOnce(u32) -> Option<String>,
+) -> String {
+    if mode == SessionMode::Meeting {
+        if let Some(pid) = process_id {
+            if let Some(title) = lookup(pid) {
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    timestamp_title(started_at_ms)
+}
+
+/// Production lookup: the Windows monitor's confirmed subject for the
+/// picked process.
+#[cfg(not(test))]
+fn session_title_lookup(process_id: u32) -> Option<String> {
+    crate::adapters::meeting_detection::current_title(process_id)
+}
+
+/// Tests inject titles through `resolve_session_title`, so the shared
+/// `start_with` path never enumerates real windows or locks the monitor.
+#[cfg(test)]
+fn session_title_lookup(_process_id: u32) -> Option<String> {
+    None
+}
+
 /// Sustained non-speech that closes an open segment (natural turn-taking
 /// pause). Tuned down from 800 ms so caption latency stays below a few
 /// seconds even for monologue lectures/podcasts where silence pauses
@@ -720,6 +767,7 @@ impl SessionManager {
             ensure_model,
             streaming_candidate,
             None,
+            session_title_lookup,
         )
         .await
     }
@@ -752,6 +800,7 @@ impl SessionManager {
             ensure_model,
             streaming_candidate,
             Some((loopback_rx, Arc::clone(&pacer))),
+            session_title_lookup,
         )
         .await?;
         Ok((loopback_tx, pacer))
@@ -772,6 +821,7 @@ impl SessionManager {
         ensure_model: Option<ModelGate>,
         streaming_candidate: Option<Arc<TranscriptionManager>>,
         import_loopback: Option<(mpsc::Receiver<AudioChunk>, Arc<super::import::ImportPacer>)>,
+        lookup: impl FnOnce(u32) -> Option<String>,
     ) -> anyhow::Result<()> {
         // A finished session leaves only an empty husk in the slot (`stop`
         // drained the pipeline, collector, pumps and observers), so reclaim
@@ -974,7 +1024,12 @@ impl SessionManager {
         // pipeline startup have both succeeded and before `Recording` is
         // emitted; a failure here rolls capture back instead of recording
         // without a queryable active meeting.
-        let title = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        //
+        // The title is resolved once, here: a Meeting takes the subject its
+        // target app is showing when the monitor (or the one-shot fallback)
+        // captured one, every other mode falls back to the timestamp. Later
+        // detections never rewrite it, and pause/resume reuses this row.
+        let title = resolve_session_title(mode, process_id, started_at, lookup);
         let meeting_id = match self
             .storage
             .create_active_meeting(mode.as_str(), &title, started_at)
@@ -2732,6 +2787,7 @@ async fn emit_stream_segment(
 #[cfg(test)]
 mod tests {
     use super::{next_state, SessionEvent as Ev, SessionState as St};
+    use super::{resolve_session_title, timestamp_title, SessionMode};
 
     fn assert_next(current: St, event: Ev, expected: St) {
         assert_eq!(next_state(current, event), Some(expected));
@@ -2789,6 +2845,75 @@ mod tests {
         assert!(!mode_supports_attribution(SessionMode::Dictation));
         // Storage strings stay lowercase for the `meetings.mode` column.
         assert_eq!(SessionMode::Import.as_str(), "import");
+    }
+
+    /// A Meeting takes the subject its target process exposes, trimmed.
+    #[test]
+    fn meeting_title_prefers_the_captured_subject() {
+        let started = 1_700_000_000_000;
+        assert_eq!(
+            resolve_session_title(SessionMode::Meeting, Some(7), started, |pid| {
+                assert_eq!(pid, 7);
+                Some("  standup  ".to_string())
+            }),
+            "standup"
+        );
+    }
+
+    /// No subject, no process id, or a blank subject all fall back to the
+    /// timestamp title.
+    #[test]
+    fn meeting_title_falls_back_to_the_timestamp() {
+        let started = 1_700_000_000_000;
+        let expected = timestamp_title(started);
+        assert_eq!(
+            resolve_session_title(SessionMode::Meeting, Some(7), started, |_| None),
+            expected
+        );
+        assert_eq!(
+            resolve_session_title(SessionMode::Meeting, None, started, |_| panic!(
+                "no process id means no lookup"
+            )),
+            expected
+        );
+        assert_eq!(
+            resolve_session_title(SessionMode::Meeting, Some(7), started, |_| {
+                Some("   ".to_string())
+            }),
+            expected
+        );
+    }
+
+    /// Only a Meeting consults the process: every other mode is timestamped.
+    #[test]
+    fn non_meeting_modes_always_use_the_timestamp() {
+        let started = 1_700_000_000_000;
+        let expected = timestamp_title(started);
+        for mode in [
+            SessionMode::Dictation,
+            SessionMode::Lecture,
+            SessionMode::Import,
+        ] {
+            assert_eq!(
+                resolve_session_title(mode, Some(7), started, |_| panic!(
+                    "non-meeting modes never look up a subject"
+                )),
+                expected
+            );
+        }
+    }
+
+    /// The formatted title mirrors the row's `started_at` instant, so the
+    /// title and the stored timestamp can never disagree.
+    #[test]
+    fn timestamp_title_formats_the_stored_instant() {
+        let started = 1_700_000_000_000;
+        let expected = chrono::DateTime::from_timestamp_millis(started)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        assert_eq!(timestamp_title(started), expected);
     }
 
     /// Session-level lifecycle tests driven by a fake capture engine (no
@@ -3359,6 +3484,56 @@ mod tests {
             assert_eq!(meetings[0].mode, "meeting");
             assert_eq!(meetings[0].ended_at, None);
             assert_eq!(meetings[0].segment_count, 0);
+        }
+
+        /// Starts a Meeting through the shared core with an injected title
+        /// lookup, exercising the captured-subject path without touching the
+        /// global monitor that parallel tests share.
+        async fn start_meeting_with_title(manager: &SessionManager, subject: &str) {
+            let (vad_factory, transcriber) = pipeline_deps();
+            let subject = subject.to_string();
+            manager
+                .start_session_with(
+                    None,
+                    SessionMode::Meeting,
+                    Some(FAKE_PID),
+                    vad_factory,
+                    transcriber,
+                    None,
+                    None,
+                    None,
+                    None,
+                    move |_| Some(subject),
+                )
+                .await
+                .unwrap();
+        }
+
+        /// A Meeting records the subject its target app exposes as its title,
+        /// captured once at creation from the monitor lookup.
+        #[tokio::test]
+        async fn meeting_persists_the_captured_subject_as_its_title() {
+            let engine = FakeEngine::new();
+            let (manager, _dir) = manager_with(&engine);
+            start_meeting_with_title(&manager, "standup").await;
+            let meetings = manager.storage.list_meetings().unwrap();
+            assert_eq!(meetings.len(), 1);
+            assert_eq!(meetings[0].title, "standup");
+        }
+
+        /// Without a captured subject the shared core still names the row
+        /// with the timestamp title, matching the stored `started_at`.
+        #[tokio::test]
+        async fn meeting_without_subject_uses_the_timestamp_title() {
+            let engine = FakeEngine::new();
+            let (manager, _dir) = manager_with(&engine);
+            start_meeting(&manager).await;
+            let meetings = manager.storage.list_meetings().unwrap();
+            assert_eq!(meetings.len(), 1);
+            assert_eq!(
+                meetings[0].title,
+                super::super::timestamp_title(meetings[0].started_at)
+            );
         }
 
         /// Attribution wait (task 2.3): a faster-than-realtime import uses the
