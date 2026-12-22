@@ -56,6 +56,14 @@
   border-bottom-color: currentColor;
   font-weight: 650;
 }
+.skill-custom-dir {
+  margin-top: 14px;
+  color: var(--kw-text-secondary);
+}
+.skill-custom-dir code {
+  color: var(--kw-text-primary);
+  word-break: break-all;
+}
 .skill-workspace .skill-filters {
   margin-top: 18px;
   align-items: center;
@@ -136,6 +144,17 @@
 }
 .skill-row-state:empty {
   display: none;
+}
+/* Marks an official entry the user already replaced with their own copy, so
+   the list shows at a glance that installing the official one is unnecessary. */
+.skill-badge {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--kw-border-strong);
+  border-radius: 999px;
+  color: var(--kw-text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
 }
 /* Installation state is shown per client, so one skill can read as installed
    for Codex but not for Claude Code at a glance. */

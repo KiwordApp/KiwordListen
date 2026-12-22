@@ -44,6 +44,7 @@ test("the picker copies the installed command and links to the plaza", async () 
     },
     registrations: {},
     customSkills: [],
+    customDir: "/home/user/kiword/listen/skills",
     mcp: {},
     intact: ["recap"],
     updates: [],
@@ -52,7 +53,12 @@ test("the picker copies the installed command and links to the plaza", async () 
   let configured = false;
   mockIPC(async (cmd) => {
     if (cmd === "get_mcp_status")
-      return { codex: configured ? "installed" : "not-installed", claudeCode: "unavailable", claudeDesktop: "unavailable", workbuddy: "unavailable" };
+      return {
+        codex: configured ? "installed" : "not-installed",
+        claudeCode: "unavailable",
+        claudeDesktop: "unavailable",
+        workbuddy: "unavailable",
+      };
     if (cmd === "connect_listen_codex") {
       configured = true;
       return;

@@ -14,6 +14,9 @@ struct Registrations {
 
 pub struct LocalLinks {
     pub shared: PathBuf,
+    /// User-owned Skills. A matching directory here takes precedence over the
+    /// official copy in `shared`, so forking a Skill leaves exactly one install.
+    pub custom: PathBuf,
     pub state: PathBuf,
     pub targets: BTreeMap<String, PathBuf>,
 }
@@ -83,12 +86,29 @@ impl LocalLinks {
         }
     }
 
+    /// True when a user-owned copy shadows the official one for this id.
+    pub fn user_owned(&self, id: &str) -> bool {
+        let custom = self.custom.join(id);
+        fs::symlink_metadata(&custom)
+            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+    }
+
+    /// Resolves the directory a client should link to: the user-owned copy when
+    /// it exists, otherwise the official shared copy.
+    pub fn effective(&self, id: &str) -> PathBuf {
+        if self.user_owned(id) {
+            self.custom.join(id)
+        } else {
+            self.shared.join(id)
+        }
+    }
+
     fn paths(&self, id: &str, client: &str) -> Result<(PathBuf, PathBuf), String> {
         if !identifier(id) {
             return Err("invalid skill identifier".into());
         }
         let root = self.targets.get(client).ok_or("unknown skill client")?;
-        Ok((root.join(id), self.shared.join(id)))
+        Ok((root.join(id), self.effective(id)))
     }
 
     fn matches(link: &Path, target: &Path) -> bool {
@@ -178,14 +198,18 @@ impl LocalLinks {
     }
 
     pub fn unregister(&self, id: &str, client: &str) -> Result<(), String> {
-        let (link, target) = self.paths(id, client)?;
+        let (link, _) = self.paths(id, client)?;
         let mut records = self.records()?;
         if records.links.get(id).and_then(|r| r.get(client)) != Some(&link) {
             return Err("unmanaged skill link".into());
         }
         match fs::symlink_metadata(&link) {
             Ok(_) => {
-                if !Self::matches(&link, &target) {
+                // The link may point at either the official or the user-owned
+                // copy; both belong to this Skill, so either is safe to remove.
+                if !Self::matches(&link, &self.shared.join(id))
+                    && !Self::matches(&link, &self.custom.join(id))
+                {
                     return Err("skill link changed; review it before removing".into());
                 }
                 #[cfg(windows)]
@@ -216,6 +240,7 @@ mod tests {
         fs::write(shared.join("sample/SKILL.md"), "shared content").unwrap();
         LocalLinks {
             shared,
+            custom: root.join("custom"),
             state: root.join("state/links.json"),
             targets: BTreeMap::from([("codex".into(), root.join("codex"))]),
         }
@@ -367,6 +392,7 @@ mod tests {
         fs::write(shared.join("sample/SKILL.md"), "test").unwrap();
         let links = LocalLinks {
             shared: shared.clone(),
+            custom: temp.path().join("custom"),
             state: temp.path().join("state/links.json"),
             targets: BTreeMap::from([
                 ("codex".into(), temp.path().join("codex")),
@@ -389,6 +415,39 @@ mod tests {
     }
 
     #[test]
+    fn a_user_owned_copy_replaces_the_installed_official_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let links = link_fixture(temp.path());
+        links.register("sample", "codex").unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path().join("codex/sample/SKILL.md")).unwrap(),
+            "shared content"
+        );
+
+        // Fork: drop the official link, then write the user-owned copy and
+        // reconnect, so the client is linked to a single copy.
+        links.unregister("sample", "codex").unwrap();
+        fs::create_dir_all(links.custom.join("sample")).unwrap();
+        fs::write(links.custom.join("sample/SKILL.md"), "my version").unwrap();
+        links.register("sample", "codex").unwrap();
+        assert!(links.intact("sample", "codex"));
+        assert_eq!(
+            fs::read_to_string(temp.path().join("codex/sample/SKILL.md")).unwrap(),
+            "my version"
+        );
+
+        // Restore: drop the user-owned copy and reconnect to the official one.
+        links.unregister("sample", "codex").unwrap();
+        fs::remove_dir_all(links.custom.join("sample")).unwrap();
+        links.register("sample", "codex").unwrap();
+        assert!(links.intact("sample", "codex"));
+        assert_eq!(
+            fs::read_to_string(temp.path().join("codex/sample/SKILL.md")).unwrap(),
+            "shared content"
+        );
+    }
+
+    #[test]
     fn refuses_foreign_paths() {
         let temp = tempfile::tempdir().unwrap();
         let shared = temp.path().join("shared");
@@ -398,6 +457,7 @@ mod tests {
         fs::write(target.join("sample/keep"), "personal").unwrap();
         let links = LocalLinks {
             shared,
+            custom: temp.path().join("custom"),
             state: temp.path().join("state/links.json"),
             targets: BTreeMap::from([("codex".into(), target.clone())]),
         };

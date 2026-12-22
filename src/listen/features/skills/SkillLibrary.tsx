@@ -7,7 +7,7 @@ import {
   Search,
 } from "lucide-react";
 import "./skills.css";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 import { useTranslation } from "react-i18next";
@@ -18,7 +18,7 @@ import { McpSettingsModule } from "../mcp-settings/McpSettingsModule";
 
 import type { McpStatusSnapshot, Skill, SkillRecord } from "@/bindings";
 import { mcpLabel } from "./mcpStatus";
-import { OfficialPrompt } from "./SkillPrompts";
+import { OfficialPrompt, readOfficialBody } from "./SkillPrompts";
 type Agent = "codex" | "claude" | "claude-code" | "workbuddy";
 import {
   readSkillSnapshot as load,
@@ -34,7 +34,13 @@ type ResetReport = { backups: string[] };
 // Trail mark for filter options whose group contains an available update.
 const UPDATE_MARKER = " ●";
 
-export function SkillLibrary() {
+export function SkillLibrary({
+  onImmersiveChange,
+}: {
+  /** Reports whether a skill's detail, edit or MCP view is open, so the shell
+   *  can hide its navigation for a focused, full-width view. */
+  onImmersiveChange?: (immersive: boolean) => void;
+}) {
   const { t } = useTranslation();
   const label = (key: string) => t("listen.skills." + key);
   const { snapshot: data, refreshing, problem } = useSkillCatalog();
@@ -48,18 +54,30 @@ export function SkillLibrary() {
   const [target, setTarget] = useState<Agent>();
   const [removing, setRemoving] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const [resetReport, setResetReport] = useState<ResetReport>();
   const [updateReport, setUpdateReport] = useState<UpdateReport>();
   const viewRevision = useRef(0);
   const [mcp, setMcp] = useState<McpStatusSnapshot | null>();
   const [probeRevision, setProbeRevision] = useState(0);
-  const probe = useRef<{ revision: number; result: Promise<McpStatusSnapshot | null> }>();
+  const probe = useRef<{
+    revision: number;
+    result: Promise<McpStatusSnapshot | null>;
+  }>();
   const [settings, setSettings] = useState(false);
   const [filter, setFilter] = useState("");
   const [editing, setEditing] = useState(false);
   const [customId, setCustomId] = useState("");
   const [customDescription, setCustomDescription] = useState("");
+  const [customCategory, setCustomCategory] = useState("other");
   const [customBody, setCustomBody] = useState("");
+
+  // The detail, edit and MCP views are second-level: report them so the shell
+  // hides its navigation and the management view gets the full width.
+  useLayoutEffect(() => {
+    onImmersiveChange?.(selected !== "" || editing || settings);
+  }, [selected, editing, settings, onImmersiveChange]);
+
   async function run(key: string, fn: () => Promise<unknown>) {
     setBusy(key);
     setError("");
@@ -84,15 +102,25 @@ export function SkillLibrary() {
   const customSkills =
     (
       data as typeof data & {
-        customSkills?: Array<{ id: string; description: string; body: string }>;
+        customSkills?: Array<{
+          id: string;
+          description: string;
+          body: string;
+          category?: string;
+        }>;
       }
     )?.customSkills ?? [];
+  // Ids the user replaced with their own version. Such a copy takes precedence
+  // over the official one, so every other source must skip these ids to avoid
+  // listing the same Skill twice.
+  const customIds = new Set(customSkills.map((s) => s.id));
+  const inCatalog = (id: string) => listed.some((s) => s.id === id);
   const customEntries: Skill[] = customSkills.map((s) => ({
     id: s.id,
     name: `/${s.id}`,
     description: s.description,
     version: "local",
-    category: "other",
+    category: s.category || "other",
     group: "after",
     agents: ["codex", "claude-code", "workbuddy"],
     mcp: [],
@@ -108,11 +136,12 @@ export function SkillLibrary() {
         ...customEntries,
         ...entries
           .filter((e): e is SkillRecord => !!e)
-          .filter((e) => !customSkills.some((s) => s.id === e.skill.id))
+          .filter((e) => !customIds.has(e.skill.id))
           .map((e) => listed.find((s) => s.id === e.skill.id) ?? e.skill),
         ...listed.filter(
           (s) =>
             !!data?.registrations?.[s.id]?.claudeCode &&
+            !customIds.has(s.id) &&
             !entries.some((e) => e?.skill.id === s.id),
         ),
       ]
@@ -153,6 +182,9 @@ export function SkillLibrary() {
   const previewSkill = preview
     ? source.find((s) => s.id === preview)
     : undefined;
+  // An official entry whose id already has a user-owned copy is shadowed by it.
+  const previewForked =
+    !mine && !!preview && customIds.has(preview) && inCatalog(preview);
   const previewAgents = (previewSkill?.agents ?? []).filter(
     (a): a is Agent =>
       (a === "codex" ||
@@ -190,8 +222,7 @@ export function SkillLibrary() {
       : previewAgent === "workbuddy"
         ? previewReg?.workbuddyResettable
         : previewReg?.claudeCodeResettable;
-  const needsProbe =
-    !!agent && !!current?.mcp.length && !settings;
+  const needsProbe = !!agent && !!current?.mcp.length && !settings;
   const mcpClient =
     agent === "claude"
       ? "claudeDesktop"
@@ -251,6 +282,11 @@ export function SkillLibrary() {
   const wbRegistered = !!reg?.workbuddy;
   const wbInstalled = !!reg?.workbuddyIntact;
   const catalogued = !!custom || listed.some((s) => s.id === selected);
+  const viewingCustom = mine && !!custom;
+  // A user-owned copy whose id also exists in the official catalog: the official
+  // entry is shadowed, so installing it again would create a duplicate.
+  const forked = !!custom && inCatalog(selected);
+  const officialBlocked = forked && !viewingCustom;
   const canReset =
     catalogued &&
     !custom &&
@@ -260,6 +296,7 @@ export function SkillLibrary() {
   function select(id: string, chosenTarget?: Agent) {
     viewRevision.current++;
     setResetting(false);
+    setRestoring(false);
     setResetReport(undefined);
     setUpdateReport(undefined);
     setSelected(id);
@@ -279,6 +316,19 @@ export function SkillLibrary() {
       invoke("manage_listen_skill", { id: preview, action: op }),
     );
   }
+  // Turns an official Skill into the user's own version: the official body is
+  // prefilled into the editor, and saving keeps the same id (a fork in place).
+  function forkSkill() {
+    return run("fork", async () => {
+      if (!current) return;
+      const body = await readOfficialBody(current);
+      setCustomId(current.id);
+      setCustomDescription(current.description);
+      setCustomCategory(current.category || "other");
+      setCustomBody(body);
+      setEditing(true);
+    });
+  }
   // Lifecycle labels read naturally per scene: an interview shows "After the
   // interview" and study shows "Review" instead of the meeting wording. A
   // missing override falls back to the shared, scene-neutral label.
@@ -291,15 +341,31 @@ export function SkillLibrary() {
       ? phase
       : `${t("listen.skills." + scene, { defaultValue: scene })} · ${phase}`;
   };
+  // Both views group by scene and stage so "My Skills" reads like the catalog.
+  const groupKey = (s: Skill) => s.category + "/" + s.group;
+  // Groups follow the catalog's category order and then a fixed stage order, so
+  // one category stays together and the stages read in lifecycle order. The
+  // "across" stage recalls earlier sessions prepared before the meeting, so it
+  // comes first. Unknown categories and stages sort last.
+  const stages = ["across", "before", "during", "after"];
+  const categories = data?.cache?.catalog.categories ?? [];
+  const groupRank = (key: string) => {
+    const [scene, stage] = key.split("/");
+    const c = categories.indexOf(scene);
+    const s = stages.indexOf(stage);
+    return (c < 0 ? categories.length : c) * 10 + (s < 0 ? stages.length : s);
+  };
   const filtered = source.filter(
     (s) =>
       (!category || category === s.category) &&
       (!filter ||
         (filter === "installed"
           ? installedFor(s.id, s.agents)
-          : filter === "update"
-            ? data?.updates.includes(s.id)
-            : !!data?.records.claude_exports[s.id])) &&
+          : filter === "custom"
+            ? customIds.has(s.id)
+            : filter === "update"
+              ? data?.updates.includes(s.id)
+              : !!data?.records.claude_exports[s.id])) &&
       (s.name + " " + s.description + " " + s.id)
         .toLowerCase()
         .includes(query.toLowerCase()),
@@ -388,7 +454,14 @@ export function SkillLibrary() {
             recheckMcp();
             void load().catch((e) => setError(String(e)));
           })}
-          <McpSettingsModule initialClient={mcpClient} invocation={agent && agent !== "claude" && clientInstalled(selected, agent) ? `${agent === "codex" ? "$" : "/"}${selected}` : undefined} />
+          <McpSettingsModule
+            initialClient={mcpClient}
+            invocation={
+              agent && agent !== "claude" && clientInstalled(selected, agent)
+                ? `${agent === "codex" ? "$" : "/"}${selected}`
+                : undefined
+            }
+          />
         </>
       ) : editing ? (
         <div className="skill-detail space-y-4">
@@ -411,6 +484,25 @@ export function SkillLibrary() {
             />
           </label>
           <label>
+            {label("customCategory")}
+            <select
+              className="w-full"
+              value={customCategory}
+              onChange={(e) => setCustomCategory(e.target.value)}
+            >
+              {[
+                ...new Set([
+                  ...(data?.cache?.catalog.categories ?? []),
+                  "other",
+                ]),
+              ].map((c) => (
+                <option key={c} value={c}>
+                  {t("listen.skills." + c, { defaultValue: c })}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
             {label("customContent")}
             <textarea
               className="w-full"
@@ -427,6 +519,7 @@ export function SkillLibrary() {
                   skill: {
                     id: customId,
                     description: customDescription,
+                    category: customCategory,
                     body: customBody,
                   },
                 });
@@ -454,6 +547,7 @@ export function SkillLibrary() {
                   () => {
                     setCustomId(custom.id);
                     setCustomDescription(custom.description);
+                    setCustomCategory(custom.category || "other");
                     setCustomBody(custom.body);
                     setEditing(true);
                   },
@@ -462,9 +556,17 @@ export function SkillLibrary() {
                 )}
               </>
             )}
-            {custom && listed.some((s) => s.id === custom.id) && (
-              <p role="status">{label("customCollision")}</p>
-            )}
+            {forked && <p role="status">{label("customizedNotice")}</p>}
+            {!custom &&
+              inCatalog(selected) &&
+              btn("forkSkill", () => void forkSkill(), !!busy, "outline")}
+            {forked &&
+              btn(
+                "restoreOfficial",
+                () => setRestoring(true),
+                !!busy,
+                "outline",
+              )}
           </div>
           <p>
             {current.version} · {current.agents.join(", ")}
@@ -554,10 +656,8 @@ export function SkillLibrary() {
           )}
           {current.mcp.length > 0 && (
             <p>
-              {label(
-                mcpLabel(mcp?.[mcpClient]),
-              )}{" "}
-              {label("mcp")} {btn("settings", () => setSettings(true))}
+              {label(mcpLabel(mcp?.[mcpClient]))} {label("mcp")}{" "}
+              {btn("settings", () => setSettings(true))}
             </p>
           )}
           {data?.records.codex[selected] && !installed && (
@@ -568,6 +668,7 @@ export function SkillLibrary() {
           {!catalogued && <p>{label("removed")}</p>}
           {agent === "codex" &&
             catalogued &&
+            !officialBlocked &&
             ((!installed && !reg?.codexResettable) ||
               (installed && reg?.codexUpdate)) &&
             btn(
@@ -578,6 +679,7 @@ export function SkillLibrary() {
             )}
           {agent === "codex" &&
             catalogued &&
+            !officialBlocked &&
             installed &&
             reg?.codex &&
             reg.codexLinked === false &&
@@ -599,6 +701,7 @@ export function SkillLibrary() {
               {/* Claude Code discovers ~/.claude/skills live, so no guide or
                   restart step is needed after an install. */}
               {catalogued &&
+                !officialBlocked &&
                 ((!ccInstalled && !reg?.claudeCodeResettable) ||
                   (ccInstalled && reg?.claudeCodeUpdate)) &&
                 btn(
@@ -629,6 +732,7 @@ export function SkillLibrary() {
               {/* WorkBuddy reads ~/.workbuddy/skills at session start, so the
                   skill applies in a new session. */}
               {catalogued &&
+                !officialBlocked &&
                 ((!wbInstalled && !reg?.workbuddyResettable) ||
                   (wbInstalled && reg?.workbuddyUpdate)) &&
                 btn(
@@ -644,6 +748,7 @@ export function SkillLibrary() {
                   !!busy || !(wbInstalled || reg?.workbuddyLinked),
                 )}
               {catalogued &&
+                !officialBlocked &&
                 wbInstalled &&
                 reg?.workbuddyLinked === false &&
                 btn(
@@ -754,20 +859,65 @@ export function SkillLibrary() {
               </KiwordButton>
             </div>
           </Modal>
+          {/* Restoring drops the user's own copy and reconnects the official
+              version, so it asks for confirmation and lists the clients it
+              will re-link. */}
+          <Modal
+            isOpen={restoring && forked}
+            label={label("restoreOfficial")}
+            onClose={() => setRestoring(false)}
+            className="w-96 max-w-[90vw] p-5"
+          >
+            <h4 className="font-kw-display pr-6 text-sm font-semibold text-kw-text-primary">
+              {label("restoreOfficial")}
+            </h4>
+            <p className="mt-2 text-xs text-kw-text-secondary">
+              {label("restoreWarning")}
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              {btn("cancel", () => setRestoring(false))}
+              {btn(
+                "restoreOfficial",
+                () => {
+                  setRestoring(false);
+                  const revision = viewRevision.current;
+                  void run("restore", async () => {
+                    await invoke("restore_listen_skill", { id: selected });
+                    if (revision === viewRevision.current) select("");
+                  });
+                },
+                !!busy,
+              )}
+            </div>
+          </Modal>
         </div>
       ) : (
         <>
           <nav className="skill-nav" aria-label={label("title")}>
-            {btn("browse", () => setMine(false))}
-            {btn("mine", () => setMine(true))}
+            {btn("browse", () => {
+              setMine(false);
+              setCategory("");
+            })}
+            {btn("mine", () => {
+              setMine(true);
+              setCategory("");
+            })}
             {btn("newCustom", () => {
               select("");
               setCustomId("");
               setCustomDescription("");
+              setCustomCategory("other");
               setCustomBody("");
               setEditing(true);
             })}
           </nav>
+          {mine && data?.customDir && (
+            // The user's own Skills are plain files, so the folder can be
+            // handed to another agent to edit and improve them.
+            <p className="skill-custom-dir">
+              {label("customDirHint")} <code>{data.customDir}</code>
+            </p>
+          )}
           {updateReport && (
             <>
               <p role="status">
@@ -810,7 +960,7 @@ export function SkillLibrary() {
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
             >
-              {["", "installed", "update", "export"].map((f) => (
+              {["", "installed", "custom", "update", "export"].map((f) => (
                 <option key={f} value={f}>
                   {label(f || "status")}
                 </option>
@@ -824,15 +974,16 @@ export function SkillLibrary() {
                 {query && btn("clear", () => setQuery(""))}
               </p>
             )}
-          {[...new Set(filtered.map((s) => s.category + "/" + s.group))].map(
-            (group) => (
+          {[...new Set(filtered.map(groupKey))]
+            .sort((a, b) => groupRank(a) - groupRank(b))
+            .map((group) => (
               <div key={group} className="pt-5">
                 <h3 className="mb-3 text-sm font-semibold">
                   {groupHeading(group)}
                 </h3>
                 <div className="skill-list">
                   {filtered
-                    .filter((s) => s.category + "/" + s.group === group)
+                    .filter((s) => groupKey(s) === group)
                     .map((s) => (
                       <button
                         key={s.id}
@@ -860,6 +1011,14 @@ export function SkillLibrary() {
                             {s.description}
                           </p>
                         </div>
+                        {!mine && customIds.has(s.id) && (
+                          // The user already keeps their own version of this
+                          // official Skill, so the official entry is only a
+                          // reference here.
+                          <span className="skill-badge">
+                            {label("customized")}
+                          </span>
+                        )}
                         <span className="skill-clients justify-end">
                           {s.agents.map((a) => (
                             <span
@@ -870,7 +1029,9 @@ export function SkillLibrary() {
                               )}
                               title={label(
                                 clientInstalled(s.id, a)
-                                  ? (a === "claude" ? "exported" : "installed")
+                                  ? a === "claude"
+                                    ? "exported"
+                                    : "installed"
                                   : "notInstalled",
                               )}
                             >
@@ -890,8 +1051,7 @@ export function SkillLibrary() {
                     ))}
                 </div>
               </div>
-            ),
-          )}
+            ))}
         </>
       )}
       {/* Row click opens this lightweight preview: it shows what the skill
@@ -912,6 +1072,13 @@ export function SkillLibrary() {
               {previewSkill.description}
             </p>
             <p className="text-xs text-kw-text-muted">{previewSkill.version}</p>
+            {previewForked && (
+              // The user keeps their own copy of this official id, so the
+              // preview only describes it instead of offering an install.
+              <p className="text-xs text-kw-text-muted">
+                {label("customizedNotice")}
+              </p>
+            )}
             <div className="skill-clients pt-1">
               {previewSkill.agents.map((a) => (
                 <span
@@ -922,7 +1089,9 @@ export function SkillLibrary() {
                   )}
                   title={label(
                     clientInstalled(previewSkill.id, a)
-                      ? (a === "claude" ? "exported" : "installed")
+                      ? a === "claude"
+                        ? "exported"
+                        : "installed"
                       : "notInstalled",
                   )}
                 >
@@ -952,6 +1121,7 @@ export function SkillLibrary() {
                   }
                   disabled={
                     !!busy ||
+                    previewForked ||
                     (previewAgent !== "claude" &&
                       (previewReset ||
                         (previewAgentInstalled && !previewUpdate)))
@@ -996,7 +1166,11 @@ export function SkillLibrary() {
                       }
                     >
                       {previewAgents.map((a) => (
-                        <option key={a} value={a} className="bg-kw-bg-input text-kw-text-primary">
+                        <option
+                          key={a}
+                          value={a}
+                          className="bg-kw-bg-input text-kw-text-primary"
+                        >
                           {clientName(a)}
                         </option>
                       ))}

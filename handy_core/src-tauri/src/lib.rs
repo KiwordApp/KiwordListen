@@ -881,6 +881,7 @@ pub fn run(cli_args: CliArgs) {
             listen::skills::read_listen_skill_prompt,
             listen::skills::listen_skill_snapshot,
             listen::skills::save_listen_custom_skill,
+            listen::skills::restore_listen_skill,
             listen::skills::refresh_listen_skills,
             listen::skills::manage_listen_skill,
             listen::skills::update_listen_skills,

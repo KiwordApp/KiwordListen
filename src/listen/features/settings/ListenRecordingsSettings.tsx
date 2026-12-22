@@ -20,11 +20,11 @@ export const ListenRecordingsSettings: React.FC = () => {
   const options = [
     {
       value: "unlimited",
-      label: t("listen.settings.recordings.retentionUnlimited"),
+      label: t("listen.settings.recordings.retention.unlimited"),
     },
     ...RETENTION_DAYS.map((days) => ({
       value: String(days),
-      label: t("listen.settings.recordings.retentionDays", { count: days }),
+      label: t("listen.settings.recordings.retention.days", { count: days }),
     })),
   ];
 

@@ -1501,6 +1501,18 @@ async saveListenCustomSkill(skill: CustomSkill) : Promise<Result<null, string>> 
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Returns a forked Skill to the official catalog version: removes the
+ * user-owned copy and reconnects every client to the official one.
+ */
+async restoreListenSkill(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("restore_listen_skill", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async refreshListenSkills() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("refresh_listen_skills") };
@@ -2185,7 +2197,13 @@ export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
  * `emails` are the addresses the user typed by hand (D4).
  */
 export type ContactEntry = { id: number; name: string; kind: string; is_self: boolean; emails: string[] }
-export type CustomSkill = { id: string; description: string; body: string }
+export type CustomSkill = { id: string; description: string; body: string; 
+/**
+ * Category the library groups this Skill under. Records written before
+ * this field existed deserialize to an empty string and fall back to a
+ * neutral category in the UI.
+ */
+category?: string }
 export type CustomSounds = { start: boolean; stop: boolean }
 export type GpuDeviceOption = { id: string; name: string; total_vram_mb: number }
 export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; 
@@ -2664,7 +2682,13 @@ export type SkillRecord = { skill: Skill; location: string; files: Partial<{ [ke
  * Registration state of one skill across the four agent targets.
  */
 export type SkillRegistration = { codex: boolean; codexIntact: boolean; claudeExport: boolean; claudeCode: boolean; claudeCodeIntact: boolean; workbuddy: boolean; workbuddyIntact: boolean; codexLinked: boolean; claudeCodeLinked: boolean; workbuddyLinked: boolean; codexUpdate: boolean; claudeCodeUpdate: boolean; workbuddyUpdate: boolean; codexResettable: boolean; claudeCodeResettable: boolean; workbuddyResettable: boolean }
-export type SkillSnapshot = { cache: Cache | null; records: Records; intact: string[]; updates: string[]; newZips: string[]; registrations: Partial<{ [key in string]: SkillRegistration }>; clients: Clients; mcp: Partial<{ [key in string]: string }>; customSkills: CustomSkill[] }
+export type SkillSnapshot = { cache: Cache | null; records: Records; intact: string[]; updates: string[]; newZips: string[]; registrations: Partial<{ [key in string]: SkillRegistration }>; clients: Clients; mcp: Partial<{ [key in string]: string }>; customSkills: CustomSkill[]; 
+/**
+ * Folder holding the user's own Skills as plain files. Another agent can
+ * be pointed at it to edit and improve them, so the UI shows this path as
+ * a hint instead of hardcoding it.
+ */
+customDir: string }
 export type SoundTheme = "marimba" | "pop" | "custom"
 /**
  * Speaker-attribution grey release (design D10). `off` keeps UIA attribution

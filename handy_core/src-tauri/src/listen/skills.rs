@@ -54,11 +54,23 @@ fn shared_store(app: &AppHandle) -> Result<Managed, String> {
     let data = store(app)?.data.join("shared");
     Ok(Managed { root: data.join("skills"), data })
 }
+// User-owned Skills live outside application data so another agent can be
+// granted access to this folder and edit them into the user's own versions.
+fn custom_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app
+        .path()
+        .home_dir()
+        .map_err(|e| e.to_string())?
+        .join("kiword")
+        .join("listen")
+        .join("skills"))
+}
 fn local_links(app: &AppHandle) -> Result<listen_skill_management::local_links::LocalLinks, String> {
     let profile = app.path().home_dir().map_err(|e| e.to_string())?;
     let shared = shared_store(app)?;
     Ok(listen_skill_management::local_links::LocalLinks {
         shared: shared.root,
+        custom: custom_dir(app)?,
         state: shared.data.join("links.json"),
         targets: [("codex".into(), clients::skills_dir(&profile)),
             ("claude-code".into(), clients::claude_code_skills_dir(&profile)),
@@ -66,8 +78,18 @@ fn local_links(app: &AppHandle) -> Result<listen_skill_management::local_links::
     })
 }
 fn custom_store(app: &AppHandle) -> Result<listen_skill_management::custom::CustomStore, String> {
-    let shared = shared_store(app)?;
-    Ok(listen_skill_management::custom::CustomStore { root: shared.root, state: shared.data.join("custom.json") })
+    Ok(listen_skill_management::custom::CustomStore {
+        root: custom_dir(app)?,
+        state: store(app)?.data.join("custom.json"),
+    })
+}
+fn client_store(app: &AppHandle, client: &str) -> Result<Managed, String> {
+    match client {
+        "codex" => store(app),
+        "claude-code" => claude_code_store(app),
+        "workbuddy" => workbuddy_store(app),
+        _ => Err("unknown client".into()),
+    }
 }
 fn mcp_status(app: &AppHandle, agent: &str) -> &'static str {
     let path = if agent == "claude" {
@@ -134,6 +156,10 @@ pub struct SkillSnapshot {
     clients: clients::Clients,
     mcp: std::collections::BTreeMap<String, String>,
     custom_skills: Vec<listen_skill_management::custom::CustomSkill>,
+    /// Folder holding the user's own Skills as plain files. Another agent can
+    /// be pointed at it to edit and improve them, so the UI shows this path as
+    /// a hint instead of hardcoding it.
+    custom_dir: String,
 }
 
 /// Registration state of one skill across the four agent targets.
@@ -339,6 +365,11 @@ fn load_installed_for(app: &AppHandle, only_id: Option<&str>) -> Result<Installe
             .filter(|key| only_id.is_none_or(|id| key == id))
             .collect();
         for id in &link_ids {
+            // A forked Skill is linked to its user-owned copy, not to the
+            // official one, so the official record must not be merged in.
+            if links.user_owned(id) {
+                continue;
+            }
             if let Some(r) = shared_records.codex.get(id) {
                 records.codex.entry(id.clone()).or_insert_with(|| r.clone());
             }
@@ -505,6 +536,7 @@ pub async fn listen_skill_snapshot(app: AppHandle) -> Result<SkillSnapshot, Stri
             .map(|a| (a.to_owned(), mcp_status(&app, a).to_owned()))
             .collect(),
         custom_skills: custom_skills.into_values().collect(),
+        custom_dir: custom_dir(&app)?.to_string_lossy().into_owned(),
     })
 }
 #[tauri::command]
@@ -512,14 +544,64 @@ pub async fn listen_skill_snapshot(app: AppHandle) -> Result<SkillSnapshot, Stri
 pub async fn save_listen_custom_skill(app: AppHandle, skill: listen_skill_management::custom::CustomSkill) -> Result<(), String> {
     let _guard = ACCESS.lock().await;
     let custom = custom_store(&app)?;
-    if !custom.list()?.contains_key(&skill.id) {
-        let shared = shared_store(&app)?;
-        if shared.records()?.codex.contains_key(&skill.id)
-            || releases(&store(&app)?)?.cached().is_some_and(|c| c.catalog.skills.iter().any(|s| s.id == skill.id)) {
-            return Err("skill name conflicts with an official skill".into());
+    if custom.list()?.contains_key(&skill.id) {
+        return custom.put(skill);
+    }
+    listen_skill_management::custom::validate(&skill)?;
+    let id = skill.id.clone();
+    let links = local_links(&app)?;
+    // A user-owned Skill reusing an official id (a fork) replaces the installed
+    // official copy instead of shadowing a second install: take the official
+    // copy out first, write the user-owned one, then reconnect the same clients.
+    let mut installed = Vec::new();
+    for client in ["codex", "claude-code", "workbuddy"] {
+        let m = client_store(&app, client)?;
+        m.recover()?;
+        m.recover_migration(&links)?;
+        let linked = links.ids(client)?.contains(&id);
+        let legacy = m.records()?.codex.get(&id).cloned();
+        if let Some(r) = &legacy {
+            m.change(&r.skill, None)?;
+        }
+        if linked {
+            links.unregister(&id, client)?;
+        }
+        if linked || legacy.is_some() {
+            installed.push(client);
         }
     }
-    custom.put(skill)
+    custom.put(skill)?;
+    for client in installed {
+        links.register(&id, client)?;
+    }
+    Ok(())
+}
+/// Returns a forked Skill to the official catalog version: removes the
+/// user-owned copy and reconnects every client to the official one.
+#[tauri::command]
+#[specta::specta]
+pub async fn restore_listen_skill(app: AppHandle, id: String) -> Result<(), String> {
+    let _guard = ACCESS.lock().await;
+    let custom = custom_store(&app)?;
+    if !custom.list()?.contains_key(&id) {
+        return Err("unknown user skill".into());
+    }
+    let links = local_links(&app)?;
+    let installed: Vec<_> = ["codex", "claude-code", "workbuddy"]
+        .into_iter()
+        .filter(|client| links.ids(client).is_ok_and(|ids| ids.contains(&id)))
+        .collect();
+    for client in &installed {
+        links.unregister(&id, *client)?;
+    }
+    custom.remove(&id)?;
+    // The official copy is left in place by a fork, so reconnecting is offline.
+    if links.effective(&id).is_dir() {
+        for client in installed {
+            links.register(&id, client)?;
+        }
+    }
+    Ok(())
 }
 #[tauri::command]
 #[specta::specta]

@@ -8,6 +8,11 @@ pub struct CustomSkill {
     pub id: String,
     pub description: String,
     pub body: String,
+    /// Category the library groups this Skill under. Records written before
+    /// this field existed deserialize to an empty string and fall back to a
+    /// neutral category in the UI.
+    #[serde(default)]
+    pub category: String,
 }
 
 pub struct CustomStore {
@@ -18,6 +23,24 @@ pub struct CustomStore {
 fn render(skill: &CustomSkill) -> Result<String, String> {
     let description = serde_json::to_string(skill.description.trim()).map_err(|e| e.to_string())?;
     Ok(format!("---\nname: {}\ndescription: {}\n---\n\n{}\n", skill.id, description, skill.body))
+}
+
+/// Rejects names and payloads that must never reach disk, so a caller can
+/// check a user-owned Skill before touching any other install of the same id.
+pub fn validate(skill: &CustomSkill) -> Result<(), String> {
+    if !identifier(&skill.id) || skill.id.len() > 64 || !crate::package::component(&skill.id) {
+        return Err("invalid skill name".into());
+    }
+    if skill.description.trim().is_empty()
+        || skill.description.len() > 1024
+        || skill.body.len() > 1024 * 1024
+    {
+        return Err("invalid skill description or content".into());
+    }
+    if skill.category.len() > 64 {
+        return Err("invalid skill category".into());
+    }
+    Ok(())
 }
 
 impl CustomStore {
@@ -49,15 +72,7 @@ impl CustomStore {
     }
 
     pub fn put(&self, skill: CustomSkill) -> Result<(), String> {
-        if !identifier(&skill.id) || skill.id.len() > 64 || !crate::package::component(&skill.id) {
-            return Err("invalid skill name".into());
-        }
-        if skill.description.trim().is_empty()
-            || skill.description.len() > 1024
-            || skill.body.len() > 1024 * 1024
-        {
-            return Err("invalid skill description or content".into());
-        }
+        validate(&skill)?;
         let mut records = self.records()?;
         fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
         let root = fs::symlink_metadata(&self.root).map_err(|e| e.to_string())?;
@@ -79,10 +94,8 @@ impl CustomStore {
             if file.file_type().is_symlink() || !file.is_file() {
                 return Err("user skill file changed".into());
             }
-            let previous = records.get(&skill.id).ok_or("missing user skill record")?;
-            if fs::read(dir.join("SKILL.md")).map_err(|e| e.to_string())? != render(previous)?.as_bytes() {
-                return Err("user skill changed outside Kiword Listen; review it before editing".into());
-            }
+            // Disk is the source of truth: an edit made outside Kiword Listen
+            // (for example by another agent) is accepted and overwritten here.
         } else {
             fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
             fs::create_dir(&dir).map_err(|_| "skill name already exists".to_string())?;
@@ -97,6 +110,29 @@ impl CustomStore {
             .map_err(|e| e.to_string())?;
         records.insert(skill.id.clone(), skill);
         save(&self.state, &records)
+    }
+
+    /// Deletes a user-owned Skill and its record, restoring the record first if
+    /// the state file cannot be written so `list` never points at a missing
+    /// directory.
+    pub fn remove(&self, id: &str) -> Result<(), String> {
+        let mut records = self.records()?;
+        if !records.contains_key(id) {
+            return Err("unknown user skill".into());
+        }
+        let dir = self.root.join(id);
+        let metadata = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err("user skill directory changed".into());
+        }
+        let backup = self.root.join(format!(".kiword-removed-{id}"));
+        fs::rename(&dir, &backup).map_err(|e| e.to_string())?;
+        records.remove(id);
+        if let Err(error) = save(&self.state, &records) {
+            let _ = fs::rename(&backup, &dir);
+            return Err(error);
+        }
+        fs::remove_dir_all(&backup).map_err(|e| e.to_string())
     }
 }
 
@@ -114,6 +150,7 @@ mod tests {
             id: "personal-example".into(),
             description: "Example".into(),
             body: "First".into(),
+            category: "meeting".into(),
         };
         store.put(skill.clone()).unwrap();
         fs::create_dir(store.root.join("foreign")).unwrap();
@@ -133,11 +170,42 @@ mod tests {
                 .contains("Updated")
         );
         assert_eq!(store.list().unwrap()["personal-example"].body, "Updated");
+        // The category round-trips through the state file.
+        assert_eq!(store.list().unwrap()["personal-example"].category, "meeting");
         let path = store.root.join("personal-example/SKILL.md");
         let externally_edited = fs::read_to_string(&path).unwrap().replace("Updated", "External change");
         fs::write(&path, &externally_edited).unwrap();
-        let stale = CustomSkill { id: "personal-example".into(), description: "Example".into(), body: "Stale edit".into() };
-        assert!(store.put(stale).is_err());
-        assert_eq!(fs::read_to_string(path).unwrap(), externally_edited);
+        // An edit made outside Kiword Listen is listed as-is, then accepted and
+        // overwritten on the next save (disk is the source of truth).
+        assert_eq!(store.list().unwrap()["personal-example"].body, "External change");
+        let stale = CustomSkill {
+            id: "personal-example".into(),
+            description: "Example".into(),
+            body: "Stale edit".into(),
+            category: "meeting".into(),
+        };
+        store.put(stale).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("Stale edit"));
+    }
+
+    #[test]
+    fn remove_deletes_the_skill_and_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CustomStore {
+            root: dir.path().join("skills"),
+            state: dir.path().join("state/custom.json"),
+        };
+        let skill = CustomSkill {
+            id: "personal-example".into(),
+            description: "Example".into(),
+            body: "Body".into(),
+            category: "other".into(),
+        };
+        store.put(skill).unwrap();
+        store.remove("personal-example").unwrap();
+        assert!(!store.root.join("personal-example").exists());
+        assert!(store.list().unwrap().is_empty());
+        // Removing an unknown skill is an error, not a silent no-op.
+        assert!(store.remove("personal-example").is_err());
     }
 }

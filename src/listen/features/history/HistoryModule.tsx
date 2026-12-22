@@ -3,7 +3,14 @@
 // cascading delete. The detail view renders the shared record tabs
 // (Transcript / My Note / AI Summary / Todo List) from features/record.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -1250,12 +1257,16 @@ export function HistoryModule({
   openMeetingId = null,
   onMeetingOpened,
   onOpenSkills,
+  onImmersiveChange,
 }: {
   /** A meeting the People page asked to open (D7); consumed once. */
   openMeetingId?: number | null;
   onMeetingOpened?: () => void;
   /** Opens the Skills plaza from the detail view's skill picker. */
   onOpenSkills?: () => void;
+  /** Reports whether a meeting detail is open, so the shell can hide its
+   *  navigation for a focused, full-width view. */
+  onImmersiveChange?: (immersive: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
   const [meetings, setMeetings] = useState<MeetingSummary[] | null>(null);
@@ -1373,6 +1384,12 @@ export function HistoryModule({
     void openDetailRef.current(openMeetingId);
     onMeetingOpenedRef.current?.();
   }, [openMeetingId]);
+
+  // A requested `openMeetingId` counts as an open detail before it finishes
+  // loading, so the shell never flashes its navigation during the hand-off.
+  useLayoutEffect(() => {
+    onImmersiveChange?.(detail !== null || openMeetingId !== null);
+  }, [detail, openMeetingId, onImmersiveChange]);
 
   const confirmDelete = async () => {
     if (!deleteTarget) return;

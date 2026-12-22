@@ -24,6 +24,7 @@ import { PeopleModule } from "@listen/features/people/PeopleModule";
 import { KiwordButton } from "./components/KiwordButton";
 import { KiwordLogo } from "./components/icons/KiwordLogo";
 import { ListenDropOverlay } from "./components/ListenDropOverlay";
+import { CopyContextMenu } from "./components/CopyContextMenu";
 import { cn } from "./utils/cn";
 
 // Top-level kiword shell (design §3.4 ①): the whole product is kiword. The
@@ -124,6 +125,11 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
     return () => window.clearInterval(timer);
   }, []);
   const [active, setActive] = useState<ListenModule>("home");
+  // A module's nested (second-level) view — a meeting/person/skill detail, or a
+  // live session — hides the left navigation so the content fills the window
+  // and the view's own top-left back control returns to the shell. Each module
+  // reports its state through `onImmersiveChange`.
+  const [immersive, setImmersive] = useState(false);
   const [settingsSection, setSettingsSection] =
     useState<SidebarSection>("general");
   // A meeting the People page asked History to open (D7); consumed once History
@@ -157,7 +163,10 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
     <div className="kiword-theme flex h-screen cursor-default bg-kw-bg-page text-kw-text-primary">
       <nav
         aria-label={t("listen.app.navAriaLabel")}
-        className="flex w-56 shrink-0 select-none flex-col gap-1 border-e border-kw-border bg-kw-bg-card p-3"
+        className={cn(
+          "flex w-56 shrink-0 select-none flex-col gap-1 border-e border-kw-border bg-kw-bg-card p-3",
+          immersive && "hidden",
+        )}
       >
         <div className="px-2 pb-4 pt-2">
           <KiwordLogo />
@@ -201,7 +210,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             </div>
           </div>
         ) : active === "skills" ? (
-          <SkillLibrary />
+          <SkillLibrary onImmersiveChange={setImmersive} />
         ) : active === "meeting" ? (
           // A completed session opens its own transcript in History (design
           // §State Model); without a meeting id it falls back to the list.
@@ -215,20 +224,26 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             }}
             pendingImportPath={pendingImportPath}
             onImportPathConsumed={() => setPendingImportPath(null)}
+            onImmersiveChange={setImmersive}
           />
         ) : active === "history" ? (
           <HistoryModule
             openMeetingId={historyMeetingId}
             onMeetingOpened={() => setHistoryMeetingId(null)}
             onOpenSkills={() => setActive("skills")}
+            onImmersiveChange={setImmersive}
           />
         ) : active === "people" ? (
-          <PeopleModule onOpenMeeting={openMeeting} />
+          <PeopleModule
+            onOpenMeeting={openMeeting}
+            onImmersiveChange={setImmersive}
+          />
         ) : null}
       </main>
       {/* A dropped file imports into a Listen meeting, not Handy's
           transcription history (openspec: add-listen-audio-import). */}
       <ListenDropOverlay onFiles={handleDropped} />
+      <CopyContextMenu />
     </div>
   );
 }

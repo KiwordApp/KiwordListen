@@ -7,6 +7,15 @@ import { KiwordButton } from "../../ui/components/KiwordButton";
 type Source = { id: string; name: string; version: string; sha256: string };
 const previews = new Map<string, string>();
 
+/** Reads an official Skill's body with its frontmatter stripped. */
+export async function readOfficialBody(skill: Source): Promise<string> {
+  const raw = await invoke<string>("read_listen_skill_prompt", {
+    id: skill.id,
+    version: skill.version,
+  });
+  return raw.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+}
+
 export function OfficialPrompt({
   skill,
 }: {
@@ -23,11 +32,7 @@ export function OfficialPrompt({
     try {
       let text = previews.get(skill.sha256);
       if (text === undefined) {
-        const raw = await invoke<string>("read_listen_skill_prompt", {
-          id: skill.id,
-          version: skill.version,
-        });
-        text = raw.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+        text = await readOfficialBody(skill);
         previews.set(skill.sha256, text);
       }
       setBody(text);

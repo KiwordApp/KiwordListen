@@ -4,7 +4,7 @@
 // source of truth; local state is limited to the fetched process list, the
 // selected source, the in-flight action, and a transient error line.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   FileAudio,
@@ -81,6 +81,9 @@ interface MeetingModuleProps {
   /** Called once the pending import has been handled, so the shell can clear
    *  it. */
   onImportPathConsumed?: () => void;
+  /** Reports whether a live session is on screen, so the shell can hide its
+   *  navigation and give the transcript the full width. */
+  onImmersiveChange?: (immersive: boolean) => void;
 }
 
 export function MeetingModule({
@@ -88,6 +91,7 @@ export function MeetingModule({
   onOpenModelSettings,
   pendingImportPath = null,
   onImportPathConsumed,
+  onImmersiveChange,
 }: MeetingModuleProps) {
   const { t } = useTranslation();
 
@@ -178,6 +182,13 @@ export function MeetingModule({
     true,
     session?.mic_unavailable,
   );
+  // A live session (recording/paused/finalizing) is a focused, second-level
+  // view: report it so the shell hides its navigation while the transcript
+  // owns the window.
+  useLayoutEffect(() => {
+    onImmersiveChange?.(activeState || state === "finalizing");
+  }, [activeState, state, onImmersiveChange]);
+
   // Initialize from the backend so a session started elsewhere (or before
   // a remount) is reflected immediately.
   useEffect(() => {

@@ -460,7 +460,8 @@ mod tests {
         let shared = Managed { root: t.path().join("shared/skills"), data: t.path().join("shared") };
         shared.change(&skill, Some(&package)).unwrap();
         let links = crate::local_links::LocalLinks {
-            shared: shared.root.clone(), state: t.path().join("shared/links.json"),
+            shared: shared.root.clone(), custom: t.path().join("custom"),
+            state: t.path().join("shared/links.json"),
             targets: BTreeMap::from([("codex".into(), legacy.root.clone())]),
         };
         legacy.change(&skill, Some(&package)).unwrap();
@@ -479,7 +480,7 @@ mod tests {
         legacy.change(&skill, Some(&package)).unwrap();
         let shared = Managed { root: t.path().join("shared/skills"), data: t.path().join("shared") };
         shared.change(&skill, Some(&package)).unwrap();
-        let links = crate::local_links::LocalLinks { shared: shared.root.clone(), state: t.path().join("shared/links.json"), targets: BTreeMap::from([("codex".into(), legacy.root.clone())]) };
+        let links = crate::local_links::LocalLinks { shared: shared.root.clone(), custom: t.path().join("custom"), state: t.path().join("shared/links.json"), targets: BTreeMap::from([("codex".into(), legacy.root.clone())]) };
         let previous = legacy.records().unwrap().codex[&skill.id].clone();
         save(&legacy.data.join("migration.json"), &MigrationJournal { id: skill.id.clone(), client: "codex".into(), previous }).unwrap();
         fs::rename(legacy.root.join(&skill.id), legacy.root.join(format!(".kiword-migration-{}", skill.id))).unwrap();

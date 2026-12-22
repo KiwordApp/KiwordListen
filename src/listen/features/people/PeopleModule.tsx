@@ -7,7 +7,7 @@
 // meeting as ListenSpeakersChangedEvent, so the page reloads on that instead of
 // polling.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowLeft, Mail, Merge, Pencil, Trash2, UserPlus, X } from "lucide-react";
 import { commands, events } from "@/bindings";
@@ -345,8 +345,12 @@ function PersonDetailView({
 
 export function PeopleModule({
   onOpenMeeting,
+  onImmersiveChange,
 }: {
   onOpenMeeting?: (meetingId: number) => void;
+  /** Reports whether a person detail is open, so the shell can hide its
+   *  navigation for a focused, full-width view. */
+  onImmersiveChange?: (immersive: boolean) => void;
 }) {
   const { t } = useTranslation();
   const [people, setPeople] = useState<PersonOverview[] | null>(null);
@@ -355,6 +359,10 @@ export function PeopleModule({
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [error, setError] = useState<string | null>(null);
   const selectedId = detail?.id ?? null;
+
+  useLayoutEffect(() => {
+    onImmersiveChange?.(detail !== null);
+  }, [detail, onImmersiveChange]);
 
   const loadList = useCallback(async () => {
     const res = await commands.listListenPeople();

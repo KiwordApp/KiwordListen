@@ -65,6 +65,7 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
       id: string;
       description: string;
       body: string;
+      category?: string;
     }>,
     mcp: { codex: "configured" },
     intact: [] as string[],
@@ -79,7 +80,11 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
   });
   mockIPC(async (cmd, args) => {
     if (cmd === "get_mcp_status")
-      return { codex: "installed", claudeCode: "not-installed", claudeDesktop: "unavailable" };
+      return {
+        codex: "installed",
+        claudeCode: "not-installed",
+        claudeDesktop: "unavailable",
+      };
     if (cmd === "read_listen_skill_prompt")
       return "---\nname: recap\n---\nSummarize decisions.";
     if (cmd === "listen_skill_snapshot")
@@ -106,8 +111,8 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
-  const click = async (label: string) => {
-    const buttons = Array.from(host.querySelectorAll("button"));
+  const click = async (label: string, scope: Element = host) => {
+    const buttons = Array.from(scope.querySelectorAll("button"));
     if (label === "Back") buttons.reverse();
     const button =
       buttons.find((b) => b.textContent === label) ??
@@ -147,7 +152,8 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await click("Meeting recap");
-    await click("Details");
+    // The preview card is portalled to the body, so look it up there.
+    await click("Details", document.body);
     await click("View prompt");
     expect(host.querySelector("pre")?.textContent).toBe("Summarize decisions.");
     await click("Copy prompt");
@@ -173,6 +179,11 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
     await act(async () => readSkillSnapshot());
     await click("Create Skill");
     const fields = host.querySelectorAll("input, textarea");
+    const categoryField = host.querySelector<HTMLSelectElement>("select")!;
+    await act(async () => {
+      categoryField.value = "meeting";
+      categoryField.dispatchEvent(new Event("change", { bubbles: true }));
+    });
     await act(async () => {
       for (const [field, value] of [
         [fields[0], "personal-example"],
@@ -192,6 +203,7 @@ test("a catalog user can browse, filter, read a prompt, configure MCP and create
     });
     await click("Save Skill");
     expect(snapshot.customSkills[0]?.id).toBe("personal-example");
+    expect(snapshot.customSkills[0]?.category).toBe("meeting");
     expect(host.textContent).toContain("Your local Skill");
   } finally {
     await act(async () => root.unmount());
@@ -247,6 +259,7 @@ function skillFixture() {
     intact: [] as string[],
     newZips: [],
     customSkills: [] as SkillSnapshot["customSkills"],
+    customDir: "/home/user/kiword/listen/skills",
   };
   return { snapshot, skill, registration };
 }
@@ -313,7 +326,8 @@ async function openSkill(host: Element, name = "Skill A") {
   expect(row).toBeDefined();
   await act(async () => row!.click());
   // The row opens a preview card; the full detail view is one step further.
-  await clickButton(host, "Details");
+  // Modal content is portalled to the body, outside the rendered host.
+  await clickButton(document.body, "Details");
 }
 
 test("preview actions apply only to the chosen agent", async () => {
@@ -324,22 +338,35 @@ test("preview actions apply only to the chosen agent", async () => {
   registration.claudeCodeUpdate = true;
   snapshot.updates.push("a");
   const manage = mock((_cmd: string, _args: unknown) => undefined);
-  await withSkillsPage(snapshot, async (host) => {
-    await act(async () => host.querySelector<HTMLButtonElement>(".skill-row")!.click());
-    expect(buttonIn(host, "Installed for Codex")?.disabled).toBe(true);
-    const picker = host.querySelector<HTMLSelectElement>("[role=dialog] select")!;
-    for (const [agent, text, action] of [
-      ["claude-code", "Update for Claude Code", "install-claude-code"],
-      ["claude", "Export ZIP for Claude Desktop", "export"],
-    ]) {
-      await act(async () => {
-        picker.value = agent;
-        picker.dispatchEvent(new Event("change", { bubbles: true }));
-      });
-      await clickButton(host, text);
-      expect(manage).toHaveBeenCalledWith("manage_listen_skill", { id: "a", action });
-    }
-  }, manage);
+  await withSkillsPage(
+    snapshot,
+    async (host) => {
+      await act(async () =>
+        host.querySelector<HTMLButtonElement>(".skill-row")!.click(),
+      );
+      expect(buttonIn(document.body, "Installed for Codex")?.disabled).toBe(
+        true,
+      );
+      const picker = document.body.querySelector<HTMLSelectElement>(
+        "[role=dialog] select",
+      )!;
+      for (const [agent, text, action] of [
+        ["claude-code", "Update for Claude Code", "install-claude-code"],
+        ["claude", "Export ZIP for Claude Desktop", "export"],
+      ]) {
+        await act(async () => {
+          picker.value = agent;
+          picker.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        await clickButton(document.body, text);
+        expect(manage).toHaveBeenCalledWith("manage_listen_skill", {
+          id: "a",
+          action,
+        });
+      }
+    },
+    manage,
+  );
 });
 
 test("Claude Code installation is available when no clients are detected", async () => {
@@ -458,7 +485,7 @@ test("modified official skills offer confirmed reset and only linked copies allo
       expect(buttonIn(host, "Update available")).toBeUndefined();
       const title = "Reset to official version";
       await clickButton(host, title);
-      const dialog = () => host.querySelector('[role="dialog"]')!;
+      const dialog = () => document.body.querySelector('[role="dialog"]')!;
       expect(dialog().textContent).toContain(en.listen.skills.resetWarning);
       await clickButton(dialog(), "Cancel");
       expect(dialog()).toBeNull();
@@ -512,7 +539,7 @@ test("Claude Code can reset a changed linked copy and repair a missing copy", as
       expect(buttonIn(host, "Install")).toBeUndefined();
       const title = "Reset to official version";
       await clickButton(host, title);
-      await clickButton(host.querySelector('[role="dialog"]')!, title);
+      await clickButton(document.body.querySelector('[role="dialog"]')!, title);
       expect(reset).toHaveBeenCalledWith("reset_listen_skill", {
         id: "a",
         agent: "claude-code",
@@ -539,7 +566,11 @@ test("Claude Code MCP status is reused across skills and rechecked on demand and
   const probe = mock(async (cmd: string) => {
     expect(cmd).toBe("get_mcp_status");
     await pending;
-    return { codex: "installed", claudeCode: "not-installed", claudeDesktop: "unavailable" };
+    return {
+      codex: "installed",
+      claudeCode: "not-installed",
+      claudeDesktop: "unavailable",
+    };
   });
   await withSkillsPage(
     snapshot,
@@ -592,6 +623,72 @@ test("catalog checks skip all IPC for fresh snapshots and refresh a stale catalo
     clearMocks();
     await GlobalRegistrator.unregister();
   }
+});
+
+test("a user-owned copy shadows the official entry and can be restored", async () => {
+  const { snapshot } = skillFixture();
+  snapshot.clients.codex_cli = true;
+  snapshot.customSkills.push({ id: "a", description: "Local", body: "Mine" });
+  const restore = mock((_cmd: string, _args: unknown) => undefined);
+  await withSkillsPage(
+    snapshot,
+    async (host) => {
+      // The catalog row marks the shadowed official entry instead of hiding it.
+      expect(host.textContent).toContain(en.listen.skills.customized);
+      await openSkill(host);
+      expect(host.textContent).toContain(en.listen.skills.customizedNotice);
+      // Installing the official copy again would duplicate the local one.
+      expect(buttonIn(host, "Install")).toBeUndefined();
+      const title = en.listen.skills.restoreOfficial;
+      await clickButton(host, title);
+      const dialog = () => document.body.querySelector('[role="dialog"]')!;
+      expect(dialog().textContent).toContain(en.listen.skills.restoreWarning);
+      await clickButton(dialog(), "Cancel");
+      expect(dialog()).toBeNull();
+      expect(restore).not.toHaveBeenCalled();
+      await clickButton(host, title);
+      await clickButton(dialog(), title);
+      expect(restore).toHaveBeenCalledWith("restore_listen_skill", { id: "a" });
+    },
+    restore,
+  );
+});
+
+test("My Skills groups by category and filters custom copies by status", async () => {
+  const { snapshot, registration } = skillFixture();
+  registration.claudeCode = true;
+  snapshot.customSkills.push({
+    id: "custom-one",
+    description: "Mine",
+    body: "Instructions",
+  });
+  await withSkillsPage(snapshot, async (host) => {
+    await clickButton(host, "My Skills");
+    // The user's own Skills are plain files, so My Skills points at the folder
+    // they can hand to an agent.
+    expect(host.querySelector(".skill-custom-dir")?.textContent).toContain(
+      snapshot.customDir,
+    );
+    // Same category grouping as the catalog, so "My Skills" stays consistent
+    // with "Browse" instead of splitting into custom and installed groups.
+    const headings = Array.from(host.querySelectorAll("h3")).map(
+      (heading) => heading.textContent,
+    );
+    expect(headings).toContain(
+      `${en.listen.skills.other} · ${en.listen.skills.after}`,
+    );
+    expect(headings).toContain(
+      `${en.listen.skills.meeting} · ${en.listen.skills.after}`,
+    );
+    // The status filter narrows the list to the user's own copies.
+    const select = host.querySelectorAll<HTMLSelectElement>("select")[1];
+    await act(async () => {
+      select.value = "custom";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(host.textContent).toContain("/custom-one");
+    expect(host.textContent).not.toContain("Skill A");
+  });
 });
 
 test("skills navigation badge follows the number of updates", async () => {
