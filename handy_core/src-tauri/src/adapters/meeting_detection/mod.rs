@@ -173,6 +173,20 @@ pub fn matches_any_executable(executable: &str) -> bool {
         .any(|provider| provider.claims_executable(executable))
 }
 
+/// Confirmed subject for `process_id` at Meeting start, when known: the
+/// Windows monitor's live/one-shot lookup, or `None` when no subject is
+/// available (or off Windows, which has no monitor).
+#[cfg(windows)]
+pub fn current_title(process_id: u32) -> Option<String> {
+    win_monitor::current_title(process_id)
+}
+
+/// Non-Windows builds have no meeting monitor, so no captured subject.
+#[cfg(not(windows))]
+pub fn current_title(_process_id: u32) -> Option<String> {
+    None
+}
+
 /// Number of consecutive positive polls before a meeting counts as started.
 pub const DEBOUNCE_IN: u32 = 2;
 /// Number of consecutive negative polls before a meeting counts as ended.

@@ -27,7 +27,7 @@ use tauri_specta::Event;
 use super::audio_probe::{self, AudioProbe};
 use super::{DebounceState, DebounceTransition, DetectedMeeting, Outcome, ProviderRegistry, SessionAnchor};
 use crate::adapters::win_audio_probe::WinAudioProbe;
-use crate::listen::processes::{enumerate_windows, resolve_executable_names};
+use crate::listen::processes::{enumerate_windows, resolve_executable_names, RawWindow};
 use crate::listen::session::{SessionManager, SessionState};
 use crate::listen::status_overlay;
 
@@ -213,6 +213,29 @@ fn monitor_state() -> &'static Mutex<MonitorState> {
     MONITOR.get_or_init(|| Mutex::new(MonitorState::default()))
 }
 
+impl MonitorState {
+    /// Trimmed, non-empty subject of a live meeting on `process_id`
+    /// (`meeting_started_at` marks a confirmed instance), or `None` when
+    /// the monitor holds no such entry.
+    fn current_title(&self, process_id: u32) -> Option<String> {
+        self.debounce
+            .iter()
+            .find(|((_, pid), entry)| *pid == process_id && entry.meeting_started_at.is_some())
+            .and_then(|(_, entry)| entry.last_title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Drop every debounce slot and the visible prompt (auto-detection
+    /// turned off). Returns whether a prompt was visible so the caller
+    /// hides it.
+    fn clear(&mut self) -> bool {
+        self.debounce.clear();
+        self.prompt.active.take().is_some()
+    }
+}
+
 // Read-only pipeline pieces; safe to share without a mutex.
 static REGISTRY: OnceLock<ProviderRegistry> = OnceLock::new();
 static PROBE: OnceLock<Box<dyn AudioProbe>> = OnceLock::new();
@@ -254,6 +277,70 @@ pub fn dismiss(app: &AppHandle, provider_id: &str, process_id: u32) {
     }
 }
 
+/// Confirmed subject for `process_id` at Meeting start: the live monitor
+/// entry when auto-detection already confirmed it, otherwise a one-shot
+/// window classification that skips the audio gate.
+pub fn current_title(process_id: u32) -> Option<String> {
+    let from_monitor = {
+        let state = monitor_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.current_title(process_id)
+    };
+    from_monitor.or_else(|| one_shot_title(process_id))
+}
+
+/// Drop stale detection state when `auto_detect_meetings` is turned off,
+/// so a previous meeting on a long-lived process can never bleed into a
+/// later manual start.
+pub fn clear(app: &AppHandle) {
+    let had_prompt = {
+        let mut state = monitor_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.clear()
+    };
+    if had_prompt {
+        status_overlay::hide_meeting_prompt(app);
+    }
+}
+
+/// One-shot classification for `process_id` over the current window set.
+fn one_shot_title(process_id: u32) -> Option<String> {
+    let registry = REGISTRY.get_or_init(ProviderRegistry::new);
+    let own_pid = std::process::id();
+    let candidates = enumerate_windows().ok()?;
+    let candidates: Vec<RawWindow> = candidates
+        .into_iter()
+        .filter(|window| window.process_id == process_id)
+        .collect();
+    let candidates = resolve_executable_names(candidates, own_pid);
+    classify_title(registry, &candidates)
+}
+
+/// First trimmed, non-empty `Ambiguous` subject among `candidates`
+/// (already filtered by PID and with executables resolved). The user
+/// explicitly chose this conference process, so the audio gate is skipped.
+fn classify_title(registry: &ProviderRegistry, candidates: &[RawWindow]) -> Option<String> {
+    for window in candidates {
+        let Some(executable) = window.executable_name.as_deref() else {
+            continue;
+        };
+        let Some(inspection) =
+            registry.inspect_all(executable, &window.window_title, window.process_id)
+        else {
+            continue;
+        };
+        if let Outcome::Ambiguous { meeting_title, .. } = inspection.outcome {
+            let trimmed = meeting_title.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Snapshot of the visible start prompt for an overlay webview that
 /// (re)attaches late: the native window is already showing the Prompt form,
 /// but the one-shot `MeetingDetectedEvent` fired before its listeners
@@ -292,6 +379,9 @@ enum Action {
 /// One poll: enumerate → classify → gate → debounce → act.
 fn tick(app: &AppHandle) -> anyhow::Result<()> {
     if !auto_detect_enabled(app) {
+        // Turning detection off must not leave stale entries behind for
+        // long-lived processes (Teams PIDs span many meetings).
+        clear(app);
         return Ok(());
     }
     let registry = REGISTRY.get_or_init(ProviderRegistry::new);
@@ -462,8 +552,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        continue_or_start, DismissAction, EndAction, EndedMeeting, PromptState, REJOIN_COOLDOWN,
-        SessionAnchor, StartAction, DetectedMeeting,
+        classify_title, continue_or_start, DismissAction, EndAction, EndedMeeting, MonitorState,
+        PromptState, ProviderRegistry, RawWindow, REJOIN_COOLDOWN, SessionAnchor, StartAction,
+        DetectedMeeting,
     };
 
     fn meeting(title: &str, pid: u32) -> DetectedMeeting {
@@ -633,5 +724,104 @@ mod tests {
     #[test]
     fn rejoin_cooldown_is_ninety_seconds() {
         assert_eq!(REJOIN_COOLDOWN, Duration::from_secs(90));
+    }
+
+    fn debounce_entry(started: bool, title: Option<&str>) -> super::DebounceEntry {
+        super::DebounceEntry {
+            state: super::DebounceState::default(),
+            meeting_started_at: started.then(std::time::Instant::now),
+            last_title: title.map(str::to_string),
+        }
+    }
+
+    fn raw_window(pid: u32, title: &str, exe: Option<&str>) -> RawWindow {
+        RawWindow {
+            process_id: pid,
+            window_title: title.to_string(),
+            executable_name: exe.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn current_title_returns_the_live_confirmed_subject() {
+        let mut state = MonitorState::default();
+        state
+            .debounce
+            .insert(("teams", 7), debounce_entry(true, Some("  standup  ")));
+        assert_eq!(state.current_title(7), Some("standup".to_string()));
+    }
+
+    #[test]
+    fn current_title_ignores_unstarted_and_other_processes() {
+        let mut state = MonitorState::default();
+        // Confirmed subject, but the instance never crossed the threshold.
+        state
+            .debounce
+            .insert(("teams", 7), debounce_entry(false, Some("standup")));
+        assert_eq!(state.current_title(7), None);
+        // A live instance on a different PID is not this process's.
+        state
+            .debounce
+            .insert(("teams", 8), debounce_entry(true, Some("1:1")));
+        assert_eq!(state.current_title(7), None);
+        assert_eq!(state.current_title(8), Some("1:1".to_string()));
+        assert_eq!(state.current_title(99), None);
+    }
+
+    #[test]
+    fn current_title_rejects_whitespace_only_subject() {
+        let mut state = MonitorState::default();
+        state
+            .debounce
+            .insert(("teams", 7), debounce_entry(true, Some("   ")));
+        assert_eq!(state.current_title(7), None);
+    }
+
+    #[test]
+    fn clearing_state_drops_debounce_and_prompt() {
+        let mut state = MonitorState::default();
+        state
+            .debounce
+            .insert(("teams", 7), debounce_entry(true, Some("standup")));
+        state.prompt.active = Some((meeting("standup", 7), ago(5)));
+        assert!(state.clear(), "a visible prompt is reported for hiding");
+        assert!(state.debounce.is_empty());
+        assert!(state.prompt.active.is_none());
+        assert!(!state.clear(), "nothing left to hide on a second clear");
+    }
+
+    #[test]
+    fn one_shot_classification_accepts_ambiguous_subject() {
+        let registry = ProviderRegistry::new();
+        let candidates = vec![raw_window(
+            7,
+            "ms-teams.exe - test | Org | user@example.com | Microsoft Teams",
+            Some("ms-teams.exe"),
+        )];
+        assert_eq!(
+            classify_title(&registry, &candidates),
+            Some("test".to_string())
+        );
+    }
+
+    #[test]
+    fn one_shot_classification_skips_known_views_and_unclassified() {
+        let registry = ProviderRegistry::new();
+        // A known static view is rejected by layer 2: no subject.
+        let known = vec![raw_window(
+            7,
+            "ms-teams.exe - Calendar | Org | user@example.com | Microsoft Teams",
+            Some("ms-teams.exe"),
+        )];
+        assert_eq!(classify_title(&registry, &known), None);
+        // Unclaimed executable and unresolved image name: nothing to name.
+        assert_eq!(
+            classify_title(&registry, &[raw_window(7, "Anything", Some("notepad.exe"))]),
+            None
+        );
+        assert_eq!(
+            classify_title(&registry, &[raw_window(7, "Anything", None)]),
+            None
+        );
     }
 }
