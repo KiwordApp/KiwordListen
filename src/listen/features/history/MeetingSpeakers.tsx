@@ -10,12 +10,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, Merge, Pencil } from "lucide-react";
+import { AudioLines, Check, Merge, Pencil } from "lucide-react";
 import { commands, events } from "@/bindings";
 import type { ContactEntry, MeetingSpeaker, SpeakerCandidate } from "@/bindings";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 import { Modal } from "@listen/ui/components/Modal";
+import { cn } from "@listen/ui/utils/cn";
 
 const FIELD_CLASS =
   "mt-1 h-9 w-full rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500";
@@ -409,13 +410,21 @@ export function SpeakerAssignDialog({
  * The Speakers card: the meeting's clusters with a name, a confirm action for an
  * automatic guess and a merge action. The cluster list is owned by the caller so
  * the transcript lines share it; only merge stays here (it needs the other clusters).
+ *
+ * `onReview` (optional) adds a review entry per chip: the caller then walks the
+ * transcript through only that speaker's lines so the name can be checked by ear.
+ * `reviewingKey` marks the cluster currently under review.
  */
 export function MeetingSpeakers({
   meetingId,
   speakers,
+  onReview,
+  reviewingKey = null,
 }: {
   meetingId: number;
   speakers: MeetingSpeaker[];
+  onReview?: (speaker: MeetingSpeaker) => void;
+  reviewingKey?: string | null;
 }) {
   const { t } = useTranslation();
   const [renameTarget, setRenameTarget] = useState<MeetingSpeaker | null>(null);
@@ -482,7 +491,11 @@ export function MeetingSpeakers({
           {speakers.map((speaker) => (
             <li
               key={speaker.cluster_key}
-              className="flex items-center gap-1 rounded-kw-full bg-kw-bg-hover py-1 pl-3 pr-1 text-sm text-kw-text-primary"
+              className={cn(
+                "flex items-center gap-1 rounded-kw-full bg-kw-bg-hover py-1 pl-3 pr-1 text-sm text-kw-text-primary",
+                reviewingKey === speaker.cluster_key &&
+                  "ring-1 ring-kw-primary-500",
+              )}
             >
               <span
                 className={
@@ -511,6 +524,22 @@ export function MeetingSpeakers({
                     <Check className="h-3.5 w-3.5" aria-hidden="true" />
                   </KiwordButton>
                 </>
+              )}
+              {onReview && (
+                <KiwordButton
+                  variant="ghost"
+                  size="sm"
+                  className={cn(
+                    "h-6 w-6 px-0",
+                    reviewingKey === speaker.cluster_key &&
+                      "text-kw-primary-500",
+                  )}
+                  aria-label={t("listen.history.speakers.review")}
+                  aria-pressed={reviewingKey === speaker.cluster_key}
+                  onClick={() => onReview(speaker)}
+                >
+                  <AudioLines className="h-3.5 w-3.5" aria-hidden="true" />
+                </KiwordButton>
               )}
               <KiwordButton
                 variant="ghost"
