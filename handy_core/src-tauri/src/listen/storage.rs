@@ -60,14 +60,19 @@ CREATE TABLE IF NOT EXISTS meetings (
 
 -- people: one row per real person. `kind` tells a real person from a shared
 -- account (a meeting-room device or a dial-in line whose mic is open behind
--- several people); `is_self` marks the local user, at most one row.
+-- several people); `is_self` marks the local user, at most one row;
+-- `is_system` marks the reserved unknown-speaker row, at most one row, so its
+-- identity never depends on its display name. Display names may repeat: two
+-- real people can share a name, and the local `id` keeps them apart.
 CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'shared')),
-    is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1))
+    is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1)),
+    is_system INTEGER NOT NULL DEFAULT 0 CHECK (is_system IN (0, 1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_people_self ON people(is_self) WHERE is_self = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_people_system ON people(is_system) WHERE is_system = 1;
 
 -- voice_profiles: one voiceprint per person and embedding model, learned from
 -- the clusters they were named on. Keyed by person and model (not by capture
@@ -237,6 +242,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     assignee_text TEXT,
     requester_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
     requester_cluster_key TEXT,
+    requester_text TEXT,
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
     due_at INTEGER,
     position INTEGER NOT NULL,
@@ -250,10 +256,11 @@ CREATE INDEX IF NOT EXISTS idx_tasks_requester ON tasks(requester_id, status);
 -- keeps up when the speaker is later named or merged without any rewrite.
 CREATE VIEW IF NOT EXISTS resolved_tasks AS
 SELECT t.id, t.meeting_id, t.text, t.status, t.due_at, t.position, t.assignee_text,
+       t.requester_text,
        COALESCE(t.assignee_id, ac.speaker_id) AS assignee_person_id,
        COALESCE(ap.name, acp.name, 'Speaker ' || ac.display_index, t.assignee_text) AS assignee_name,
        COALESCE(t.requester_id, rc.speaker_id) AS requester_person_id,
-       COALESCE(rp.name, rcp.name, 'Speaker ' || rc.display_index) AS requester_name
+       COALESCE(rp.name, rcp.name, 'Speaker ' || rc.display_index, t.requester_text) AS requester_name
 FROM tasks t
 LEFT JOIN people ap ON ap.id = t.assignee_id
 LEFT JOIN meeting_speakers ao ON ao.meeting_id = t.meeting_id AND ao.cluster_key = t.assignee_cluster_key
@@ -537,6 +544,33 @@ pub struct Space {
     pub name: String,
 }
 
+/// Stop the app from opening a `listen.db` built before display names could
+/// repeat (design: clean upgrade, no in-place migration). The pre-change
+/// `people` table enforced `UNIQUE(name)`, which the baseline schema no longer
+/// adds and `CREATE TABLE IF NOT EXISTS` cannot drop; opening it would make a
+/// second person with the same name fail at runtime. The `is_system` column is
+/// the marker of the new table, so an existing one without it predates this
+/// change and the user must reset or back it up.
+fn reject_incompatible_schema(conn: &Connection) -> Result<()> {
+    let has_people: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'people')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_people {
+        return Ok(());
+    }
+    let has_is_system = conn
+        .prepare("SELECT 1 FROM pragma_table_info('people') WHERE name = 'is_system'")?
+        .exists([])?;
+    anyhow::ensure!(
+        has_is_system,
+        "this listen.db was created before duplicate names were allowed. Back up or delete \
+         listen.db and the listen_audio directory, then restart to begin with an empty database."
+    );
+    Ok(())
+}
+
 pub struct StorageManager {
     conn: Mutex<Connection>,
     /// Directory of the recorded audio files (D4): next to `listen.db`, so a
@@ -566,6 +600,9 @@ impl StorageManager {
         // SQLite defaults foreign keys to off; cascades rely on them.
         // Must be set before the schema so FK clauses apply (FR-1).
         conn.pragma_update(None, "foreign_keys", true)?;
+        // Stop on a database from before display names were allowed to repeat
+        // instead of opening it under the old `UNIQUE(name)` rule.
+        reject_incompatible_schema(&conn)?;
         // One baseline schema for every database (D2/D10): a fresh file and an
         // existing one take the same path and there is no versioned migration.
         conn.execute_batch(BASELINE_SCHEMA_SQL).context("initialize listen db")?;
@@ -594,21 +631,26 @@ impl StorageManager {
 
     /// Get or create a local speaker row by display name and return its id.
     /// Used at session teardown to map UIA speaker names (trusted verbatim,
-    /// FR-4) onto the speakers table.
+    /// FR-4) onto the speakers table. A name several people share is left
+    /// unresolved: the zero/one/many rule returns the Unknown Speaker id rather
+    /// than guess or create a third person (design).
     pub fn ensure_speaker(&self, name: &str) -> Result<i64> {
         let conn = self.lock_conn();
-        // A UIA name that now belongs to a renamed or merged person finds them again.
-        if let Some(id) = naming::person_by_name_or_alias(&conn, name)? {
-            return Ok(id);
+        match naming::resolve_name(&conn, name)? {
+            naming::NameMatch::One(id) => Ok(id),
+            naming::NameMatch::None => naming::create_person(&conn, name),
+            naming::NameMatch::Many(_) => Ok(self.unknown_speaker_id),
         }
-        conn.execute(
-            "INSERT INTO people (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
-            [name],
-        )?;
-        conn.query_row("SELECT id FROM people WHERE name = ?1", [name], |row| {
-            row.get(0)
-        })
-        .context("fetch speaker id")
+    }
+
+    /// Create a new person with this display name (the People directory's
+    /// explicit creation path). Unlike `ensure_speaker` it never reuses an
+    /// existing row: a second person with an existing name is allowed (design),
+    /// and the UI confirms that choice. Returns the new person's id.
+    pub fn create_speaker(&self, name: &str) -> Result<i64> {
+        anyhow::ensure!(!name.trim().is_empty(), "choose a person's name");
+        let conn = self.lock_conn();
+        naming::create_person(&conn, name)
     }
 
     /// Persist a finished session atomically: the meeting row plus every
@@ -1133,8 +1175,9 @@ impl StorageManager {
         Ok(())
     }
 
-    /// All people rows (including Unknown Speaker); the directory UI
-    /// disables rename/delete for the Unknown row (FR-12).
+    /// All ordinary people rows. The reserved Unknown Speaker system row is
+    /// excluded: it is not a person the directory can select, rename or delete
+    /// (design: identity is independent of its display name).
     pub fn list_speakers(&self) -> Result<Vec<PersonSummary>> {
         let conn = self.lock_conn();
         // Load every email in one query, then attach it to its person, so the
@@ -1153,7 +1196,7 @@ impl StorageManager {
             }
         }
         let mut stmt = conn.prepare(
-            "SELECT id, name, kind, is_self FROM people ORDER BY name COLLATE NOCASE",
+            "SELECT id, name, kind, is_self FROM people WHERE is_system = 0 ORDER BY name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], |row| {
             let id: i64 = row.get(0)?;
@@ -1205,7 +1248,7 @@ impl StorageManager {
                     (SELECT count(*) FROM resolved_tasks t
                       WHERE t.status = 'open'
                         AND (t.assignee_person_id = p.id OR t.requester_person_id = p.id))
-             FROM people p ORDER BY p.name COLLATE NOCASE",
+             FROM people p WHERE p.is_system = 0 ORDER BY p.name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], |row| {
             let id: i64 = row.get(0)?;
@@ -1493,8 +1536,9 @@ impl StorageManager {
     }
 
     /// Rename a speaker; the Unknown Speaker is protected because P4
-    /// semantics depend on that row staying stable. A name collision with
-    /// another row surfaces as a UNIQUE constraint error to the caller.
+    /// semantics depend on that row staying stable. A rename targets a person
+    /// id and may reuse another person's display name (design): two people can
+    /// share a name, and the id keeps them apart.
     pub fn rename_speaker(&self, id: i64, name: &str) -> Result<()> {
         anyhow::ensure!(
             id != self.unknown_speaker_id,
@@ -1502,14 +1546,6 @@ impl StorageManager {
         );
         self.transaction(|tx| {
             anyhow::ensure!(!name.trim().is_empty(), "choose a person's name");
-            if let Some(other) = tx.query_row("SELECT id FROM people WHERE name=?1 AND id<>?2",
-                rusqlite::params![name, id], |r| r.get::<_, i64>(0)).optional()? {
-                anyhow::bail!("name already belongs to speaker {other}; merge the two people instead");
-            }
-            if let Some(other) = tx.query_row("SELECT person_id FROM person_identifiers WHERE kind='name' AND value=?1 AND person_id<>?2",
-                rusqlite::params![name, id], |r| r.get::<_, i64>(0)).optional()? {
-                anyhow::bail!("name is already an identifier of person {other}; merge the two people instead");
-            }
             let old: String = tx
                 .query_row("SELECT name FROM people WHERE id=?1", [id], |r| r.get(0))
                 .with_context(|| format!("speaker {id} not found"))?;
@@ -1915,17 +1951,22 @@ fn cooccurrences_of(conn: &Connection, person_id: i64, limit: usize) -> Result<V
     rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+/// Ensure the reserved Unknown Speaker system row exists and return its id
+/// (P4). The row is found by its reserved `is_system` flag, never by its
+/// display name, so a real person can share the label and reopening the
+/// database reuses the same row (design: identity is independent of name).
 fn ensure_unknown_speaker(conn: &Connection) -> Result<i64> {
+    if let Some(id) = conn
+        .query_row("SELECT id FROM people WHERE is_system = 1", [], |row| row.get(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
     conn.execute(
-        "INSERT INTO people (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+        "INSERT INTO people (name, is_system) VALUES (?1, 1)",
         [UNKNOWN_SPEAKER],
     )?;
-    conn.query_row(
-        "SELECT id FROM people WHERE name = ?1",
-        [UNKNOWN_SPEAKER],
-        |row| row.get(0),
-    )
-    .context("fetch Unknown Speaker id")
+    Ok(conn.last_insert_rowid())
 }
 
 #[cfg(test)]
@@ -2022,6 +2063,113 @@ mod tests {
             .query_row("SELECT count(*) FROM people", [], |row| row.get(0))
             .unwrap();
         assert_eq!(n, 1);
+        // The reserved row is found by its flag, not its label (design: identity
+        // is independent of the display name).
+        let is_system: i64 = second
+            .conn()
+            .query_row(
+                "SELECT is_system FROM people WHERE id = ?1",
+                [second.unknown_speaker_id()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_system, 1);
+    }
+
+    /// The unknown speaker's display label is not its identity. Creating or
+    /// looking up an ordinary person with that label must never return or claim
+    /// the reserved system row: a real person may share the label, and the
+    /// system row is excluded from ordinary name resolution (spec: the unknown
+    /// speaker is a system record).
+    #[test]
+    fn the_unknown_speakers_label_is_not_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let system = mgr.unknown_speaker_id();
+        // An ordinary person may carry the same display label as the system row.
+        let ordinary = mgr.create_speaker("Unknown Speaker").unwrap();
+        assert_ne!(ordinary, system);
+        // Name resolution excludes the system row, so it finds only the real
+        // person and never returns the reserved id.
+        assert_eq!(mgr.ensure_speaker("Unknown Speaker").unwrap(), ordinary);
+        // The directory lists only the ordinary person, never the system row.
+        let listed = mgr.list_speakers().unwrap();
+        assert!(!listed.iter().any(|p| p.id == system));
+        assert!(listed.iter().any(|p| p.id == ordinary));
+    }
+
+    /// Two real people may share a display name: the explicit create path never
+    /// dedupes, and the local id keeps them apart (design: person IDs are
+    /// canonical, names are searchable labels).
+    #[test]
+    fn duplicate_display_names_are_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let first = mgr.create_speaker("Kevin").unwrap();
+        let second = mgr.create_speaker("Kevin").unwrap();
+        assert_ne!(first, second);
+        let both: i64 = mgr
+            .conn()
+            .query_row("SELECT count(*) FROM people WHERE name = 'Kevin'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(both, 2);
+    }
+
+    /// A rename targets a person by id and may reuse another person's display
+    /// name; both ids stay distinct and unchanged (design). The old name stays
+    /// resolvable as an alias without stealing anybody's id.
+    #[test]
+    fn a_rename_may_reuse_another_persons_name_without_merging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let first = mgr.create_speaker("Kevin").unwrap();
+        let second = mgr.create_speaker("Carol").unwrap();
+        mgr.rename_speaker(second, "Kevin").unwrap();
+
+        let kevins: Vec<i64> = mgr
+            .conn()
+            .prepare("SELECT id FROM people WHERE name = 'Kevin' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(kevins, [first, second]);
+        // The renamed person kept its id: the row is still addressable by it.
+        let name: String = mgr
+            .conn()
+            .query_row("SELECT name FROM people WHERE id = ?1", [second], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "Kevin");
+        // The old name resolves back to the same id, never to the other person.
+        assert_eq!(mgr.ensure_speaker("Carol").unwrap(), second);
+    }
+
+    /// A database built before this change keeps its `UNIQUE(name)` constraint,
+    /// which `CREATE TABLE IF NOT EXISTS` cannot remove. Opening it must stop
+    /// with an actionable reset/backup error instead of failing later on a
+    /// duplicate name (design: clean upgrade, no in-place migration).
+    #[test]
+    fn rejects_a_database_with_the_old_unique_name_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE people (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT NOT NULL UNIQUE,
+                     kind TEXT NOT NULL DEFAULT 'person',
+                     is_self INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .unwrap();
+        }
+        let error = match StorageManager::open_at(&path) {
+            Ok(_) => panic!("opened a database with the old unique-name schema"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Back up or delete"), "{error}");
     }
 
     #[test]
@@ -2934,7 +3082,7 @@ mod tests {
         assert_eq!(assignee(0).as_deref(), Some("Speaker 1"));
         assert_eq!(assignee(1).as_deref(), Some("Speaker 2"));
         // Naming the cluster makes its task follow without a rewrite.
-        mgr.rename_meeting_speaker(id, "s0", "Ada", None).unwrap();
+        mgr.rename_meeting_speaker(id, "s0", "Ada", None, None).unwrap();
         assert_eq!(assignee(0).as_deref(), Some("Ada"));
         // Merging s1 into s0 redirects its task to the survivor's name.
         mgr.merge_meeting_speakers(id, "s1", "s0").unwrap();
@@ -3051,8 +3199,8 @@ mod tests {
         add(b, "s0", 1);
         assert_eq!(names(a), ["Speaker 1", "Speaker 2"]);
         let ada = mgr.ensure_speaker("Ada").unwrap();
-        mgr.rename_meeting_speaker(a, "s0", "Ada", None).unwrap();
-        mgr.rename_meeting_speaker(b, "s0", "Ada", None).unwrap();
+        mgr.rename_meeting_speaker(a, "s0", "Ada", None, None).unwrap();
+        mgr.rename_meeting_speaker(b, "s0", "Ada", None, None).unwrap();
         mgr.rename_speaker(ada, "Ada Lovelace").unwrap();
         assert_eq!(mgr.meeting_speaker(a, "s0").unwrap().name_source.as_deref(), Some("manual"));
         assert_eq!(names(a), ["Ada Lovelace", "Speaker 2"]);
@@ -3060,7 +3208,7 @@ mod tests {
 
         mgr.conn().execute_batch("CREATE TRIGGER reject_update BEFORE UPDATE ON segments
             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
-        assert!(mgr.rename_meeting_speaker(a, "s1", "Rolled back", None).is_err());
+        assert!(mgr.rename_meeting_speaker(a, "s1", "Rolled back", None, None).is_err());
         assert!(mgr.merge_meeting_speakers(a, "s1", "s0").is_err());
         assert!(!mgr.list_speakers().unwrap().iter().any(|p| p.name == "Rolled back"));
         assert_eq!(mgr.list_meeting_speakers(a).unwrap().len(), 2);
@@ -3078,7 +3226,6 @@ mod tests {
             [a], |r| r.get::<_, i64>(0)).unwrap(), 3);
         assert_eq!(names(a), ["Ada Lovelace", "Ada Lovelace", "Ada Lovelace"]);
         let grace = mgr.ensure_speaker("Grace").unwrap();
-        assert!(mgr.rename_speaker(ada, "Grace").unwrap_err().to_string().contains("merge"));
         mgr.merge_speakers(ada, grace).unwrap();
         assert_eq!(names(a), ["Grace", "Grace", "Grace"]);
         assert_eq!(names(b), ["Grace"]);

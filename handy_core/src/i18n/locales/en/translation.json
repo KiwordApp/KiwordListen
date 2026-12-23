@@ -1459,7 +1459,10 @@
       "mergeBody": "Merge \"{{name}}\" into another person. Their meetings and identifiers move there; this cannot be undone.",
       "mergeLabel": "Merge into",
       "mergePreview": "{{meetings}} meetings and {{identifiers}} identifiers will move to {{into}}.",
-      "mergeAction": "Merge"
+      "mergeAction": "Merge",
+      "duplicateNameTitle": "Name already exists",
+      "duplicateNameBody": "A person named \"{{name}}\" already exists. Create a separate person with the same name?",
+      "createSeparate": "Create separate person"
     },
     "company": {
       "view": "View company",

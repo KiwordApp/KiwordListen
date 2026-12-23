@@ -30,9 +30,6 @@ import { Modal } from "@listen/ui/components/Modal";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 
-// Storage owns this row (P4); it is displayed but never edited.
-const UNKNOWN_SPEAKER = "Unknown Speaker";
-
 const FIELD_CLASS =
   "mt-1 h-9 w-full rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500";
 
@@ -48,6 +45,15 @@ function formatDateTime(ms: number): string {
     dateStyle: "medium",
     timeStyle: "short",
   });
+}
+
+// The strongest available context that tells two same-name people apart: the
+// first company domain, else the first email, else the local id as a last
+// resort (design: names are searchable labels, ids are canonical identity).
+function disambiguator(person: PersonOverview): string {
+  if (person.companies.length > 0) return person.companies[0];
+  if (person.emails.length > 0) return person.emails[0];
+  return `#${person.id}`;
 }
 
 // Dialogs always act on the person whose detail is open, except "create".
@@ -87,10 +93,17 @@ function PeopleList({
   onOpenCompany: (domain: string) => void;
 }) {
   const { t } = useTranslation();
+  // Names held by more than one person need an extra disambiguator so the user
+  // can tell them apart before opening either one.
+  const nameCounts = new Map<string, number>();
+  for (const person of people) {
+    const key = person.name.toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-3">
       {people.map((person) => {
-        const isUnknown = person.name === UNKNOWN_SPEAKER;
+        const isDuplicate = (nameCounts.get(person.name.toLowerCase()) ?? 0) > 1;
         return (
           <KiwordCard key={person.id} className="flex flex-col gap-1 p-2">
             <KiwordButton
@@ -100,7 +113,7 @@ function PeopleList({
             >
               <span className="flex w-full items-center gap-2">
                 <span className="truncate text-sm font-medium text-kw-text-primary">
-                  {isUnknown ? t("listen.speakers.unknownSpeaker") : person.name}
+                  {person.name}
                 </span>
                 <Badges kind={person.kind} isSelf={person.is_self} />
               </span>
@@ -108,6 +121,14 @@ function PeopleList({
                 {t("listen.people.meetingsCount", { count: person.meeting_count })}
                 {" · "}
                 {t("listen.people.tasksCount", { count: person.open_task_count })}
+                {isDuplicate && (
+                  <>
+                    {" · "}
+                    <span className="text-kw-primary-500">
+                      {disambiguator(person)}
+                    </span>
+                  </>
+                )}
               </span>
             </KiwordButton>
             {/* Chips sit alongside the person button, never inside it: a button
@@ -157,13 +178,11 @@ function PersonDetailView({
   onOpenMeeting: (meetingId: number) => void;
 }) {
   const { t } = useTranslation();
-  const isUnknown = detail.name === UNKNOWN_SPEAKER;
   const names = detail.identifiers.filter((i) => i.kind === "name");
   const emails = detail.identifiers.filter((i) => i.kind === "email");
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-4">
-      {!isUnknown && (
-        <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap gap-2">
           <KiwordButton variant="outline" size="sm" onClick={onRename}>
             <Pencil className="h-4 w-4" aria-hidden="true" />
             {t("listen.speakers.rename")}
@@ -196,8 +215,7 @@ function PersonDetailView({
             <Trash2 className="h-4 w-4" aria-hidden="true" />
             {t("listen.speakers.delete")}
           </KiwordButton>
-        </div>
-      )}
+      </div>
 
       <KiwordCard className="p-4">
         <h3 className="text-sm font-medium text-kw-text-primary">
@@ -236,7 +254,6 @@ function PersonDetailView({
                   className="flex items-center gap-1 rounded-kw-full bg-kw-bg-page px-2 py-0.5 text-xs text-kw-text-secondary"
                 >
                   {email.value}
-                  {!isUnknown && (
                     <button
                       type="button"
                       onClick={() => onRemoveEmail(email.value)}
@@ -245,17 +262,14 @@ function PersonDetailView({
                     >
                       <X className="h-3 w-3" aria-hidden="true" />
                     </button>
-                  )}
                 </span>
               ))}
             </div>
           )}
-          {!isUnknown && (
-            <KiwordButton variant="ghost" size="sm" className="mt-2" onClick={onAddEmail}>
+          <KiwordButton variant="ghost" size="sm" className="mt-2" onClick={onAddEmail}>
               <Mail className="h-4 w-4" aria-hidden="true" />
               {t("listen.speakers.addEmail")}
             </KiwordButton>
-          )}
         </div>
         {detail.companies.length > 0 && (
           <div className="mt-3">
@@ -416,9 +430,7 @@ function CompanyView({
                   onClick={() => onOpenPerson(person.id)}
                   className="rounded-kw-full bg-kw-bg-hover px-3 py-1 text-sm text-kw-text-primary"
                 >
-                  {person.name === UNKNOWN_SPEAKER
-                    ? t("listen.speakers.unknownSpeaker")
-                    : person.name}
+                  {person.name}
                 </KiwordButton>
               </li>
             ))}
@@ -507,6 +519,10 @@ export function PeopleModule({
   } | null>(null);
   const [company, setCompany] = useState("all");
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  // A create whose name already exists is held here until the user confirms they
+  // want a separate same-name person; never create silently (design: ambiguous
+  // names require an explicit choice).
+  const [pendingCreate, setPendingCreate] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const selectedId = detail?.id ?? null;
 
@@ -595,7 +611,17 @@ export function PeopleModule({
     const current = dialog;
     setDialog(null);
     if (current.kind === "create") {
-      if (report(await commands.createListenSpeaker(current.name.trim()), "listen.speakers.createError")) {
+      const name = current.name.trim();
+      // If the name is already in use, ask before creating a second person with
+      // the same label; the create only proceeds after explicit confirmation.
+      const duplicate = (people ?? []).some(
+        (p) => p.name.toLowerCase() === name.toLowerCase(),
+      );
+      if (duplicate) {
+        setPendingCreate(name);
+        return;
+      }
+      if (report(await commands.createListenSpeaker(name), "listen.speakers.createError")) {
         void loadList();
       }
       return;
@@ -614,6 +640,16 @@ export function PeopleModule({
         setDetail(null);
         void loadList();
       }
+    }
+  };
+
+  // The user confirmed they want a separate person sharing an existing name.
+  const confirmCreate = async () => {
+    const name = pendingCreate;
+    setPendingCreate(null);
+    if (name === null) return;
+    if (report(await commands.createListenSpeaker(name), "listen.speakers.createError")) {
+      void loadList();
     }
   };
 
@@ -682,7 +718,7 @@ export function PeopleModule({
   };
 
   const mergeTargets = (people ?? []).filter(
-    (person) => person.id !== selectedId && person.name !== UNKNOWN_SPEAKER,
+    (person) => person.id !== selectedId,
   );
 
   // Load the impact preview as the merge target changes, so the confirm dialog
@@ -765,9 +801,7 @@ export function PeopleModule({
             </KiwordButton>
             <div className="flex min-w-0 items-center gap-2">
               <h2 className="truncate font-kw-display text-lg font-semibold text-kw-text-primary">
-                {detail.name === UNKNOWN_SPEAKER
-                  ? t("listen.speakers.unknownSpeaker")
-                  : detail.name}
+                {detail.name}
               </h2>
               <Badges kind={detail.kind} isSelf={detail.is_self} />
             </div>
@@ -919,6 +953,47 @@ export function PeopleModule({
       </Modal>
 
       <Modal
+        isOpen={pendingCreate !== null}
+        label={t("listen.people.duplicateNameTitle")}
+        onClose={() => setPendingCreate(null)}
+        className="w-full max-w-md"
+      >
+        <div className="p-6">
+          <h3 className="font-kw-display text-lg font-semibold text-kw-text-primary">
+            {t("listen.people.duplicateNameTitle")}
+          </h3>
+          <p className="mt-2 text-sm text-kw-text-secondary">
+            {t("listen.people.duplicateNameBody", { name: pendingCreate ?? "" })}
+          </p>
+          {/* Show the people already carrying this name with their context so the
+              user can decide whether they really mean a separate person. */}
+          <ul className="mt-3 flex flex-col gap-1">
+            {(people ?? [])
+              .filter((p) => p.name.toLowerCase() === (pendingCreate ?? "").toLowerCase())
+              .map((p) => (
+                <li
+                  key={p.id}
+                  className="flex items-center gap-2 rounded-kw-md bg-kw-bg-page px-3 py-1.5 text-sm text-kw-text-primary"
+                >
+                  <span className="truncate">{p.name}</span>
+                  <span className="ml-auto text-xs text-kw-primary-500">
+                    {disambiguator(p)}
+                  </span>
+                </li>
+              ))}
+          </ul>
+          <div className="mt-6 flex justify-end gap-2">
+            <KiwordButton variant="outline" onClick={() => setPendingCreate(null)}>
+              {t("listen.speakers.cancel")}
+            </KiwordButton>
+            <KiwordButton onClick={() => void confirmCreate()}>
+              {t("listen.people.createSeparate")}
+            </KiwordButton>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
         isOpen={dialog?.kind === "email"}
         label={t("listen.speakers.emailTitle")}
         onClose={() => setDialog(null)}
@@ -986,11 +1061,16 @@ export function PeopleModule({
             onChange={(e) => void chooseMergeTarget(Number(e.target.value))}
             className={FIELD_CLASS}
           >
-            {mergeTargets.map((person) => (
-              <option key={person.id} value={String(person.id)}>
-                {person.name}
-              </option>
-            ))}
+            {mergeTargets.map((person) => {
+              const duplicated = mergeTargets.some(
+                (other) => other.id !== person.id && other.name.toLowerCase() === person.name.toLowerCase(),
+              );
+              return (
+                <option key={person.id} value={String(person.id)}>
+                  {duplicated ? `${person.name} · ${disambiguator(person)}` : person.name}
+                </option>
+              );
+            })}
           </select>
           {dialog?.kind === "merge" && dialog.preview && (
             <p className="mt-3 rounded-kw-md bg-kw-bg-page p-2 text-xs text-kw-text-secondary">

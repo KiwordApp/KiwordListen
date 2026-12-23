@@ -173,18 +173,20 @@ impl StorageManager {
         self.transaction(|tx| bind_or_merge(tx, meeting, key, person, "profile"))
     }
 
-    /// Name a cluster after a person: an existing one when `name` is their name or alias,
-    /// a new one otherwise. `uia_name` is the roster name the user picked as the
-    /// candidate; when the person is called something else it becomes an alias, so the
-    /// next meeting that shows that roster name lands on the same person.
+    /// Name a cluster after a person: the one the user selected by `person_id` when they
+    /// picked an existing entry, or the person the typed `name` uniquely resolves to
+    /// (a new one when nobody holds it). `uia_name` is the roster name the user picked as
+    /// the candidate; when the person is called something else it becomes an alias, so the
+    /// next meeting that shows that roster name lands on the same person. An ambiguous
+    /// typed name is an error: the caller sends the selected person id instead.
     pub fn rename_meeting_speaker(
-        &self, meeting: i64, key: &str, name: &str, uia_name: Option<&str>,
+        &self, meeting: i64, key: &str, name: &str, person_id: Option<i64>, uia_name: Option<&str>,
     ) -> Result<()> {
         let name = name.trim();
         ensure!(!name.is_empty() && name != super::UNKNOWN_SPEAKER, "choose a person's name");
         self.transaction(|tx| {
             let cluster = Cluster::lookup(tx, meeting, key)?;
-            let person = naming::person_for_name(tx, name)?;
+            let person = target_person(tx, name, person_id)?;
             Cluster::bind(tx, meeting, &cluster.cluster_key, person, "manual", None)?;
             if let Some(uia) = uia_name {
                 naming::record_name(tx, person, uia, "uia")?;
@@ -218,8 +220,10 @@ impl StorageManager {
     /// Attribute one transcript line to a person: the manual fix for a far-side
     /// line the live clustering left unresolved, so it can be named right where
     /// it is read.
-    pub fn assign_segment_speaker(&self, meeting: i64, segment_id: i64, name: &str) -> Result<()> {
-        self.assign_segments_speaker(meeting, &[segment_id], name)
+    pub fn assign_segment_speaker(
+        &self, meeting: i64, segment_id: i64, name: &str, person_id: Option<i64>,
+    ) -> Result<()> {
+        self.assign_segments_speaker(meeting, &[segment_id], name, person_id)
     }
 
     /// Attribute several transcript lines to one person at once. The lines join
@@ -229,8 +233,10 @@ impl StorageManager {
     /// from one person, so this saves naming them one at a time. Only a line
     /// that carries no cluster can be moved: one the clustering already
     /// attributed is renamed through its cluster, not split off a row at a time.
+    /// The person is the one the user selected by `person_id`, or the person the
+    /// typed `name` uniquely resolves to (a new one when nobody holds it).
     pub fn assign_segments_speaker(
-        &self, meeting: i64, segment_ids: &[i64], name: &str,
+        &self, meeting: i64, segment_ids: &[i64], name: &str, person_id: Option<i64>,
     ) -> Result<()> {
         let name = name.trim();
         ensure!(
@@ -239,7 +245,7 @@ impl StorageManager {
         );
         ensure!(!segment_ids.is_empty(), "choose at least one line");
         self.transaction(|tx| {
-            let person = naming::person_for_name(tx, name)?;
+            let person = target_person(tx, name, person_id)?;
             for &segment_id in segment_ids {
                 ensure!(
                     tx.query_row(
@@ -323,6 +329,25 @@ impl StorageManager {
             naming::record_name(tx, into, &from_name, "manual")?;
             Ok(())
         })
+    }
+}
+
+/// The person a manual assignment targets: the one the user selected by
+/// `person_id`, or the person the typed `name` uniquely resolves to (created
+/// when nobody holds it). An ambiguous typed name is an error, so the caller
+/// sends the selected id rather than the UI guessing between same-name people.
+fn target_person(conn: &Connection, name: &str, person_id: Option<i64>) -> Result<i64> {
+    match person_id {
+        Some(id) => {
+            ensure!(
+                conn.query_row("SELECT 1 FROM people WHERE id=?1", [id], |_| Ok(()))
+                    .optional()?
+                    .is_some(),
+                "person {id} not found"
+            );
+            Ok(id)
+        }
+        None => naming::person_for_name(conn, name),
     }
 }
 
@@ -597,7 +622,7 @@ mod tests {
             .transaction(|tx| Cluster::write_segment(tx, meeting, &input, None, None))
             .unwrap();
 
-        storage.assign_segment_speaker(meeting, id, "Kevin").unwrap();
+        storage.assign_segment_speaker(meeting, id, "Kevin", None).unwrap();
         let (key, resolved): (Option<String>, String) = storage
             .conn()
             .query_row(
@@ -627,7 +652,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert!(storage.assign_segment_speaker(meeting, attributed, "Kevin").is_err());
+        assert!(storage.assign_segment_speaker(meeting, attributed, "Kevin", None).is_err());
         // Two more lines for the same person join their existing cluster in one step.
         let extra: Vec<i64> = (0..2)
             .map(|_| {
@@ -636,10 +661,55 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        storage.assign_segments_speaker(meeting, &extra, "Kevin").unwrap();
+        storage.assign_segments_speaker(meeting, &extra, "Kevin", None).unwrap();
         assert_eq!(storage.list_meeting_speakers(meeting).unwrap().len(), 2);
         assert!(storage
-            .assign_segment_speaker(meeting, id, "Unknown Speaker")
+            .assign_segment_speaker(meeting, id, "Unknown Speaker", None)
             .is_err());
+    }
+
+    /// A manual assignment uses the selected person id, so it lands on the right
+    /// one of two same-name people; the typed name is only a fallback, and an
+    /// ambiguous one is refused rather than guessed.
+    #[test]
+    fn a_manual_assignment_honors_the_selected_person_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = storage.create_active_meeting("meeting", "assign", 0).unwrap();
+        let first = storage.create_speaker("Kevin").unwrap();
+        let second = storage.create_speaker("Kevin").unwrap();
+        let line = |text: &str| {
+            storage
+                .transaction(|tx| {
+                    Cluster::write_segment(
+                        tx,
+                        meeting,
+                        &SegmentInput {
+                            speaker_id: None,
+                            start_ms: 0,
+                            end_ms: 1,
+                            text: text.into(),
+                            chapter_title: None,
+                            is_overlapping: false,
+                        },
+                        None,
+                        None,
+                    )
+                })
+                .unwrap()
+        };
+
+        let chosen = line("first line");
+        storage.assign_segment_speaker(meeting, chosen, "Kevin", Some(second)).unwrap();
+        let bound: i64 = storage
+            .conn()
+            .query_row("SELECT speaker_id FROM segments WHERE id = ?1", [chosen], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bound, second);
+        assert_ne!(bound, first);
+
+        // Without a selected id, an ambiguous name is refused, not guessed.
+        let leftover = line("second line");
+        assert!(storage.assign_segment_speaker(meeting, leftover, "Kevin", None).is_err());
     }
 }
