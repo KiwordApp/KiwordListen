@@ -195,6 +195,20 @@ FROM person_identifiers i
 WHERE i.kind = 'email'
   AND lower(substr(i.value, instr(i.value, '@') + 1)) NOT IN (SELECT domain FROM public_mail_domains);
 
+-- companies: one row per non-public email domain seen across people's emails.
+-- Identity is the canonical domain; `name` and `notes` are the only user edits
+-- and survive identifier churn (a company is never garbage-collected). Every
+-- membership (people, meetings, open items) is derived, so nothing else is
+-- stored here.
+CREATE TABLE IF NOT EXISTS companies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name TEXT NOT NULL,
+    notes TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 -- meeting_participants: everyone in the meeting, including silently present
 -- attendees who never had a mic open.
 CREATE TABLE IF NOT EXISTS meeting_participants (
@@ -297,6 +311,10 @@ pub struct MeetingSummary {
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub segment_count: i64,
+    /// The Space the meeting is filed in, or `None` for "My Notes" (the
+    /// unfiled default). Carried on the list row so the UI can filter by
+    /// Space without a second lookup.
+    pub folder_id: Option<i64>,
 }
 
 /// One stored segment as rendered in the detail view: display name resolved
@@ -456,10 +474,47 @@ pub struct PersonDetail {
     pub kind: String,
     pub is_self: bool,
     pub identifiers: Vec<PersonIdentifier>,
-    pub companies: Vec<String>,
+    pub companies: Vec<CompanyRef>,
     pub meetings: Vec<MeetingSummary>,
     pub tasks: Vec<TaskDebt>,
     pub cooccurrences: Vec<PersonCooccurrence>,
+}
+
+/// A company as seen from a person: the display name and the domain it is keyed
+/// by (the domain is what links the two, and never changes).
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct CompanyRef {
+    pub name: String,
+    pub domain: String,
+}
+
+/// One row of the company directory: the stable id, the canonical domain and the
+/// editable display name.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct CompanySummary {
+    pub id: i64,
+    pub domain: String,
+    pub name: String,
+}
+
+/// One person linked to a company, derived from their email domain.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct CompanyPerson {
+    pub id: i64,
+    pub name: String,
+}
+
+/// Everything the company view shows for one company (D5/D6): the editable
+/// name/notes plus the derived people, meetings and open action items.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct CompanyDetail {
+    pub id: i64,
+    pub domain: String,
+    pub name: String,
+    pub notes: Option<String>,
+    pub people: Vec<CompanyPerson>,
+    pub meetings: Vec<MeetingSummary>,
+    pub tasks: Vec<TaskDebt>,
 }
 
 /// What a merge would fold in, shown before the user confirms (D4): the
@@ -470,6 +525,16 @@ pub struct MergePreview {
     pub into_name: String,
     pub meetings: i64,
     pub identifiers: i64,
+}
+
+/// A named Space (a project or subject several meetings belong to), stored as
+/// an `entities(entity_type='folder')` row. The built-in "My Notes" is not a
+/// row at all: it is the absence of a Space (`meetings.folder_id IS NULL`), so
+/// it can never be renamed or deleted.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct Space {
+    pub id: i64,
+    pub name: String,
 }
 
 pub struct StorageManager {
@@ -671,7 +736,8 @@ impl StorageManager {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
-                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
+                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
+                    m.folder_id
              FROM meetings m
              ORDER BY m.started_at DESC",
         )?;
@@ -920,12 +986,14 @@ impl StorageManager {
         let match_index = terms.len() + 1;
         let sql = format!(
             "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
-                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
+                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
+                    m.folder_id
              FROM meetings m
              WHERE {title_conditions}
              UNION
              SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
-                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
+                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
+                    m.folder_id
              FROM segments_fts f
              JOIN segments seg ON seg.id = f.rowid
              JOIN meetings m ON m.id = seg.meeting_id
@@ -1230,10 +1298,156 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Companies this person works at, derived from their email domains (D5);
-    /// the `person_companies` view already drops public mail domains.
-    pub fn person_companies(&self, person_id: i64) -> Result<Vec<String>> {
-        companies_of(&self.lock_conn(), person_id)
+    /// The company directory (D5): every company currently linked to at least one
+    /// person, by display name. A company with no people left is hidden but kept,
+    /// so its edits survive identifier churn.
+    pub fn list_companies(&self) -> Result<Vec<CompanySummary>> {
+        let conn = self.lock_conn();
+        ensure_companies(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.domain, c.name FROM companies c
+             WHERE EXISTS (SELECT 1 FROM person_companies pc WHERE pc.domain = c.domain)
+             ORDER BY c.name COLLATE NOCASE, c.domain",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CompanySummary {
+                id: row.get(0)?,
+                domain: row.get(1)?,
+                name: row.get(2)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Everything the company view shows for one company (D5/D6): the editable
+    /// name and notes plus the derived people, meetings and open action items.
+    pub fn company_detail(&self, domain: &str) -> Result<CompanyDetail> {
+        let conn = self.lock_conn();
+        ensure_companies(&conn)?;
+        let (id, name, notes) = conn
+            .query_row(
+                "SELECT id, name, notes FROM companies WHERE domain = ?1",
+                [domain],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .with_context(|| format!("company {domain} not found"))?;
+        Ok(CompanyDetail {
+            id,
+            name,
+            notes,
+            people: company_people_of(&conn, domain)?,
+            meetings: company_meetings_of(&conn, domain)?,
+            tasks: company_tasks_of(&conn, domain)?,
+            domain: domain.to_string(),
+        })
+    }
+
+    /// Update a company's display name and notes (D4); the domain is immutable,
+    /// so the automatic derivation keeps working. An empty name is rejected.
+    pub fn update_company(&self, domain: &str, name: &str, notes: Option<&str>) -> Result<()> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "company name cannot be empty");
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE companies SET name = ?2, notes = ?3, updated_at = ?4 WHERE domain = ?1",
+            rusqlite::params![domain, name, notes, chrono::Utc::now().timestamp_millis()],
+        )?;
+        anyhow::ensure!(changed == 1, "company {domain} not found");
+        Ok(())
+    }
+
+    /// Every Space, by name (`entities(entity_type='folder')` rows). The
+    /// sidebar lists these alongside the built-in "My Notes"; the built-in
+    /// item is not a row and so never appears here.
+    pub fn list_spaces(&self) -> Result<Vec<Space>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name FROM entities WHERE entity_type = 'folder'
+             ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Space {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Create a Space and return it. Space names are unique
+    /// (`UNIQUE(entity_type, name)`), so a duplicate fails instead of silently
+    /// merging two Spaces.
+    pub fn create_space(&self, name: &str) -> Result<Space> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "space name cannot be empty");
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO entities (entity_type, name) VALUES ('folder', ?1)",
+            [name],
+        )
+        .with_context(|| format!("a Space named \"{name}\" already exists"))?;
+        Ok(Space {
+            id: conn.last_insert_rowid(),
+            name: name.to_string(),
+        })
+    }
+
+    /// Rename a Space. Its meetings keep their `folder_id`, so they follow the
+    /// rename; an empty name is rejected and a duplicate fails like `create`.
+    pub fn rename_space(&self, id: i64, name: &str) -> Result<()> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "space name cannot be empty");
+        let conn = self.lock_conn();
+        let changed = conn
+            .execute(
+                "UPDATE entities SET name = ?2 WHERE id = ?1 AND entity_type = 'folder'",
+                rusqlite::params![id, name],
+            )
+            .with_context(|| format!("a Space named \"{name}\" already exists"))?;
+        anyhow::ensure!(changed == 1, "space {id} not found");
+        Ok(())
+    }
+
+    /// Delete a Space. Its meetings are not deleted: `meetings.folder_id` is
+    /// `ON DELETE SET NULL`, so they fall back to "My Notes".
+    pub fn delete_space(&self, id: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "DELETE FROM entities WHERE id = ?1 AND entity_type = 'folder'",
+            [id],
+        )?;
+        anyhow::ensure!(changed == 1, "space {id} not found");
+        Ok(())
+    }
+
+    /// File a meeting into a Space (`Some(id)`) or back to "My Notes"
+    /// (`None`). The target must be an existing Space so a stale id from the
+    /// UI is rejected instead of silently unfiling the meeting.
+    pub fn set_meeting_folder(&self, meeting_id: i64, folder_id: Option<i64>) -> Result<()> {
+        let conn = self.lock_conn();
+        if let Some(folder_id) = folder_id {
+            let exists = conn
+                .query_row(
+                    "SELECT 1 FROM entities WHERE id = ?1 AND entity_type = 'folder'",
+                    [folder_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            anyhow::ensure!(exists, "space {folder_id} not found");
+        }
+        let changed = conn.execute(
+            "UPDATE meetings SET folder_id = ?2 WHERE id = ?1",
+            rusqlite::params![meeting_id, folder_id],
+        )?;
+        anyhow::ensure!(changed == 1, "meeting {meeting_id} not found");
+        Ok(())
     }
 
     /// People who share meetings with `person` (D5): most meetings first, most
@@ -1393,6 +1607,7 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSummary> {
         started_at: row.get(3)?,
         ended_at: row.get(4)?,
         segment_count: row.get(5)?,
+        folder_id: row.get(6)?,
     })
 }
 
@@ -1552,12 +1767,97 @@ fn identifiers_of(conn: &Connection, person_id: i64) -> Result<Vec<PersonIdentif
     rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
 }
 
-/// Companies a person works at, from the `person_companies` view (D5).
-fn companies_of(conn: &Connection, person_id: i64) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT domain FROM person_companies WHERE person_id = ?1 ORDER BY domain",
+/// Create the company row for every non-public email domain `person` has, so a
+/// company exists as soon as an email carries its domain. The display name
+/// defaults to the domain; existing rows keep their edits.
+pub(crate) fn ensure_companies_for_person(conn: &Connection, person_id: i64) -> Result<()> {
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT INTO companies (domain, name, created_at, updated_at)
+         SELECT DISTINCT pc.domain, pc.domain, ?2, ?2 FROM person_companies pc
+         WHERE pc.person_id = ?1 AND pc.domain NOT IN (SELECT domain FROM companies)",
+        rusqlite::params![person_id, now],
     )?;
-    let rows = stmt.query_map([person_id], |row| row.get::<_, String>(0))?;
+    Ok(())
+}
+
+/// Create the company row for every email domain currently linked to any person,
+/// so a database that predates the `companies` table still shows its companies.
+/// Existing rows keep their edits; a company is never removed.
+fn ensure_companies(conn: &Connection) -> Result<()> {
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT INTO companies (domain, name, created_at, updated_at)
+         SELECT DISTINCT domain, domain, ?1, ?1 FROM person_companies
+         WHERE domain NOT IN (SELECT domain FROM companies)",
+        rusqlite::params![now],
+    )?;
+    Ok(())
+}
+
+/// Companies a person works at (D5): the stored identity plus its editable name,
+/// keyed by the non-public email domain the `person_companies` view derives.
+fn companies_of(conn: &Connection, person_id: i64) -> Result<Vec<CompanyRef>> {
+    ensure_companies_for_person(conn, person_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(c.name, pc.domain), pc.domain
+         FROM (SELECT DISTINCT domain FROM person_companies WHERE person_id = ?1) pc
+         LEFT JOIN companies c ON c.domain = pc.domain
+         ORDER BY pc.domain",
+    )?;
+    let rows = stmt.query_map([person_id], |row| {
+        Ok(CompanyRef {
+            name: row.get(0)?,
+            domain: row.get(1)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// People linked to a company (D5), derived from their email domains.
+fn company_people_of(conn: &Connection, domain: &str) -> Result<Vec<CompanyPerson>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT p.id, p.name
+         FROM person_companies pc JOIN people p ON p.id = pc.person_id
+         WHERE pc.domain = ?1
+         ORDER BY p.name COLLATE NOCASE",
+    )?;
+    let rows = stmt.query_map([domain], |row| {
+        Ok(CompanyPerson {
+            id: row.get(0)?,
+            name: row.get(1)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Meetings that included anyone at the company (D5), most recent first.
+fn company_meetings_of(conn: &Connection, domain: &str) -> Result<Vec<MeetingSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
+                (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
+                m.folder_id
+         FROM meetings m
+         WHERE m.id IN (SELECT mp.meeting_id FROM person_companies pc
+                        JOIN meeting_participants mp ON mp.person_id = pc.person_id
+                        WHERE pc.domain = ?1)
+         ORDER BY m.started_at DESC",
+    )?;
+    let rows = stmt.query_map([domain], row_to_summary)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Open action items assigned to anyone at the company (D6), read from
+/// `resolved_tasks` so a task keeps up with renaming and merges.
+fn company_tasks_of(conn: &Connection, domain: &str) -> Result<Vec<TaskDebt>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.meeting_id, t.text, t.assignee_name, t.requester_name, t.due_at
+         FROM resolved_tasks t
+         WHERE t.status = 'open'
+           AND t.assignee_person_id IN (SELECT person_id FROM person_companies WHERE domain = ?1)
+         ORDER BY t.meeting_id DESC, t.position ASC, t.id ASC",
+    )?;
+    let rows = stmt.query_map([domain], task_debt_row)?;
     rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
 }
 
@@ -1566,7 +1866,8 @@ fn companies_of(conn: &Connection, person_id: i64) -> Result<Vec<String>> {
 fn meetings_of(conn: &Connection, person_id: i64) -> Result<Vec<MeetingSummary>> {
     let mut stmt = conn.prepare(
         "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
-                (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id)
+                (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
+                m.folder_id
          FROM meeting_participants mp
          JOIN meetings m ON m.id = mp.meeting_id
          WHERE mp.person_id = ?1
@@ -1669,6 +1970,7 @@ mod tests {
             "people",
             "person_identifiers",
             "public_mail_domains",
+            "companies",
             "meeting_participants",
             "segments",
             "segments_fts",
@@ -1720,6 +2022,137 @@ mod tests {
             .query_row("SELECT count(*) FROM people", [], |row| row.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn companies_table_is_created_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        let first = StorageManager::open_at(&path).unwrap();
+        let before: i64 = first
+            .conn()
+            .query_row("SELECT count(*) FROM companies", [], |row| row.get(0))
+            .unwrap();
+        drop(first);
+        // Opening an existing database re-runs the baseline schema as a no-op.
+        let second = StorageManager::open_at(&path).unwrap();
+        let after: i64 = second
+            .conn()
+            .query_row("SELECT count(*) FROM companies", [], |row| row.get(0))
+            .unwrap();
+        let tables: i64 = second
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'companies'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((before, after, tables), (0, 0, 1));
+    }
+
+    /// Companies upsert from non-public email domains (D5): two people sharing a
+    /// domain resolve to one company, and a public domain creates none.
+    #[test]
+    fn companies_upsert_from_non_public_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let alice = mgr.ensure_speaker("Alice").unwrap();
+        let bob = mgr.ensure_speaker("Bob").unwrap();
+        mgr.add_person_email(alice, "alice@corp.com").unwrap();
+        mgr.add_person_email(bob, "bob@corp.com").unwrap(); // same domain, one company
+        mgr.add_person_email(alice, "alice@gmail.com").unwrap(); // public mail, no company
+
+        let companies = mgr.list_companies().unwrap();
+        assert_eq!(
+            companies
+                .iter()
+                .map(|c| (c.domain.as_str(), c.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("corp.com", "corp.com")],
+        );
+        let detail = mgr.company_detail("corp.com").unwrap();
+        assert_eq!(
+            detail.people.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["Alice", "Bob"],
+        );
+    }
+
+    /// A company shows the people linked to it, the meetings they joined and the
+    /// open action items assigned to them (D5/D6).
+    #[test]
+    fn company_detail_lists_people_meetings_and_open_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let ben = mgr.ensure_speaker("Ben").unwrap();
+        mgr.add_person_email(ada, "ada@corp.com").unwrap();
+        mgr.add_person_email(ben, "ben@corp.com").unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "sync", 1_000).unwrap();
+        for person in [ada, ben] {
+            mgr.conn()
+                .execute(
+                    "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                     VALUES (?1, ?2, 'roster')",
+                    rusqlite::params![meeting, person],
+                )
+                .unwrap();
+        }
+        for (key, text, status) in [("k0", "send recap", "open"), ("k1", "old thing", "done")] {
+            mgr.conn()
+                .execute(
+                    "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                    rusqlite::params![meeting, key, text, ada, status],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(mgr.list_companies().unwrap().len(), 1);
+        let detail = mgr.company_detail("corp.com").unwrap();
+        assert_eq!((detail.name.as_str(), detail.notes.as_deref()), ("corp.com", None));
+        assert_eq!(
+            detail.people.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["Ada", "Ben"],
+        );
+        assert_eq!(detail.meetings.iter().map(|m| m.id).collect::<Vec<_>>(), [meeting]);
+        assert_eq!(
+            detail.tasks.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            ["send recap"],
+        );
+    }
+
+    /// Renaming a company persists and its derived people and meetings stay
+    /// linked; the domain never changes (D4).
+    #[test]
+    fn updating_a_company_keeps_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        mgr.add_person_email(ada, "ada@corp.com").unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "sync", 1_000).unwrap();
+        mgr.conn()
+            .execute(
+                "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                 VALUES (?1, ?2, 'roster')",
+                rusqlite::params![meeting, ada],
+            )
+            .unwrap();
+
+        mgr.update_company("corp.com", "Acme Corp", Some("key account")).unwrap();
+        let detail = mgr.company_detail("corp.com").unwrap();
+        assert_eq!((detail.name.as_str(), detail.notes.as_deref()), ("Acme Corp", Some("key account")));
+        assert_eq!(detail.domain, "corp.com");
+        assert_eq!(detail.people.iter().map(|p| p.id).collect::<Vec<_>>(), [ada]);
+        assert_eq!(detail.meetings.iter().map(|m| m.id).collect::<Vec<_>>(), [meeting]);
+        // The renamed company is what the person now reports.
+        assert_eq!(
+            mgr.person_detail(ada).unwrap().companies,
+            [CompanyRef { name: "Acme Corp".into(), domain: "corp.com".into() }],
+        );
+        // An empty name and an unknown company are both rejected.
+        assert!(mgr.update_company("corp.com", "   ", None).is_err());
+        assert!(mgr.update_company("nope.example", "Nope", None).is_err());
     }
 
     #[test]
@@ -1869,7 +2302,8 @@ mod tests {
     }
 
     /// Companies come from email domains (D5): the public-mail seed is left out,
-    /// the same domain counts once, and one person may have several.
+    /// the same domain counts once, and one person may have several. Each is a
+    /// record carrying both its display name and its domain.
     #[test]
     fn person_companies_derive_from_email_domains() {
         let dir = tempfile::tempdir().unwrap();
@@ -1881,9 +2315,15 @@ mod tests {
         mgr.add_person_email(alice, "alice@CORP.com").unwrap(); // same domain, same person
         mgr.add_person_email(alice, "alice@vendor.io").unwrap();
         mgr.add_person_email(alice, "alice@gmail.com").unwrap(); // public mail, no company
-        assert_eq!(mgr.person_companies(alice).unwrap(), ["corp.com", "vendor.io"]);
+        assert_eq!(
+            mgr.person_detail(alice).unwrap().companies,
+            [
+                CompanyRef { name: "corp.com".into(), domain: "corp.com".into() },
+                CompanyRef { name: "vendor.io".into(), domain: "vendor.io".into() },
+            ],
+        );
 
-        assert!(mgr.person_companies(bob).unwrap().is_empty());
+        assert!(mgr.person_detail(bob).unwrap().companies.is_empty());
     }
 
     /// Co-occurrence is computed from the participants table (D5): shared
@@ -2017,7 +2457,10 @@ mod tests {
 
         let detail = mgr.person_detail(ada).unwrap();
         assert_eq!(detail.name, "Ada");
-        assert_eq!(detail.companies, ["corp.com"]);
+        assert_eq!(
+            detail.companies,
+            [CompanyRef { name: "corp.com".into(), domain: "corp.com".into() }],
+        );
         assert_eq!(
             detail
                 .identifiers
@@ -2891,6 +3334,152 @@ mod tests {
         }
         // The meeting itself survives (ON DELETE SET NULL, not CASCADE).
         assert!(mgr.get_meeting(meeting_id).unwrap().is_some());
+    }
+
+    /// Spaces are `entities(entity_type='folder')` rows: create returns the
+    /// row, names are unique, rename keeps the id and delete removes only the
+    /// Space.
+    #[test]
+    fn spaces_create_list_rename_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+
+        let team = mgr.create_space("Team").unwrap();
+        let projects = mgr.create_space("Projects").unwrap();
+        assert_eq!(
+            mgr.list_spaces().unwrap(),
+            vec![projects.clone(), team.clone()],
+            "spaces sort by name",
+        );
+        // Names are unique, so a duplicate fails instead of silently merging.
+        assert!(mgr.create_space("Team").is_err());
+        // An empty name is rejected.
+        assert!(mgr.create_space("   ").is_err());
+
+        // Rename keeps the id, so filed meetings follow the rename.
+        mgr.rename_space(team.id, "Team Standup").unwrap();
+        assert!(
+            mgr.list_spaces()
+                .unwrap()
+                .iter()
+                .any(|s| s.id == team.id && s.name == "Team Standup"),
+        );
+        // Renaming onto an existing name fails; an unknown id is an error.
+        assert!(mgr.rename_space(team.id, "Projects").is_err());
+        assert!(mgr.rename_space(9999, "Nope").is_err());
+
+        mgr.delete_space(projects.id).unwrap();
+        assert_eq!(mgr.list_spaces().unwrap().len(), 1);
+        assert!(mgr.delete_space(projects.id).is_err(), "deleting twice fails");
+    }
+
+    /// Assigning a meeting's Space files it there and surfaces on the list
+    /// row; a meeting moves between Spaces and clearing falls back to "My
+    /// Notes" (the absence of a Space).
+    #[test]
+    fn moving_a_meeting_between_spaces_updates_its_folder_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        let work = mgr.create_space("Work").unwrap();
+
+        mgr.set_meeting_folder(meeting, Some(work.id)).unwrap();
+        assert_eq!(mgr.list_meetings().unwrap()[0].folder_id, Some(work.id));
+
+        // A second Space is a valid target, so a meeting can move between them.
+        let home = mgr.create_space("Home").unwrap();
+        mgr.set_meeting_folder(meeting, Some(home.id)).unwrap();
+        assert_eq!(mgr.list_meetings().unwrap()[0].folder_id, Some(home.id));
+
+        // Clearing files it back to "My Notes" (no row).
+        mgr.set_meeting_folder(meeting, None).unwrap();
+        assert_eq!(mgr.list_meetings().unwrap()[0].folder_id, None);
+
+        // A stale Space id is rejected instead of silently unfiling; an
+        // unknown meeting is an error.
+        assert!(mgr.set_meeting_folder(meeting, Some(9999)).is_err());
+        assert!(mgr.set_meeting_folder(9999, Some(work.id)).is_err());
+    }
+
+    /// Deleting a Space nulls `folder_id` on its meetings; the meetings
+    /// survive and fall back to "My Notes" instead of being deleted.
+    #[test]
+    fn deleting_a_space_unfiles_its_meetings_without_deleting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        let space = mgr.create_space("Work").unwrap();
+        mgr.set_meeting_folder(meeting, Some(space.id)).unwrap();
+
+        mgr.delete_space(space.id).unwrap();
+
+        assert!(mgr.get_meeting(meeting).unwrap().is_some(), "the meeting survives");
+        assert_eq!(
+            mgr.list_meetings().unwrap()[0].folder_id,
+            None,
+            "it falls back to My Notes",
+        );
+    }
+
+    /// One database walks the whole company and Space lifecycle end to end
+    /// (task 6.2): a hand-added work email creates and links a company, the
+    /// company reads back through the same path the command uses, renaming
+    /// keeps its links, and a Space that files a meeting can be deleted
+    /// without losing the meeting or the company's derived links.
+    #[test]
+    fn company_and_space_lifecycles_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+
+        // A hand-added work email is enough to create the company, keyed by
+        // its non-public domain.
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        mgr.add_person_email(ada, "ada@acme.io").unwrap();
+        assert_eq!(
+            mgr.list_companies()
+                .unwrap()
+                .iter()
+                .map(|c| (c.domain.as_str(), c.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("acme.io", "acme.io")],
+        );
+
+        // A meeting Ada joined shows under the company, read through the same
+        // path `get_listen_company` uses.
+        let meeting = mgr.create_active_meeting("meeting", "Kickoff", 1_000).unwrap();
+        mgr.conn()
+            .execute(
+                "INSERT INTO meeting_participants (meeting_id, person_id, source)
+                 VALUES (?1, ?2, 'roster')",
+                rusqlite::params![meeting, ada],
+            )
+            .unwrap();
+        let detail = mgr.company_detail("acme.io").unwrap();
+        assert_eq!(detail.people.iter().map(|p| p.id).collect::<Vec<_>>(), [ada]);
+        assert_eq!(detail.meetings.iter().map(|m| m.id).collect::<Vec<_>>(), [meeting]);
+
+        // Renaming the company and adding notes persists without dropping the
+        // links; the domain is the immutable key.
+        mgr.update_company("acme.io", "Acme", Some("key account")).unwrap();
+        let detail = mgr.company_detail("acme.io").unwrap();
+        assert_eq!((detail.name.as_str(), detail.notes.as_deref()), ("Acme", Some("key account")));
+        assert_eq!(detail.domain, "acme.io");
+        assert_eq!(detail.people.iter().map(|p| p.id).collect::<Vec<_>>(), [ada]);
+        assert_eq!(detail.meetings.iter().map(|m| m.id).collect::<Vec<_>>(), [meeting]);
+
+        // A Space files the meeting; deleting the Space returns it to "My
+        // Notes" (folder_id NULL) without losing the meeting.
+        let space = mgr.create_space("Work").unwrap();
+        mgr.set_meeting_folder(meeting, Some(space.id)).unwrap();
+        assert_eq!(mgr.list_meetings().unwrap()[0].folder_id, Some(space.id));
+        mgr.delete_space(space.id).unwrap();
+        assert!(mgr.get_meeting(meeting).unwrap().is_some(), "the meeting survives");
+        assert_eq!(mgr.list_meetings().unwrap()[0].folder_id, None, "it falls back to My Notes");
+
+        // The company's derived links survive the Space churn too.
+        let detail = mgr.company_detail("acme.io").unwrap();
+        assert_eq!(detail.people.iter().map(|p| p.id).collect::<Vec<_>>(), [ada]);
+        assert_eq!(detail.meetings.iter().map(|m| m.id).collect::<Vec<_>>(), [meeting]);
     }
 
     /// A recording row whose file the test writes itself, so the accessors are

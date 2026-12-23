@@ -661,12 +661,14 @@ impl SessionManager {
         app: &AppHandle,
         mode: SessionMode,
         process_id: Option<u32>,
+        folder_id: Option<i64>,
     ) -> anyhow::Result<()> {
         let deps = session_deps(app);
         self.start_with(
             Some(app),
             mode,
             process_id,
+            folder_id,
             deps.vad_factory,
             deps.transcriber,
             deps.post_processor,
@@ -751,6 +753,7 @@ impl SessionManager {
         app: Option<&AppHandle>,
         mode: SessionMode,
         process_id: Option<u32>,
+        folder_id: Option<i64>,
         vad_factory: VadFactory,
         transcriber: SegmentTranscriber,
         post_processor: Option<PostProcessor>,
@@ -761,6 +764,7 @@ impl SessionManager {
             app,
             mode,
             process_id,
+            folder_id,
             vad_factory,
             transcriber,
             post_processor,
@@ -794,6 +798,7 @@ impl SessionManager {
             app,
             SessionMode::Import,
             None,
+            None,
             vad_factory,
             transcriber,
             post_processor,
@@ -815,6 +820,7 @@ impl SessionManager {
         app: Option<&AppHandle>,
         mode: SessionMode,
         process_id: Option<u32>,
+        folder_id: Option<i64>,
         vad_factory: VadFactory,
         transcriber: SegmentTranscriber,
         post_processor: Option<PostProcessor>,
@@ -1040,6 +1046,14 @@ impl SessionManager {
                 return Err(e.context("create active meeting row"));
             }
         };
+        // File the meeting into the Space the session was started from. "My
+        // Notes" is `None`, so nothing is written for the unfiled default.
+        if let Some(folder_id) = folder_id {
+            if let Err(e) = self.storage.set_meeting_folder(meeting_id, Some(folder_id)) {
+                let _ = self.engine.stop().await;
+                return Err(e.context("file the meeting into its Space"));
+            }
+        }
 
         // Record the session's own mixed stream to disk (design decisions 1/2):
         // one file per meeting, next to `listen.db`, kept alive across a pause
@@ -3071,6 +3085,7 @@ mod tests {
                     None,
                     SessionMode::Meeting,
                     Some(FAKE_PID),
+                    None,
                     vad_factory,
                     transcriber,
                     None,
@@ -3183,6 +3198,7 @@ mod tests {
                     None,
                     SessionMode::Meeting,
                     Some(FAKE_PID),
+                    None,
                     vad_factory,
                     transcriber,
                     None,
@@ -3262,7 +3278,7 @@ mod tests {
                 let (vad_factory, transcriber) = pipeline_deps();
                 assert!(
                     manager
-                        .start_with(None, mode, None, vad_factory, transcriber, None, None, None)
+                        .start_with(None, mode, None, None, vad_factory, transcriber, None, None, None)
                         .await
                         .is_err(),
                     "{mode:?} must fail without a process id"
@@ -3290,6 +3306,7 @@ mod tests {
                     None,
                     SessionMode::Meeting,
                     Some(FAKE_PID),
+                    None,
                     vad_factory,
                     transcriber,
                     None,
@@ -3315,6 +3332,7 @@ mod tests {
                 .start_with(
                     None,
                     SessionMode::Dictation,
+                    None,
                     None,
                     vad_factory,
                     transcriber,
@@ -3342,6 +3360,7 @@ mod tests {
                     None,
                     SessionMode::Dictation,
                     Some(FAKE_PID),
+                    None,
                     vad_factory,
                     transcriber,
                     None,
@@ -3393,6 +3412,7 @@ mod tests {
                         None,
                         SessionMode::Dictation,
                         None,
+                        None,
                         vad_factory,
                         transcriber,
                         None,
@@ -3417,6 +3437,7 @@ mod tests {
                     None,
                     SessionMode::Lecture,
                     Some(FAKE_PID),
+                    None,
                     vad_factory,
                     transcriber,
                     None,
@@ -3448,6 +3469,7 @@ mod tests {
                 .start_with(
                     None,
                     SessionMode::Dictation,
+                    None,
                     None,
                     vad_factory,
                     transcriber,
@@ -3497,6 +3519,7 @@ mod tests {
                     None,
                     SessionMode::Meeting,
                     Some(FAKE_PID),
+                    None,
                     vad_factory,
                     transcriber,
                     None,
@@ -3789,6 +3812,7 @@ mod tests {
                 .start_with(
                     None,
                     SessionMode::Dictation,
+                    None,
                     None,
                     vad_factory,
                     slow_asr,

@@ -13,8 +13,8 @@ use super::processes::{ensure_process_eligible, list_capture_processes, CaptureP
 use super::session::{ListenTranscriptEvent, SessionManager, SessionMode};
 use super::status_overlay::ListenSessionStateEvent;
 use super::storage::{
-    MeetingDetail, MeetingSpeaker, MeetingSummary, MergePreview, PersonDetail, PersonOverview,
-    SpeakerCandidate, StorageManager, SummarySection,
+    CompanyDetail, CompanySummary, MeetingDetail, MeetingSpeaker, MeetingSummary, MergePreview,
+    PersonDetail, PersonOverview, Space, SpeakerCandidate, StorageManager, SummarySection,
 };
 use crate::settings::SpeakerAttributionMode;
 
@@ -401,6 +401,89 @@ pub fn get_listen_person(
     storage.person_detail(person_id).map_err(|e| e.to_string())
 }
 
+/// The company directory (D5): every company linked to at least one person.
+#[tauri::command]
+#[specta::specta]
+pub fn list_listen_companies(
+    storage: State<'_, Arc<StorageManager>>,
+) -> Result<Vec<CompanySummary>, String> {
+    storage.list_companies().map_err(|e| e.to_string())
+}
+
+/// Everything the company view shows for one company, keyed by its domain (D5/D6).
+#[tauri::command]
+#[specta::specta]
+pub fn get_listen_company(
+    storage: State<'_, Arc<StorageManager>>,
+    domain: String,
+) -> Result<CompanyDetail, String> {
+    storage.company_detail(&domain).map_err(|e| e.to_string())
+}
+
+/// Update a company's display name and notes (D4); the domain is immutable.
+#[tauri::command]
+#[specta::specta]
+pub fn update_listen_company(
+    storage: State<'_, Arc<StorageManager>>,
+    domain: String,
+    name: String,
+    notes: Option<String>,
+) -> Result<(), String> {
+    storage
+        .update_company(&domain, &name, notes.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// Every Space (sidebar collections), by name. "My Notes" is the absence of a
+/// Space, so the built-in item is not in this list.
+#[tauri::command]
+#[specta::specta]
+pub fn list_listen_spaces(storage: State<'_, Arc<StorageManager>>) -> Result<Vec<Space>, String> {
+    storage.list_spaces().map_err(|e| e.to_string())
+}
+
+/// Create a Space and return it; a duplicate name is rejected.
+#[tauri::command]
+#[specta::specta]
+pub fn create_listen_space(
+    storage: State<'_, Arc<StorageManager>>,
+    name: String,
+) -> Result<Space, String> {
+    storage.create_space(&name).map_err(|e| e.to_string())
+}
+
+/// Rename a Space; its meetings follow because they key on its id.
+#[tauri::command]
+#[specta::specta]
+pub fn rename_listen_space(
+    storage: State<'_, Arc<StorageManager>>,
+    space_id: i64,
+    name: String,
+) -> Result<(), String> {
+    storage.rename_space(space_id, &name).map_err(|e| e.to_string())
+}
+
+/// Delete a Space; its meetings fall back to "My Notes".
+#[tauri::command]
+#[specta::specta]
+pub fn delete_listen_space(
+    storage: State<'_, Arc<StorageManager>>,
+    space_id: i64,
+) -> Result<(), String> {
+    storage.delete_space(space_id).map_err(|e| e.to_string())
+}
+
+/// Move a meeting into a Space (`Some`) or back to "My Notes" (`None`).
+#[tauri::command]
+#[specta::specta]
+pub fn set_listen_meeting_space(
+    storage: State<'_, Arc<StorageManager>>,
+    meeting_id: i64,
+    space_id: Option<i64>,
+) -> Result<(), String> {
+    storage.set_meeting_folder(meeting_id, space_id).map_err(|e| e.to_string())
+}
+
 /// What merging one person into another would fold in (D4): the meetings and
 /// identifiers the UI shows in the confirm dialog before `listen_merge_speakers`.
 #[tauri::command]
@@ -664,6 +747,7 @@ pub async fn start_listen_session(
     manager: State<'_, SessionManager>,
     mode: SessionMode,
     process_id: Option<u32>,
+    folder_id: Option<i64>,
 ) -> Result<(), String> {
     // FR-2: Meeting/Lecture require a target application. Dictation accepts
     // an optional one (its loopback track joins the mic). Any provided PID
@@ -678,7 +762,7 @@ pub async fn start_listen_session(
         ensure_process_eligible(pid).map_err(|e| e.to_string())?;
     }
     manager
-        .start(&app, mode, process_id)
+        .start(&app, mode, process_id, folder_id)
         .await
         .map_err(|e| e.to_string())
 }
