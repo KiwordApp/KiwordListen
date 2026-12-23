@@ -4,6 +4,7 @@
 // capture and transcription bridging live in `adapters`. Per the project
 // rules, Listen never adds business code to upstream `handy_core` sources.
 
+pub mod agent_bar;
 pub mod attachments;
 pub(crate) mod audio_recorder;
 pub mod caption_lines;

@@ -1780,6 +1780,22 @@ async getMcpManualConfig() : Promise<Result<McpManualConfig, ClaudeConnectError>
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Candidate Codex sessions for the command bar, newest first. An unavailable
+ * catalogue yields an empty list so the bar can show its empty state.
+ */
+async listCodexSessions() : Promise<CodexSessionList> {
+    return await TAURI_INVOKE("list_codex_sessions");
+},
+/**
+ * Queues `message` into the Codex session identified by `thread_id`.
+ * 
+ * Send-only: the reply is never fetched, and the returned outcome reports
+ * queue acceptance rather than execution (design D8).
+ */
+async sendCodexCommand(threadId: string, message: string) : Promise<SendCodexOutcome> {
+    return await TAURI_INVOKE("send_codex_command", { threadId, message });
+},
 async listListenCaptureProcesses(kind: CaptureProcessKind) : Promise<Result<CaptureProcess[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_listen_capture_processes", { kind }) };
@@ -2286,6 +2302,42 @@ claude_code: boolean;
 workbuddy: boolean }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 /**
+ * One candidate target: the identity the send path binds to, plus what the
+ * user needs to recognize it in the selector.
+ */
+export type CodexSession = { 
+/**
+ * Full thread UUID — the stable key for sending and for restoring a
+ * previous selection. Titles repeat and can be truncated, so they are
+ * never used to address a session.
+ */
+id: string; 
+/**
+ * Title as Codex recorded it.
+ */
+name: string; 
+/**
+ * Last update time recorded by Codex (RFC 3339, UTC).
+ */
+updatedAt: string }
+/**
+ * Candidate sessions for the command bar, plus the Codex home they came from.
+ * 
+ * The home travels with the list so the bar can bind a remembered target to
+ * the exact home and full thread id (design D6): a target is restored only
+ * when both still match, and never falls back to a distinct home.
+ */
+export type CodexSessionList = { 
+/**
+ * Resolved Codex home, or `None` when it cannot be determined.
+ */
+home: string | null; 
+/**
+ * Candidate sessions, newest first (empty when the catalogue is
+ * unavailable).
+ */
+sessions: CodexSession[] }
+/**
  * Everything the company view shows for one company (D5/D6): the editable
  * name/notes plus the derived people, meetings and open action items.
  */
@@ -2623,6 +2675,29 @@ sha256: string | null } } |
  */
 "Local"
 export type ModelUnloadTimeout = "never" | "immediately" | "min_2" | "min_5" | "min_10" | "min_15" | "hour_1" | "sec_15"
+/**
+ * Why a send did not queue anything (design D8). Categories are localized;
+ * raw process output is never surfaced.
+ */
+export type NotQueuedReason = 
+/**
+ * No supported native Codex CLI could be started.
+ */
+"cliUnavailable" | 
+/**
+ * The installed CLI has no `queue` subcommand and needs an upgrade.
+ */
+"unsupportedCli" | 
+/**
+ * The request was rejected before launch: an unresolvable Codex home, a
+ * target that is not a current candidate, or a blank or oversized
+ * message.
+ */
+"invalidInput" | 
+/**
+ * The CLI ran and reported that the message was not queued.
+ */
+"rejected"
 export type Notice = { code: NoticeCode; level: NoticeLevel; source: NoticeSource; 
 /**
  * What only Rust knows, such as a model name or a raw error.
@@ -2768,6 +2843,25 @@ uncovered_bindings: string[];
  * warning banner appears and explains why recording refused.
  */
 recorder_blocked: boolean }
+/**
+ * Outcome of one send attempt. `Queued` means only that the CLI accepted the
+ * message into the session's queue — never that a turn ran or a reply exists.
+ */
+export type SendCodexOutcome = 
+/**
+ * The CLI reported that the message was accepted.
+ */
+{ kind: "queued" } | 
+/**
+ * Nothing was sent; `reason` distinguishes setup guidance from a
+ * CLI-reported rejection.
+ */
+{ kind: "notQueued"; reason: NotQueuedReason } | 
+/**
+ * The CLI started but its result could not be determined (timeout or an
+ * abnormal termination). A retry may duplicate the message.
+ */
+{ kind: "unknown" }
 export type SessionMode = "meeting" | "lecture" | "dictation" | 
 /**
  * Offline import of a local audio file: the decoded file is fed as a

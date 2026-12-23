@@ -7,6 +7,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { Space } from "@/bindings";
+import { AgentCommandBar } from "@listen/features/home/AgentCommandBar";
 import { HistoryModule } from "@listen/features/history/HistoryModule";
 import type { SpaceFilter } from "@listen/features/history/HistoryModule";
 import { MeetingModule } from "@listen/features/meeting/MeetingModule";
@@ -27,7 +28,7 @@ export function HomeModule({
   /** A meeting the People page asked to open; consumed once by the list. */
   openMeetingId?: number | null;
   onMeetingOpened?: () => void;
-  /** Opens the Skills plaza from the list's detail view. */
+  /** Opens the Skills plaza from the list's detail view and the command bar. */
   onOpenSkills?: () => void;
   /** A file dropped onto the app, to import as an offline session. Opening
    *  the dictation view routes it through the same import path as the picker. */
@@ -49,12 +50,26 @@ export function HomeModule({
   // The finished session to reveal in the list after a session completes, so
   // its transcript opens instead of dropping the user back on the list.
   const [revealMeetingId, setRevealMeetingId] = useState<number | null>(null);
+  // Whether the list has a meeting detail open. The bottom-docked command bar
+  // hides then, where it would cover the transcript; the list reports this
+  // through the same channel the shell uses to hide its navigation.
+  const [detailOpen, setDetailOpen] = useState(false);
 
   useEffect(() => {
     if (pendingImportPath !== null) setView("dictation");
   }, [pendingImportPath]);
 
   const closeDictation = useCallback(() => setView("list"), []);
+
+  // Keep a stable identity: the list re-runs its layout effect whenever this
+  // callback changes, so an inline arrow would fire it on every render.
+  const handleImmersiveChange = useCallback(
+    (immersive: boolean) => {
+      setDetailOpen(immersive);
+      onImmersiveChange?.(immersive);
+    },
+    [onImmersiveChange],
+  );
 
   if (view === "dictation") {
     return (
@@ -76,21 +91,37 @@ export function HomeModule({
   }
 
   return (
-    <HistoryModule
-      openMeetingId={revealMeetingId ?? openMeetingId}
-      onMeetingOpened={() => {
-        setRevealMeetingId(null);
-        onMeetingOpened?.();
-      }}
-      onOpenSkills={onOpenSkills}
-      onImmersiveChange={onImmersiveChange}
-      onNewDictation={() => {
-        setRevealMeetingId(null);
-        setView("dictation");
-      }}
-      onOpenLiveDictation={() => setView("dictation")}
-      spaceFilter={spaceFilter}
-      spaces={spaces}
-    />
+    <div className="relative flex h-full min-h-0 flex-col">
+      <div className="min-h-0 flex-1">
+        <HistoryModule
+          openMeetingId={revealMeetingId ?? openMeetingId}
+          onMeetingOpened={() => {
+            setRevealMeetingId(null);
+            onMeetingOpened?.();
+          }}
+          onOpenSkills={onOpenSkills}
+          onImmersiveChange={handleImmersiveChange}
+          onNewDictation={() => {
+            setRevealMeetingId(null);
+            setView("dictation");
+          }}
+          onOpenLiveDictation={() => setView("dictation")}
+          spaceFilter={spaceFilter}
+          spaces={spaces}
+        />
+      </div>
+      {/* The agent command bar is docked to the bottom and floats over the
+          list, so it never takes a block out of the content area (the list
+          reserves room for it with its own bottom padding). It stays on the
+          first-level list view only — the dictation view returns above this
+          point, and an open meeting detail hides it. */}
+      {!detailOpen && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-6 pb-6">
+          <div className="pointer-events-auto">
+            <AgentCommandBar onOpenSkills={onOpenSkills} />
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

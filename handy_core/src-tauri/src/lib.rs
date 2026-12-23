@@ -906,6 +906,8 @@ pub fn run(cli_args: CliArgs) {
             listen::claude_connect::disconnect_listen_workbuddy,
             listen::claude_connect::get_mcp_status,
             listen::claude_connect::get_mcp_manual_config,
+            listen::agent_bar::list_codex_sessions,
+            listen::agent_bar::send_codex_command,
             listen::commands::list_listen_capture_processes,
             listen::commands::start_listen_session,
             listen::commands::start_listen_import_session,
