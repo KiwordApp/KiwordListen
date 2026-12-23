@@ -1283,6 +1283,8 @@
       "empty": "暂无会话记录。",
       "noResults": "没有匹配的会话。",
       "loadError": "加载历史记录失败。",
+      "newDictation": "新建听写",
+      "inProgress": "进行中",
       "segmentsCount": "{{count}} 个片段",
       "unknownSpeaker": "未知发言人",
       "overlapping": "重叠发言",
@@ -1348,7 +1350,16 @@
         "existing": "已有的人",
         "existingPlaceholder": "选择一个人",
         "coverage": "开麦 {{percent}}%",
-        "shared": "共用账号"
+        "shared": "共用账号",
+        "review": "试听核对",
+        "reviewing": "正在核对 {{name}}",
+        "reviewFirst": "第一句",
+        "reviewPrev": "上一句",
+        "reviewNext": "下一句",
+        "reviewLast": "最后一句",
+        "reviewPosition": "{{index}} / {{total}}",
+        "reviewOnly": "只看此人",
+        "reviewExit": "退出核对"
       },
       "playback": {
         "play": "播放",
@@ -1368,6 +1379,25 @@
         "none": "还没有收藏的句子。",
         "error": "更新收藏失败。"
       }
+    },
+    "spaces": {
+      "title": "空间",
+      "new": "新建空间",
+      "myNotes": "我的笔记",
+      "options": "「{{name}}」空间选项",
+      "namePlaceholder": "空间名称",
+      "nameEmpty": "空间名称不能为空。",
+      "createTitle": "新建空间",
+      "createAction": "创建",
+      "rename": "重命名",
+      "renameTitle": "重命名空间",
+      "renameAction": "保存",
+      "delete": "删除",
+      "deleteTitle": "删除空间",
+      "deleteBody": "删除「{{name}}」？其中的会议将移入「我的笔记」。",
+      "deleteConfirm": "删除",
+      "cancel": "取消",
+      "move": "移动到空间"
     },
     "speakers": {
       "empty": "暂无发言人。会议中识别到的名字会自动出现在这里。",
@@ -1430,6 +1460,21 @@
       "mergeLabel": "合并到",
       "mergePreview": "将把 {{meetings}} 场会议与 {{identifiers}} 个标识并入 {{into}}。",
       "mergeAction": "合并"
+    },
+    "company": {
+      "view": "查看公司",
+      "loadError": "加载公司失败。",
+      "edit": "编辑",
+      "editTitle": "编辑公司",
+      "domainLabel": "域名",
+      "nameLabel": "显示名称",
+      "notesLabel": "备注",
+      "notesPlaceholder": "添加备注（可选）",
+      "save": "保存",
+      "cancel": "取消",
+      "editError": "更新公司失败。",
+      "peopleLabel": "人物",
+      "noPeople": "暂无人物。"
     },
     "mcp": {
       "heading": "Kiword Listen MCP",

@@ -1283,6 +1283,8 @@
       "empty": "No sessions yet.",
       "noResults": "No sessions match your search.",
       "loadError": "Failed to load history.",
+      "newDictation": "New dictation",
+      "inProgress": "In progress",
       "segmentsCount": "{{count}} segments",
       "unknownSpeaker": "Unknown Speaker",
       "overlapping": "Overlap",
@@ -1348,7 +1350,16 @@
         "existing": "People you already have",
         "existingPlaceholder": "Pick a person",
         "coverage": "mic open {{percent}}%",
-        "shared": "Shared account"
+        "shared": "Shared account",
+        "review": "Review voice",
+        "reviewing": "Reviewing {{name}}",
+        "reviewFirst": "First line",
+        "reviewPrev": "Previous line",
+        "reviewNext": "Next line",
+        "reviewLast": "Last line",
+        "reviewPosition": "{{index}} / {{total}}",
+        "reviewOnly": "Only this speaker",
+        "reviewExit": "Exit review"
       },
       "playback": {
         "play": "Play",
@@ -1368,6 +1379,25 @@
         "none": "No bookmarked lines yet.",
         "error": "Failed to update the bookmark."
       }
+    },
+    "spaces": {
+      "title": "Spaces",
+      "new": "New Space",
+      "myNotes": "My Notes",
+      "options": "Space options for {{name}}",
+      "namePlaceholder": "Space name",
+      "nameEmpty": "A Space name can't be empty.",
+      "createTitle": "New Space",
+      "createAction": "Create",
+      "rename": "Rename",
+      "renameTitle": "Rename Space",
+      "renameAction": "Save",
+      "delete": "Delete",
+      "deleteTitle": "Delete Space",
+      "deleteBody": "Delete \"{{name}}\"? Its meetings move to My Notes.",
+      "deleteConfirm": "Delete",
+      "cancel": "Cancel",
+      "move": "Move to Space"
     },
     "speakers": {
       "empty": "No speakers yet. Names captured from meetings appear here automatically.",
@@ -1430,6 +1460,21 @@
       "mergeLabel": "Merge into",
       "mergePreview": "{{meetings}} meetings and {{identifiers}} identifiers will move to {{into}}.",
       "mergeAction": "Merge"
+    },
+    "company": {
+      "view": "View company",
+      "loadError": "Failed to load the company.",
+      "edit": "Edit",
+      "editTitle": "Edit company",
+      "domainLabel": "Domain",
+      "nameLabel": "Display name",
+      "notesLabel": "Notes",
+      "notesPlaceholder": "Add notes (optional)",
+      "save": "Save",
+      "cancel": "Cancel",
+      "editError": "Failed to update the company.",
+      "peopleLabel": "People",
+      "noPeople": "No people yet."
     },
     "mcp": {
       "heading": "Kiword Listen MCP",

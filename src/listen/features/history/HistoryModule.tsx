@@ -23,15 +23,24 @@ import {
   Bookmark,
   Check,
   CheckCircle2,
+  ChevronFirst,
+  ChevronLast,
+  ChevronLeft,
+  ChevronRight,
   Circle,
   Download,
+  Eye,
+  EyeOff,
   FileCode,
   FileText,
+  Folder,
+  FolderInput,
   GraduationCap,
   Loader2,
   Mail,
   Mic,
   Pencil,
+  Plus,
   Search,
   Trash2,
   UserPlus,
@@ -39,11 +48,13 @@ import {
   X,
 } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { commands } from "@/bindings";
+import { commands, events } from "@/bindings";
 import type {
   MeetingDetail,
   MeetingSpeaker,
   MeetingSummary,
+  SessionState,
+  Space,
   StoredSegment,
 } from "@/bindings";
 import { Modal } from "@listen/ui/components/Modal";
@@ -69,6 +80,12 @@ import {
   localDayKey,
 } from "@listen/features/history/HistoryCalendar";
 import { formatTimestamp } from "@listen/ui/utils/formatTimestamp";
+
+/** The collection the session list is narrowed to: `null` is Home (all
+ *  meetings), `"my-notes"` is the built-in folder-less collection and a number
+ *  is a Space's id. Shared with the shell so one selection drives both the
+ *  sidebar highlight and the list filter. */
+export type SpaceFilter = number | "my-notes" | null;
 
 // The mode strings stored in the DB ("meeting"/"lecture"/"dictation") reuse
 // the status overlay's labels instead of a second set of keys.
@@ -556,6 +573,69 @@ function ExportMenu({
   );
 }
 
+// One meeting's "move to Space" actions behind a single trigger: the built-in
+// "My Notes" (the NULL folder) plus every Space the meeting is not already in.
+// A meeting lives in at most one Space (spec: A meeting belongs to at most one
+// Space), so a move replaces its current location.
+function MoveSpaceMenu({
+  spaces,
+  currentFolderId,
+  onMove,
+}: {
+  spaces: Space[];
+  currentFolderId: number | null;
+  onMove: (spaceId: number | null) => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  // With no Space to move to there is nothing to offer.
+  if (spaces.length === 0) return null;
+  return (
+    <div className="relative shrink-0">
+      <KiwordButton
+        variant="ghost"
+        size="icon"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-label={t("listen.spaces.move")}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className="shrink-0"
+      >
+        <FolderInput className="h-4 w-4" aria-hidden="true" />
+      </KiwordButton>
+      <KiwordDropdownMenu
+        isOpen={open}
+        onClose={() => setOpen(false)}
+        align="bottom-end"
+        groups={[
+          {
+            items: [
+              ...(currentFolderId !== null
+                ? [
+                    {
+                      id: "my-notes",
+                      icon: Folder,
+                      label: t("listen.spaces.myNotes"),
+                      onClick: () => onMove(null),
+                    },
+                  ]
+                : []),
+              ...spaces
+                .filter((space) => space.id !== currentFolderId)
+                .map((space) => ({
+                  id: `space-${space.id}`,
+                  icon: Folder,
+                  label: space.name,
+                  onClick: () => onMove(space.id),
+                })),
+            ],
+          },
+        ]}
+      />
+    </div>
+  );
+}
+
 // One section per local day, newest day first, keeping the order sessions
 // arrive in inside a day. The same `localDayKey` the calendar marks with, so a
 // heading and a calendar cell always mean the same day.
@@ -597,30 +677,120 @@ function ModeIcon({ mode }: { mode: string }) {
   );
 }
 
+// One session row. A live still-recording session has no duration or segment
+// count yet and no export/delete actions; everything else is shared, so the
+// pinned live row and the historical rows cannot drift apart.
+function MeetingRow({
+  meeting: m,
+  live,
+  exportingId,
+  spaces,
+  onOpen,
+  onExport,
+  onCopyEmail,
+  onMove,
+  onDelete,
+}: {
+  meeting: MeetingSummary;
+  live: boolean;
+  exportingId: number | null;
+  spaces: Space[];
+  onOpen: () => void;
+  onExport?: (format: ExportFormat) => void;
+  onCopyEmail?: () => void;
+  onMove?: (spaceId: number | null) => void;
+  onDelete?: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="group flex items-center gap-1 rounded-kw-lg px-2 py-1.5 transition-colors hover:bg-kw-bg-hover focus-within:bg-kw-bg-hover">
+      <KiwordButton
+        variant="ghost"
+        onClick={onOpen}
+        className="h-auto min-w-0 flex-1 items-center justify-start gap-3 rounded-kw-lg px-1 py-1 text-left hover:bg-transparent"
+      >
+        <ModeIcon mode={m.mode} />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="truncate text-sm font-medium text-kw-text-primary">
+            {m.title}
+          </span>
+          <span className="text-xs text-kw-text-secondary">
+            {t(modeLabelKey(m.mode))}
+            {" · "}
+            {live
+              ? t("listen.history.inProgress")
+              : `${formatDuration(m.started_at, m.ended_at)} · ${t(
+                  "listen.history.segmentsCount",
+                  { count: m.segment_count },
+                )}`}
+          </span>
+        </span>
+        <span className="shrink-0 text-xs tabular-nums text-kw-text-secondary">
+          {formatTime(m.started_at)}
+        </span>
+      </KiwordButton>
+      {!live && (
+        // Kept in the tab order while hidden, so a keyboard user reveals them
+        // by focusing rather than hovering.
+        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+          <MoveSpaceMenu
+            spaces={spaces}
+            currentFolderId={m.folder_id}
+            onMove={(spaceId) => onMove?.(spaceId)}
+          />
+          <ExportMenu
+            busy={exportingId === m.id}
+            onExportMarkdown={() => onExport?.("markdown")}
+            onExportHtml={() => onExport?.("html")}
+            onCopyEmail={() => onCopyEmail?.()}
+          />
+          <KiwordButton
+            variant="ghost"
+            size="icon"
+            onClick={() => onDelete?.()}
+            aria-label={t("listen.history.delete")}
+            className="shrink-0"
+          >
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+          </KiwordButton>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function MeetingList({
+  liveMeetings,
   meetings,
+  spaces,
   hasQuery,
   hasSelectedDay,
   exportingId,
   onSelectDay,
   onOpen,
+  onOpenLive,
   onExport,
   onCopyEmail,
+  onMove,
   onDelete,
 }: {
+  liveMeetings: MeetingSummary[];
   meetings: MeetingSummary[] | null;
+  spaces: Space[];
   hasQuery: boolean;
   hasSelectedDay: boolean;
   exportingId: number | null;
   onSelectDay: (day: string) => void;
   onOpen: (meetingId: number) => void;
+  onOpenLive: (meetingId: number) => void;
   onExport: (meeting: MeetingSummary, format: ExportFormat) => void;
   onCopyEmail: (meeting: MeetingSummary) => void;
+  onMove: (meeting: MeetingSummary, spaceId: number | null) => void;
   onDelete: (meeting: MeetingSummary) => void;
 }) {
   const { t, i18n } = useTranslation();
   if (meetings === null) return null;
-  if (meetings.length === 0) {
+  if (liveMeetings.length === 0 && meetings.length === 0) {
     // A query (alone or combined with a date) reports "no matches"; a date
     // with no query and no meetings that day reports the day-specific state;
     // with neither, History simply has no sessions yet.
@@ -638,6 +808,34 @@ function MeetingList({
   const locale = i18n.language || undefined;
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-3">
+      {/* A live session is pinned above every group, regardless of the day or
+          query filter, so an in-progress dictation can always be reopened
+          from the front of the list. */}
+      {liveMeetings.length > 0 && (
+        <KiwordCard className="border-kw-error/30 p-2">
+          <div className="flex items-center gap-2 px-2 py-1">
+            <span
+              aria-hidden="true"
+              className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-kw-error"
+            />
+            <span className="text-xs font-medium text-kw-text-secondary">
+              {t("listen.history.inProgress")}
+            </span>
+          </div>
+          <div className="mt-1 flex flex-col">
+            {liveMeetings.map((m) => (
+              <MeetingRow
+                key={m.id}
+                meeting={m}
+                live
+                exportingId={exportingId}
+                spaces={spaces}
+                onOpen={() => onOpenLive(m.id)}
+              />
+            ))}
+          </div>
+        </KiwordCard>
+      )}
       {groupByLocalDay(meetings).map(([day, dayMeetings]) => {
         const heading = dayHeadingLabel(day, locale);
         return (
@@ -654,54 +852,18 @@ function MeetingList({
             </KiwordButton>
             <div className="mt-1 flex flex-col">
               {dayMeetings.map((m) => (
-                <div
+                <MeetingRow
                   key={m.id}
-                  className="group flex items-center gap-1 rounded-kw-lg px-2 py-1.5 transition-colors hover:bg-kw-bg-hover focus-within:bg-kw-bg-hover"
-                >
-                  <KiwordButton
-                    variant="ghost"
-                    onClick={() => onOpen(m.id)}
-                    className="h-auto min-w-0 flex-1 items-center justify-start gap-3 rounded-kw-lg px-1 py-1 text-left hover:bg-transparent"
-                  >
-                    <ModeIcon mode={m.mode} />
-                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="truncate text-sm font-medium text-kw-text-primary">
-                        {m.title}
-                      </span>
-                      <span className="text-xs text-kw-text-secondary">
-                        {t(modeLabelKey(m.mode))}
-                        {" · "}
-                        {formatDuration(m.started_at, m.ended_at)}
-                        {" · "}
-                        {t("listen.history.segmentsCount", {
-                          count: m.segment_count,
-                        })}
-                      </span>
-                    </span>
-                    <span className="shrink-0 text-xs tabular-nums text-kw-text-secondary">
-                      {formatTime(m.started_at)}
-                    </span>
-                  </KiwordButton>
-                  {/* Kept in the tab order while hidden, so a keyboard user
-                      reveals them by focusing rather than hovering. */}
-                  <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                    <ExportMenu
-                      busy={exportingId === m.id}
-                      onExportMarkdown={() => onExport(m, "markdown")}
-                      onExportHtml={() => onExport(m, "html")}
-                      onCopyEmail={() => onCopyEmail(m)}
-                    />
-                    <KiwordButton
-                      variant="ghost"
-                      size="icon"
-                      onClick={() => onDelete(m)}
-                      aria-label={t("listen.history.delete")}
-                      className="shrink-0"
-                    >
-                      <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    </KiwordButton>
-                  </div>
-                </div>
+                  meeting={m}
+                  live={false}
+                  exportingId={exportingId}
+                  spaces={spaces}
+                  onOpen={() => onOpen(m.id)}
+                  onExport={(format) => onExport(m, format)}
+                  onCopyEmail={() => onCopyEmail(m)}
+                  onMove={(spaceId) => onMove(m, spaceId)}
+                  onDelete={() => onDelete(m)}
+                />
               ))}
             </div>
           </KiwordCard>
@@ -759,6 +921,11 @@ function DetailSegments({
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
+  // Speaker currently being checked by ear: while set, only that cluster's
+  // lines stay in focus and a stepper walks through them sentence by sentence.
+  const [reviewSpeaker, setReviewSpeaker] = useState<MeetingSpeaker | null>(null);
+  const [reviewIndex, setReviewIndex] = useState(0);
+  const [reviewOnly, setReviewOnly] = useState(false);
 
   const audioSrc = detail.audio
     ? convertFileSrc(detail.audio.path, "asset")
@@ -792,9 +959,32 @@ function DetailSegments({
   const allSelected =
     assignableIds.length > 0 && selected.size === assignableIds.length;
 
-  const visibleSegments = highlightsOnly
-    ? detail.segments.filter((seg) => seg.highlighted)
-    : detail.segments;
+  // The lines under review, in transcript order: what the stepper walks.
+  const reviewSegments = useMemo(
+    () =>
+      reviewSpeaker === null
+        ? []
+        : detail.segments.filter(
+            (seg) => seg.cluster_key === reviewSpeaker.cluster_key,
+          ),
+    [detail.segments, reviewSpeaker],
+  );
+  // The sentence the stepper sits on. Highlighted directly (not via the
+  // playhead) so it stays lit while paused, which is when a name is checked.
+  const reviewedSegId =
+    reviewSpeaker === null ? null : (reviewSegments[reviewIndex]?.id ?? null);
+
+  const visibleSegments = useMemo(() => {
+    let list = highlightsOnly
+      ? detail.segments.filter((seg) => seg.highlighted)
+      : detail.segments;
+    // "Only this speaker" narrows the list; otherwise the other lines stay
+    // but are dimmed, so the review keeps the conversation around it.
+    if (reviewSpeaker !== null && reviewOnly) {
+      list = list.filter((seg) => seg.cluster_key === reviewSpeaker.cluster_key);
+    }
+    return list;
+  }, [detail.segments, highlightsOnly, reviewSpeaker, reviewOnly]);
 
   // The line the playhead sits inside. Compared in seconds on the player's own
   // timeline (offset from the meeting start) so a click on line N — which
@@ -851,6 +1041,93 @@ function DetailSegments({
     player.play();
   };
 
+  // --- Speaker review (check a name by ear) ----------------------------
+  // Walk only the reviewed speaker's lines: first/prev/next/last seek to the
+  // sentence and play it, so the voice can be matched against the name.
+  const goToReviewIndex = (index: number) => {
+    if (reviewSegments.length === 0) return;
+    const clamped = Math.max(0, Math.min(index, reviewSegments.length - 1));
+    setReviewIndex(clamped);
+    setFollowPlayhead(true);
+    seekTo(reviewSegments[clamped].start_ms);
+    // Scroll here too, so the stepper still moves the list with no recording.
+    scrollLineIntoView(reviewSegments[clamped].id);
+  };
+
+  const startReview = (speaker: MeetingSpeaker) => {
+    const lines = detail.segments.filter(
+      (seg) => seg.cluster_key === speaker.cluster_key,
+    );
+    setReviewSpeaker(speaker);
+    setReviewOnly(false);
+    setFollowPlayhead(true);
+    if (lines.length > 0) {
+      setReviewIndex(0);
+      seekTo(lines[0].start_ms);
+      scrollLineIntoView(lines[0].id);
+    }
+  };
+
+  const exitReview = () => {
+    setReviewSpeaker(null);
+    setReviewOnly(false);
+    playerRef.current?.pause();
+  };
+
+  // Arrow keys step through the reviewed lines and Esc leaves the mode. The
+  // handler is kept in a ref so the listener binds once per review session yet
+  // always sees the latest index/state; it stands down while a dialog is open
+  // or the user is typing in a field.
+  const handleReviewKey = (event: KeyboardEvent) => {
+    if (reviewSpeaker === null) return;
+    if (renameTarget !== null || assignIds !== null || deleteOpen) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.isContentEditable ||
+        target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT")
+    ) {
+      return;
+    }
+    switch (event.key) {
+      case "ArrowLeft":
+      case "ArrowUp":
+        event.preventDefault();
+        goToReviewIndex(reviewIndex - 1);
+        break;
+      case "ArrowRight":
+      case "ArrowDown":
+        event.preventDefault();
+        goToReviewIndex(reviewIndex + 1);
+        break;
+      case "Home":
+        event.preventDefault();
+        goToReviewIndex(0);
+        break;
+      case "End":
+        event.preventDefault();
+        goToReviewIndex(reviewSegments.length - 1);
+        break;
+      case "Escape":
+        event.preventDefault();
+        exitReview();
+        break;
+      default:
+        break;
+    }
+  };
+  const reviewKeyRef = useRef(handleReviewKey);
+  reviewKeyRef.current = handleReviewKey;
+
+  useEffect(() => {
+    if (reviewSpeaker === null) return;
+    const onKeyDown = (event: KeyboardEvent) => reviewKeyRef.current(event);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [reviewSpeaker]);
+
   const toggleHighlight = async (seg: StoredSegment) => {
     const res = await commands.setListenSegmentHighlight(
       seg.id,
@@ -882,7 +1159,12 @@ function DetailSegments({
           selection never means scrolling back up to the Speakers card. Only
           the lines below this block scroll. */}
       <div className="shrink-0 pb-3">
-        <MeetingSpeakers meetingId={detail.id} speakers={speakers} />
+        <MeetingSpeakers
+          meetingId={detail.id}
+          speakers={speakers}
+          onReview={startReview}
+          reviewingKey={reviewSpeaker?.cluster_key ?? null}
+        />
         {audioSrc && (
           <div className="mx-auto mt-3 flex max-w-3xl items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
             <ListenAudioPlayer
@@ -901,6 +1183,88 @@ function DetailSegments({
               aria-label={t("listen.history.deleteRecording")}
             >
               <Trash2 className="h-4 w-4" aria-hidden="true" />
+            </KiwordButton>
+          </div>
+        )}
+        {reviewSpeaker !== null && (
+          <div className="mx-auto mt-3 flex max-w-3xl flex-wrap items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
+            <span className="min-w-0 flex-1 truncate text-xs text-kw-text-secondary">
+              {t("listen.history.speakers.reviewing", {
+                name:
+                  byCluster.get(reviewSpeaker.cluster_key)?.display_name ??
+                  reviewSpeaker.display_name,
+              })}
+            </span>
+            <KiwordButton
+              variant="ghost"
+              size="icon"
+              aria-label={t("listen.history.speakers.reviewFirst")}
+              disabled={reviewIndex <= 0}
+              onClick={() => goToReviewIndex(0)}
+            >
+              <ChevronFirst className="h-4 w-4" aria-hidden="true" />
+            </KiwordButton>
+            <KiwordButton
+              variant="ghost"
+              size="icon"
+              aria-label={t("listen.history.speakers.reviewPrev")}
+              disabled={reviewIndex <= 0}
+              onClick={() => goToReviewIndex(reviewIndex - 1)}
+            >
+              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+            </KiwordButton>
+            <span className="shrink-0 tabular-nums text-xs text-kw-text-secondary">
+              {t("listen.history.speakers.reviewPosition", {
+                index: reviewSegments.length === 0 ? 0 : reviewIndex + 1,
+                total: reviewSegments.length,
+              })}
+            </span>
+            <KiwordButton
+              variant="ghost"
+              size="icon"
+              aria-label={t("listen.history.speakers.reviewNext")}
+              disabled={reviewIndex >= reviewSegments.length - 1}
+              onClick={() => goToReviewIndex(reviewIndex + 1)}
+            >
+              <ChevronRight className="h-4 w-4" aria-hidden="true" />
+            </KiwordButton>
+            <KiwordButton
+              variant="ghost"
+              size="icon"
+              aria-label={t("listen.history.speakers.reviewLast")}
+              disabled={reviewIndex >= reviewSegments.length - 1}
+              onClick={() => goToReviewIndex(reviewSegments.length - 1)}
+            >
+              <ChevronLast className="h-4 w-4" aria-hidden="true" />
+            </KiwordButton>
+            <KiwordButton
+              variant={reviewOnly ? "default" : "outline"}
+              size="sm"
+              aria-pressed={reviewOnly}
+              onClick={() => setReviewOnly((prev) => !prev)}
+            >
+              {reviewOnly ? (
+                <EyeOff className="mr-1 h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Eye className="mr-1 h-4 w-4" aria-hidden="true" />
+              )}
+              {t("listen.history.speakers.reviewOnly")}
+            </KiwordButton>
+            <KiwordButton
+              variant="ghost"
+              size="icon"
+              aria-label={t("listen.history.speakers.rename")}
+              onClick={() => setRenameTarget(reviewSpeaker)}
+            >
+              <Pencil className="h-4 w-4" aria-hidden="true" />
+            </KiwordButton>
+            <KiwordButton
+              variant="ghost"
+              size="icon"
+              aria-label={t("listen.history.speakers.reviewExit")}
+              onClick={exitReview}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
             </KiwordButton>
           </div>
         )}
@@ -1031,8 +1395,15 @@ function DetailSegments({
                     seg.highlighted && "border-kw-warning/60 bg-kw-warning/10",
                     picking && "cursor-pointer",
                     picking && isSelected && "ring-2 ring-kw-primary-500",
-                    !picking && activeId === seg.id && "ring-2 ring-kw-primary-500",
+                    !picking &&
+                      (activeId === seg.id || reviewedSegId === seg.id) &&
+                      "ring-2 ring-kw-primary-500",
                     selecting && !canAssign && "opacity-50",
+                    // Outside the reviewed speaker: dim so the focus stays on
+                    // the lines being checked (hidden entirely when "only").
+                    reviewSpeaker !== null &&
+                      seg.cluster_key !== reviewSpeaker.cluster_key &&
+                      "opacity-40",
                   )}
                 >
                   <div className="flex flex-wrap items-center gap-2 text-xs text-kw-text-secondary">
@@ -1258,6 +1629,10 @@ export function HistoryModule({
   onMeetingOpened,
   onOpenSkills,
   onImmersiveChange,
+  onNewDictation,
+  onOpenLiveDictation,
+  spaceFilter = null,
+  spaces = [],
 }: {
   /** A meeting the People page asked to open (D7); consumed once. */
   openMeetingId?: number | null;
@@ -1267,6 +1642,17 @@ export function HistoryModule({
   /** Reports whether a meeting detail is open, so the shell can hide its
    *  navigation for a focused, full-width view. */
   onImmersiveChange?: (immersive: boolean) => void;
+  /** Opens the dictation view (Home's second-level view) to start a new
+   *  session; Home owns the view switch. */
+  onNewDictation?: () => void;
+  /** Opens the dictation view onto the session that is still recording. The
+   *  meeting module rehydrates the live session from the backend, so no id is
+   *  needed here. */
+  onOpenLiveDictation?: () => void;
+  /** The collection the list is narrowed to (`null` = all meetings). */
+  spaceFilter?: SpaceFilter;
+  /** Every Space, so rows can offer "move to Space". */
+  spaces?: Space[];
 }) {
   const { t, i18n } = useTranslation();
   const [meetings, setMeetings] = useState<MeetingSummary[] | null>(null);
@@ -1286,6 +1672,10 @@ export function HistoryModule({
   const [detailTab, setDetailTab] = useState<RecordTabId>("transcript");
   const [deleteTarget, setDeleteTarget] = useState<MeetingSummary | null>(null);
   const [exportingId, setExportingId] = useState<number | null>(null);
+  // The live session state. It is the source of truth for "a dictation is
+  // running now": a row with no end time also covers an abandoned or
+  // interrupted session, which must not be shown as in progress.
+  const [sessionState, setSessionState] = useState<SessionState>("idle");
   // A transient success line (e.g. "Copied to clipboard"). It has no dismiss
   // control, so it clears on a timer; failures keep using `error`, which stays
   // until the next successful action.
@@ -1316,22 +1706,90 @@ export function HistoryModule({
     if (!trimmed) setAllMeetings(res.data);
   }, []);
 
-  // Days that hold at least one session, marked by the calendar. Built from the
-  // unfiltered list so a text query never blanks out the month.
-  const markedDays = useMemo(
-    () => new Set(allMeetings.map((m) => localDayKey(m.started_at))),
+  // Track the live session so "in progress" reflects an actually running
+  // dictation, not any row that happens to lack an end time.
+  useEffect(() => {
+    void commands
+      .getListenSessionState()
+      .then((state) => setSessionState(state.state));
+    const unlisten = events.listenSessionStateEvent.listen((event) =>
+      setSessionState(event.payload.state),
+    );
+    return () => {
+      void unlisten.then((unlistenFn) => unlistenFn());
+    };
+  }, []);
+
+  // A finished meeting is persisted before the session broadcasts `done`, so
+  // reload the list on that transition: this surfaces the new row and clears
+  // the pinned live row without waiting for a manual refresh. Only the `done`
+  // edge refreshes, so an unrelated state or query change never re-fetches.
+  const previousSessionState = useRef(sessionState);
+  useEffect(() => {
+    const previous = previousSessionState.current;
+    previousSessionState.current = sessionState;
+    if (previous !== "done" && sessionState === "done") void refresh(query);
+  }, [sessionState, refresh, query]);
+
+  // Unfinished rows (no end time) are never part of the history: they are
+  // either the live session pinned above or an abandoned leftover. The list,
+  // its calendar marks and its empty state all work off finished sessions only.
+  const finishedMeetings = useMemo(
+    () => allMeetings.filter((m) => m.ended_at !== null),
     [allMeetings],
   );
 
+  // Whether a session belongs to the selected collection. A meeting with no
+  // Space IS "My Notes" (spec: A meeting belongs to at most one Space).
+  const matchesSpace = useCallback(
+    (m: MeetingSummary) =>
+      spaceFilter === null
+        ? true
+        : spaceFilter === "my-notes"
+          ? m.folder_id === null
+          : m.folder_id === spaceFilter,
+    [spaceFilter],
+  );
+
+  // Days that hold at least one session, marked by the calendar. Built from the
+  // unfiltered list so a text query never blanks out the month, but narrowed to
+  // the selected Space so a marked day always has something to show.
+  const markedDays = useMemo(
+    () =>
+      new Set(
+        finishedMeetings
+          .filter(matchesSpace)
+          .map((m) => localDayKey(m.started_at)),
+      ),
+    [finishedMeetings, matchesSpace],
+  );
+
   // What the list shows: the active source (query results while searching,
-  // otherwise the full list) intersected with the selected local day.
+  // otherwise the full list) narrowed to the selected Space, intersected with
+  // the selected local day, minus any session that never finished.
   const visibleMeetings = useMemo(() => {
     if (meetings === null) return null;
-    const base = query.trim().length > 0 ? meetings : allMeetings;
+    const base = (query.trim().length > 0 ? meetings : finishedMeetings).filter(
+      (m) => m.ended_at !== null && matchesSpace(m),
+    );
     return selectedDay === null
       ? base
       : base.filter((m) => localDayKey(m.started_at) === selectedDay);
-  }, [meetings, allMeetings, query, selectedDay]);
+  }, [meetings, finishedMeetings, query, selectedDay, matchesSpace]);
+
+  // The single session that is recording right now, pinned above every day
+  // group and search filter so it can always be reopened. Only `recording` and
+  // `paused` count as live: `idle`/`done` have no session, and a slot stuck in
+  // `finalizing` (a failed persist) must not keep pinning a row that is no
+  // longer capturing. A session always writes a new row when it starts, so the
+  // newest unfinished row is the live one; every older unfinished row is an
+  // abandoned leftover and stays hidden.
+  const liveMeetings = useMemo(() => {
+    if (sessionState !== "recording" && sessionState !== "paused") return [];
+    const unfinished = allMeetings.filter((m) => m.ended_at === null);
+    if (unfinished.length === 0) return [];
+    return [unfinished.reduce((newest, m) => (m.id > newest.id ? m : newest))];
+  }, [allMeetings, sessionState]);
 
   // The selected day rendered in the user's language, shown beside the search
   // input as the active date filter.
@@ -1401,6 +1859,22 @@ export function HistoryModule({
     }
     if (detail?.id === deleteTarget.id) setDetail(null);
     setAllMeetings((prev) => prev.filter((m) => m.id !== deleteTarget.id));
+    void refresh(query);
+  };
+
+  // Move a meeting into a Space (`Some`) or back to "My Notes" (`None`). The
+  // list is refetched so the row lands in its new collection (spec: A meeting
+  // can be moved between Spaces).
+  const moveMeeting = async (
+    meeting: MeetingSummary,
+    spaceId: number | null,
+  ) => {
+    const res = await commands.setListenMeetingSpace(meeting.id, spaceId);
+    if (res.status === "error") {
+      setError(res.error);
+      return;
+    }
+    setError(null);
     void refresh(query);
   };
 
@@ -1659,7 +2133,7 @@ export function HistoryModule({
         ) : (
           <>
             <h2 className="font-kw-display text-lg font-semibold text-kw-text-primary">
-              {t("listen.app.nav.history")}
+              {t("listen.app.nav.home")}
             </h2>
             <div className="ml-auto flex items-center gap-2">
               <div className="relative w-72">
@@ -1692,6 +2166,15 @@ export function HistoryModule({
                 selectedDay={selectedDay}
                 onSelectDay={setSelectedDay}
               />
+              {onNewDictation && (
+                <KiwordButton
+                  onClick={onNewDictation}
+                  className="shrink-0 gap-2"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  {t("listen.history.newDictation")}
+                </KiwordButton>
+              )}
             </div>
           </>
         )}
@@ -1731,14 +2214,18 @@ export function HistoryModule({
           />
         ) : (
           <MeetingList
+            liveMeetings={liveMeetings}
             meetings={visibleMeetings}
+            spaces={spaces}
             hasQuery={query.trim().length > 0}
             hasSelectedDay={selectedDay !== null}
             exportingId={exportingId}
             onSelectDay={setSelectedDay}
             onOpen={(id) => void openDetail(id)}
+            onOpenLive={() => onOpenLiveDictation?.()}
             onExport={(m, format) => void exportMeeting(m.id, m.title, format)}
             onCopyEmail={(m) => void copyMeetingEmail(m.id)}
+            onMove={(m, spaceId) => void moveMeeting(m, spaceId)}
             onDelete={setDeleteTarget}
           />
         )}

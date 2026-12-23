@@ -1,132 +1,96 @@
-// Home page (default landing): currently hosts the custom-vocabulary
-// (dictionary) editor that helps supported models recognise names and
-// domain-specific terms. The editor was moved here from Settings → Advanced
-// so the dictionary is reachable without digging into settings; the underlying
-// `custom_words` setting and the recognition pipeline are unchanged.
+// Home module: the app's landing page. It combines the finished-session list
+// with a dictation entry, per the product decision to fold "Dictation" into
+// Home. The list is the (former) History module; "New dictation" opens the
+// meeting module as a second-level view. A session that is still recording
+// stays pinned at the top of the list, and opening it re-enters that view
+// (the meeting module rehydrates the live session from the backend).
 
-import { useState } from "react";
-import { useTranslation } from "react-i18next";
-import { X } from "lucide-react";
-import { useSettings } from "@/hooks/useSettings";
-import { KiwordButton } from "@listen/ui/components/KiwordButton";
-import { KiwordCard } from "@listen/ui/components/KiwordCard";
+import { useCallback, useEffect, useState } from "react";
+import type { Space } from "@/bindings";
+import { HistoryModule } from "@listen/features/history/HistoryModule";
+import type { SpaceFilter } from "@listen/features/history/HistoryModule";
+import { MeetingModule } from "@listen/features/meeting/MeetingModule";
 
-const MAX_WORD_LENGTH = 50;
+type HomeView = "list" | "dictation";
 
-const FIELD_CLASS =
-  "h-9 min-w-0 flex-1 rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500 disabled:opacity-50";
+export function HomeModule({
+  openMeetingId = null,
+  onMeetingOpened,
+  onOpenSkills,
+  pendingImportPath = null,
+  onImportPathConsumed,
+  onOpenModelSettings,
+  onImmersiveChange,
+  spaceFilter = null,
+  spaces = [],
+}: {
+  /** A meeting the People page asked to open; consumed once by the list. */
+  openMeetingId?: number | null;
+  onMeetingOpened?: () => void;
+  /** Opens the Skills plaza from the list's detail view. */
+  onOpenSkills?: () => void;
+  /** A file dropped onto the app, to import as an offline session. Opening
+   *  the dictation view routes it through the same import path as the picker. */
+  pendingImportPath?: string | null;
+  onImportPathConsumed?: () => void;
+  /** Opens Settings → Models from the dictation view's model-missing block. */
+  onOpenModelSettings?: () => void;
+  onImmersiveChange?: (immersive: boolean) => void;
+  /** The collection the list is narrowed to (`null` = all meetings). */
+  spaceFilter?: SpaceFilter;
+  /** Every Space, so rows can offer "move to Space". */
+  spaces?: Space[];
+}) {
+  // A dropped file opens the dictation view on mount instead of flashing the
+  // list first; the effect below covers a drop while Home is already mounted.
+  const [view, setView] = useState<HomeView>(() =>
+    pendingImportPath !== null ? "dictation" : "list",
+  );
+  // The finished session to reveal in the list after a session completes, so
+  // its transcript opens instead of dropping the user back on the list.
+  const [revealMeetingId, setRevealMeetingId] = useState<number | null>(null);
 
-// Strip characters that are unsafe to feed the model prompt and collapse
-// whitespace; mirrors the upstream CustomWords component.
-const normalizeCustomWord = (word: string) =>
-  word.replace(/[<>"']/g, "").replace(/\s+/g, " ").trim();
+  useEffect(() => {
+    if (pendingImportPath !== null) setView("dictation");
+  }, [pendingImportPath]);
 
-export function HomeModule() {
-  const { t } = useTranslation();
-  const { getSetting, updateSetting, isUpdating } = useSettings();
-  const [newWord, setNewWord] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const closeDictation = useCallback(() => setView("list"), []);
 
-  const customWords = getSetting("custom_words") ?? [];
-  const normalizedWord = normalizeCustomWord(newWord);
-  const saving = isUpdating("custom_words");
-
-  const addWord = () => {
-    if (!normalizedWord || normalizedWord.length > MAX_WORD_LENGTH) return;
-    if (customWords.includes(normalizedWord)) {
-      setError(
-        t("settings.advanced.customWords.duplicate", { word: normalizedWord }),
-      );
-      return;
-    }
-    setError(null);
-    setNewWord("");
-    void updateSetting("custom_words", [...customWords, normalizedWord]);
-  };
-
-  const removeWord = (word: string) => {
-    setError(null);
-    void updateSetting(
-      "custom_words",
-      customWords.filter((existing) => existing !== word),
+  if (view === "dictation") {
+    return (
+      <MeetingModule
+        onBack={closeDictation}
+        onSessionComplete={(meetingId) => {
+          if (meetingId !== null) setRevealMeetingId(meetingId);
+          setView("list");
+        }}
+        onOpenModelSettings={onOpenModelSettings}
+        pendingImportPath={pendingImportPath}
+        onImportPathConsumed={onImportPathConsumed}
+        onImmersiveChange={onImmersiveChange}
+        // A session started while a Space is open is filed into it (task 4.3);
+        // "My Notes" and the all-meetings Home view file it unfiled.
+        initialFolderId={typeof spaceFilter === "number" ? spaceFilter : null}
+      />
     );
-  };
+  }
 
   return (
-    <div className="flex h-full flex-col">
-      <header className="flex shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card px-6 py-4">
-        <h2 className="font-kw-display text-lg font-semibold text-kw-text-primary">
-          {t("listen.app.nav.home")}
-        </h2>
-      </header>
-
-      <div className="flex-1 overflow-y-auto p-6">
-        <div className="mx-auto flex max-w-3xl flex-col gap-4">
-          <KiwordCard className="p-4">
-            <h3 className="text-sm font-medium text-kw-text-primary">
-              {t("settings.advanced.customWords.title")}
-            </h3>
-            <p className="mt-1 text-xs text-kw-text-secondary">
-              {t("settings.advanced.customWords.description")}
-            </p>
-            <div className="mt-3 flex items-center gap-2">
-              <input
-                type="text"
-                value={newWord}
-                onChange={(e) => setNewWord(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addWord();
-                  }
-                }}
-                placeholder={t("settings.advanced.customWords.placeholder")}
-                aria-label={t("settings.advanced.customWords.placeholder")}
-                disabled={saving}
-                className={FIELD_CLASS}
-              />
-              <KiwordButton
-                onClick={addWord}
-                disabled={
-                  !normalizedWord ||
-                  normalizedWord.length > MAX_WORD_LENGTH ||
-                  saving
-                }
-              >
-                {t("settings.advanced.customWords.add")}
-              </KiwordButton>
-            </div>
-            {error && (
-              <p role="alert" className="mt-2 text-xs text-kw-error">
-                {error}
-              </p>
-            )}
-            {customWords.length > 0 && (
-              <div className="mt-3 flex flex-wrap gap-1">
-                {customWords.map((word) => (
-                  <span
-                    key={word}
-                    className="flex items-center gap-1 rounded-kw-full bg-kw-bg-page px-2 py-0.5 text-xs text-kw-text-primary"
-                  >
-                    {word}
-                    <button
-                      type="button"
-                      onClick={() => removeWord(word)}
-                      disabled={saving}
-                      aria-label={t("settings.advanced.customWords.remove", {
-                        word,
-                      })}
-                      className="rounded-kw-full text-kw-text-secondary hover:text-kw-error disabled:opacity-50"
-                    >
-                      <X className="h-3 w-3" aria-hidden="true" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </KiwordCard>
-        </div>
-      </div>
-    </div>
+    <HistoryModule
+      openMeetingId={revealMeetingId ?? openMeetingId}
+      onMeetingOpened={() => {
+        setRevealMeetingId(null);
+        onMeetingOpened?.();
+      }}
+      onOpenSkills={onOpenSkills}
+      onImmersiveChange={onImmersiveChange}
+      onNewDictation={() => {
+        setRevealMeetingId(null);
+        setView("dictation");
+      }}
+      onOpenLiveDictation={() => setView("dictation")}
+      spaceFilter={spaceFilter}
+      spaces={spaces}
+    />
   );
 }
