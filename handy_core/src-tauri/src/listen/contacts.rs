@@ -63,7 +63,8 @@ impl ContactProvider for LocalContactProvider {
     }
 
     fn create(&self, name: &str) -> anyhow::Result<i64> {
-        self.storage.ensure_speaker(name)
+        // Explicit creation: the directory may hold two people with one name.
+        self.storage.create_speaker(name)
     }
 
     fn rename(&self, id: i64, name: &str) -> anyhow::Result<()> {

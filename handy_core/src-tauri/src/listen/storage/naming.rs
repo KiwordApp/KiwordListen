@@ -52,25 +52,75 @@ pub(crate) fn person_by_identifier(conn: &Connection, kind: &str, value: &str) -
         .optional()?)
 }
 
-/// The existing person called `name`: by name first, then by a `name` identifier
-/// (an earlier spelling that still keeps resolving to them).
-pub(crate) fn person_by_name_or_alias(conn: &Connection, name: &str) -> Result<Option<i64>> {
-    let by_name = conn
-        .query_row("SELECT id FROM people WHERE name = ?1", [name], |row| row.get(0))
-        .optional()?;
-    if by_name.is_some() {
-        return Ok(by_name);
-    }
-    person_by_identifier(conn, "name", name)
+/// What a display name resolves to (design: person IDs are canonical, names are
+/// searchable labels). Several distinct people can share one name, so a lookup
+/// is zero/one/many, never "the first match".
+pub(crate) enum NameMatch {
+    /// Nobody holds the name (or its spelling as a name identifier).
+    None,
+    /// Exactly one person does.
+    One(i64),
+    /// Several distinct people do; the caller must ask the user which one.
+    Many(Vec<i64>),
 }
 
-/// The person called `name`, created when nobody is.
-pub(crate) fn person_for_name(conn: &Connection, name: &str) -> Result<i64> {
-    if let Some(id) = person_by_name_or_alias(conn, name)? {
-        return Ok(id);
+impl NameMatch {
+    /// The one matching person, or `None` when nobody or several match.
+    pub(crate) fn one(&self) -> Option<i64> {
+        match self {
+            Self::One(id) => Some(*id),
+            _ => None,
+        }
     }
+}
+
+/// Resolve a display name to the person(s) that hold it, collecting distinct
+/// ids from current display names and `name` identifiers. Case-insensitive, to
+/// match the identifier collation, so a spelling difference never hides an
+/// ambiguity. The reserved unknown-speaker system row is excluded: a real
+/// person may share its display label, but the system row is never a match for
+/// an ordinary name lookup (design: identity is independent of name).
+pub(crate) fn resolve_name(conn: &Connection, name: &str) -> Result<NameMatch> {
+    let mut ids: Vec<i64> = conn
+        .prepare("SELECT id FROM people WHERE name = ?1 COLLATE NOCASE AND is_system = 0")?
+        .query_map([name], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut stmt = conn.prepare(
+        "SELECT person_id FROM person_identifiers WHERE kind = 'name' AND value = ?1",
+    )?;
+    for id in stmt.query_map([name], |row| row.get(0))? {
+        ids.push(id?);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(match ids.len() {
+        0 => NameMatch::None,
+        1 => NameMatch::One(ids[0]),
+        _ => NameMatch::Many(ids),
+    })
+}
+
+/// Create a new person row with this display name (the explicit creation path).
+/// Creation never checks for an existing name: two people may share one.
+pub(crate) fn create_person(conn: &Connection, name: &str) -> Result<i64> {
     conn.execute("INSERT INTO people (name) VALUES (?1)", [name])?;
     Ok(conn.last_insert_rowid())
+}
+
+/// The person called `name`, created when nobody holds it. An ambiguous name is
+/// an error: the caller must ask the user which person, rather than guess.
+pub(crate) fn person_for_name(conn: &Connection, name: &str) -> Result<i64> {
+    match resolve_name(conn, name)? {
+        NameMatch::One(id) => Ok(id),
+        NameMatch::None => create_person(conn, name),
+        NameMatch::Many(ids) => {
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            anyhow::bail!(
+                "the name {name:?} matches several people (#{}); choose one by id",
+                ids.join(", #")
+            )
+        }
+    }
 }
 
 /// Remember `name` as another name of `person`. A name that is already somebody's real
@@ -155,17 +205,22 @@ fn person_is_shared(conn: &Connection, person: i64) -> Result<bool> {
 }
 
 /// Drop the mic spans whose name resolves to a shared account, so `decide` never treats
-/// one as a cluster's unambiguous name. Resolution goes through aliases too.
+/// one as a cluster's unambiguous name. An ambiguous name is dropped too: it can never
+/// name a cluster on its own (design), and the spans are keyed by name, so they could
+/// belong to either person. Resolution goes through aliases too.
 fn drop_shared_mics(conn: &Connection, mics: &mut MicSpans) -> Result<()> {
-    let mut shared = Vec::new();
+    let mut drop = Vec::new();
     for name in mics.keys() {
-        if let Some(person) = person_by_name_or_alias(conn, name)? {
-            if person_is_shared(conn, person)? {
-                shared.push(name.clone());
-            }
+        let unusable = match resolve_name(conn, name)? {
+            NameMatch::One(person) => person_is_shared(conn, person)?,
+            NameMatch::Many(_) => true,
+            NameMatch::None => false,
+        };
+        if unusable {
+            drop.push(name.clone());
         }
     }
-    for name in shared {
+    for name in drop {
         mics.remove(&name);
     }
     Ok(())
@@ -173,8 +228,10 @@ fn drop_shared_mics(conn: &Connection, mics: &mut MicSpans) -> Result<()> {
 
 /// Record a meeting's roster into `meeting_participants` (D5): each name resolves to a
 /// person, created when nobody holds it yet, so silently present attendees become real
-/// people too. `spoke` is set for the people a cluster is bound to. Only new or changed
-/// rows are written, so an unchanged roster writes nothing (risk: write amplification).
+/// people too. An ambiguous name is left unresolved: it attaches to no person and
+/// creates no third one (design). `spoke` is set for the people a cluster is bound to.
+/// Only new or changed rows are written, so an unchanged roster writes nothing (risk:
+/// write amplification).
 fn write_participants(conn: &Connection, meeting: i64, roster: &[RosterRow]) -> Result<()> {
     if roster.is_empty() {
         return Ok(());
@@ -190,7 +247,11 @@ fn write_participants(conn: &Connection, meeting: i64, roster: &[RosterRow]) -> 
         rows
     };
     for row in roster {
-        let person = person_for_name(conn, &row.name)?;
+        let person = match resolve_name(conn, &row.name)? {
+            NameMatch::One(person) => person,
+            NameMatch::Many(_) => continue,
+            NameMatch::None => create_person(conn, &row.name)?,
+        };
         // A participant who already has an email links their company too (D5).
         super::ensure_companies_for_person(conn, person)?;
         let spoke = spoke_people.contains(&person);
@@ -297,37 +358,35 @@ fn apply_auto_names(conn: &Connection, meeting: i64) -> Result<bool> {
             Some(_) => continue,
         };
         let target = match picks.get(&key) {
-            Some(pick) => {
-                let existing = person_by_name_or_alias(conn, &pick.name)?;
-                // A shared account is never bound to a cluster, even if it slipped through.
-                let shared = match existing {
-                    Some(person) => person_is_shared(conn, person)?,
-                    None => false,
-                };
-                if shared {
-                    None
-                } else {
-                    // One person is one cluster per meeting; a second claim is for the user to merge.
-                    let taken: bool = match existing {
-                        Some(person) => conn.query_row(
+            Some(pick) => match resolve_name(conn, &pick.name)? {
+                // Several people share the name: the cluster stays unbound for the
+                // user to resolve, and no third person is created (design).
+                NameMatch::Many(_) => None,
+                NameMatch::None => {
+                    // Nobody holds the name: create the person and bind the cluster.
+                    let person = create_person(conn, &pick.name)?;
+                    Some((person, pick.coverage))
+                }
+                NameMatch::One(person) => {
+                    // A shared account is never bound to a cluster, even if it slipped through.
+                    if person_is_shared(conn, person)? {
+                        None
+                    } else {
+                        // One person is one cluster per meeting; a second claim is for the user to merge.
+                        let taken: bool = conn.query_row(
                             "SELECT EXISTS(SELECT 1 FROM meeting_speakers WHERE meeting_id = ?1
                              AND speaker_id = ?2 AND cluster_key <> ?3 AND merged_into IS NULL)",
                             params![meeting, person, key],
                             |row| row.get(0),
-                        )?,
-                        None => false,
-                    };
-                    if taken {
-                        None
-                    } else {
-                        let person = match existing {
-                            Some(person) => person,
-                            None => person_for_name(conn, &pick.name)?,
-                        };
-                        Some((person, pick.coverage))
+                        )?;
+                        if taken {
+                            None
+                        } else {
+                            Some((person, pick.coverage))
+                        }
                     }
                 }
-            }
+            },
             None => None,
         };
         match target {
@@ -402,7 +461,10 @@ impl StorageManager {
             .into_iter()
             .filter(|candidate| !candidate.excluded && candidate.coverage > 0.0)
             .map(|candidate| {
-                let speaker_id = person_by_name_or_alias(&conn, &candidate.name)?;
+                // Only a uniquely matching name offers a person to pick here; an
+                // ambiguous one leaves the slot empty so the user resolves it by id
+                // (the ID list is surfaced by the speaker-assignment UI).
+                let speaker_id = resolve_name(&conn, &candidate.name)?.one();
                 // A shared account is still listed, marked so the user can pick it by hand.
                 let shared = match speaker_id {
                     Some(person) => person_is_shared(&conn, person)?,
@@ -626,7 +688,7 @@ mod tests {
     fn a_name_a_person_gave_is_never_overwritten() {
         let f = fixture();
         f.talks("s0", 1, 0);
-        f.mgr.rename_meeting_speaker(f.meeting, "s0", "Bob", None).unwrap();
+        f.mgr.rename_meeting_speaker(f.meeting, "s0", "Bob", None, None).unwrap();
         assert!(!f.run(&[open("Alice", 0, 60)]));
         assert_eq!(f.speaker("s0").display_name, "Bob");
         assert_eq!(f.speaker("s0").name_source.as_deref(), Some("manual"));
@@ -685,7 +747,7 @@ mod tests {
         f.run(&[open("Alice", 0, 20)]);
         assert_eq!(f.speaker("s0").display_name, "Alice");
         assert_eq!(f.speaker("s1").display_name, "Speaker 2");
-        f.mgr.rename_meeting_speaker(f.meeting, "s1", "Bob", None).unwrap();
+        f.mgr.rename_meeting_speaker(f.meeting, "s1", "Bob", None, None).unwrap();
         f.mgr.merge_meeting_speakers(f.meeting, "s1", "s0").unwrap();
         let merged = f.speaker("s0");
         assert_eq!((merged.display_name.as_str(), merged.name_source.as_deref()), ("Bob", Some("manual")));
@@ -696,7 +758,7 @@ mod tests {
     fn a_person_is_not_given_to_a_second_cluster_of_the_same_meeting() {
         let f = fixture();
         f.line("s0", 1, 0, 4);
-        f.mgr.rename_meeting_speaker(f.meeting, "s0", "Alice", None).unwrap();
+        f.mgr.rename_meeting_speaker(f.meeting, "s0", "Alice", None, None).unwrap();
         f.talks("s1", 2, 10);
         assert!(!f.run(&[open("Alice", 0, 60)]));
         assert_eq!(f.speaker("s1").display_name, "Speaker 2");
@@ -774,25 +836,31 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_is_another_persons_alias_asks_for_a_merge() {
+    fn a_rename_may_reuse_a_name_that_is_only_another_persons_alias() {
         let f = fixture();
         let alice = f.mgr.ensure_speaker("Alice").unwrap();
-        f.mgr.rename_speaker(alice, "Ally").unwrap();
+        f.mgr.rename_speaker(alice, "Ally").unwrap(); // "Alice" stays as alice's alias
         let other = f.mgr.ensure_speaker("Someone").unwrap();
-        let error = f.mgr.rename_speaker(other, "Alice").unwrap_err().to_string();
-        assert!(error.contains("merge"), "{error}");
+        f.mgr.rename_speaker(other, "Alice").unwrap();
+        assert_ne!(alice, other);
+        // "Alice" now names two people: one by display name, one by alias.
+        let conn = f.mgr.conn();
+        match resolve_name(&conn, "Alice").unwrap() {
+            NameMatch::Many(ids) => assert!(ids.contains(&alice) && ids.contains(&other), "{ids:?}"),
+            _ => panic!("a name held by two people must be ambiguous"),
+        }
     }
 
     #[test]
     fn choosing_a_candidate_under_another_name_records_it_as_an_alias() {
         let f = fixture();
         f.talks("s0", 1, 0);
-        f.mgr.rename_meeting_speaker(f.meeting, "s0", "Al", Some("Alice Chen")).unwrap();
+        f.mgr.rename_meeting_speaker(f.meeting, "s0", "Al", None, Some("Alice Chen")).unwrap();
         let person = f.speaker("s0").speaker_id.unwrap();
         assert_eq!(f.mgr.ensure_speaker("Alice Chen").unwrap(), person);
         // A roster name that is somebody else's real name is not taken over.
         let bob = f.mgr.ensure_speaker("Bob").unwrap();
-        f.mgr.rename_meeting_speaker(f.meeting, "s0", "Al", Some("Bob")).unwrap();
+        f.mgr.rename_meeting_speaker(f.meeting, "s0", "Al", None, Some("Bob")).unwrap();
         assert_eq!(f.mgr.ensure_speaker("Bob").unwrap(), bob);
     }
 
@@ -848,7 +916,7 @@ mod tests {
 
         // A name a person chose by hand is left alone even when they are a shared account.
         f.talks("s1", 2, 30);
-        f.mgr.rename_meeting_speaker(f.meeting, "s1", "Bob", None).unwrap();
+        f.mgr.rename_meeting_speaker(f.meeting, "s1", "Bob", None, None).unwrap();
         f.mgr.set_person_kind(f.mgr.ensure_speaker("Bob").unwrap(), "shared").unwrap();
         assert!(!f.run(&[open("Bob", 30, 60)]));
         assert_eq!(f.speaker("s1").display_name, "Bob");
@@ -891,5 +959,127 @@ mod tests {
         // The roster still shows the alias; it is left out of the decision.
         assert!(!f.run(&[open("Meeting Room", 0, 60)]));
         assert_eq!(f.speaker("s0").display_name, "Speaker 1");
+    }
+
+    /// A display name resolves to a person only when exactly one holds it. Two
+    /// people may share one, and the lookup then reports every id (design).
+    #[test]
+    fn a_shared_display_name_reports_all_holders() {
+        let f = fixture();
+        let first = f.mgr.ensure_speaker("Kevin").unwrap();
+        let conn = f.mgr.conn();
+        // A second, distinct person with the same display name.
+        conn.execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+        let second = conn.last_insert_rowid();
+        assert_ne!(first, second);
+
+        let mut ids = match resolve_name(&conn, "Kevin").unwrap() {
+            NameMatch::Many(ids) => ids,
+            _ => panic!("a repeated name must report an ambiguity"),
+        };
+        ids.sort_unstable();
+        let mut want = vec![first, second];
+        want.sort_unstable();
+        assert_eq!(ids, want);
+        // Case differences never hide the ambiguity, and the single-match helper
+        // refuses to pick.
+        assert!(resolve_name(&conn, "kevin").unwrap().one().is_none());
+        assert!(resolve_name(&conn, "Kevin").unwrap().one().is_none());
+        assert_eq!(resolve_name(&conn, "Nobody").unwrap().one(), None);
+        // Guessing one person for an ambiguous name is an explicit error.
+        assert!(person_for_name(&conn, "Kevin").is_err());
+    }
+
+    /// An ambiguous roster name attaches to no person and creates no third one,
+    /// and an ambiguous mic name never names a cluster (design: name-only
+    /// ingestion never guesses).
+    #[test]
+    fn an_ambiguous_roster_name_neither_binds_nor_creates() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        {
+            let conn = f.mgr.conn();
+            conn.execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+            conn.execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+        }
+        let before: i64 = f
+            .mgr
+            .conn()
+            .query_row("SELECT count(*) FROM people", [], |r| r.get(0))
+            .unwrap();
+
+        f.run_with(&[open("Kevin", 0, 60)], &[roster("Kevin", 0, 60)]);
+
+        // The cluster stays unbound...
+        assert_eq!(f.speaker("s0").speaker_id, None);
+        // ...and the roster added neither a participant nor a person.
+        let conn = f.mgr.conn();
+        let after: i64 = conn.query_row("SELECT count(*) FROM people", [], |r| r.get(0)).unwrap();
+        assert_eq!(after, before);
+        let participants: i64 = conn
+            .query_row("SELECT count(*) FROM meeting_participants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(participants, 0);
+    }
+
+    /// A UIA-only binding is the weakest kind: when the mic name it came from
+    /// stops being unique (a second person adopts the same label), re-evaluating
+    /// the evidence revokes the binding instead of leaving an arbitrary person
+    /// attached (spec: ambiguous names never silently bind).
+    #[test]
+    fn an_ambiguous_uia_name_revokes_a_uia_only_binding() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        let kevin = f.mgr.ensure_speaker("Kevin").unwrap();
+        // First round: the name is unique, so UIA binds the cluster.
+        assert!(f.run(&[open("Kevin", 0, 60)]));
+        assert_eq!(f.speaker("s0").speaker_id, Some(kevin));
+        assert_eq!(f.speaker("s0").name_source.as_deref(), Some("uia"));
+
+        // A second real person now shares the display label.
+        f.mgr.conn().execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+
+        // Re-evaluating the same mic evidence must drop the now-ambiguous binding.
+        assert!(f.run(&[open("Kevin", 0, 60)]));
+        let speaker = f.speaker("s0");
+        assert_eq!(speaker.speaker_id, None);
+        assert_eq!(speaker.name_source, None);
+    }
+
+    /// A voice-profile match binds by person id and outranks any name evidence.
+    /// When two people share a display name, an ambiguous UIA name for that
+    /// label must not touch a binding that a profile established by id (spec).
+    #[test]
+    fn an_ambiguous_uia_name_leaves_a_profile_binding_by_id_untouched() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        let first = f.mgr.ensure_speaker("Kevin").unwrap();
+        f.mgr.conn().execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+        f.mgr
+            .transaction(|tx| Cluster::bind(tx, f.meeting, "s0", first, "profile", None))
+            .unwrap();
+
+        assert!(!f.run(&[open("Kevin", 0, 60)]));
+        let speaker = f.speaker("s0");
+        assert_eq!(speaker.speaker_id, Some(first));
+        assert_eq!(speaker.name_source.as_deref(), Some("profile"));
+    }
+
+    /// A manual choice is the strongest evidence and is recorded by id. An
+    /// ambiguous UIA name that resolves to multiple people must never move a
+    /// cluster that the user attached to a specific person (spec).
+    #[test]
+    fn an_ambiguous_uia_name_leaves_a_manual_binding_by_id_untouched() {
+        let f = fixture();
+        f.talks("s0", 1, 0);
+        let first = f.mgr.ensure_speaker("Kevin").unwrap();
+        f.mgr.conn().execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+        // Manual rename that selects the first Kevin by id.
+        f.mgr.rename_meeting_speaker(f.meeting, "s0", "Kevin", Some(first), None).unwrap();
+
+        assert!(!f.run(&[open("Kevin", 0, 60)]));
+        let speaker = f.speaker("s0");
+        assert_eq!(speaker.speaker_id, Some(first));
+        assert_eq!(speaker.name_source.as_deref(), Some("manual"));
     }
 }

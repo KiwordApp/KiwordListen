@@ -95,7 +95,7 @@ pub enum MeetingStatusFilter {
 
 /// A person reference for filtering: a numeric id or a string that resolves via
 /// the person's name or one of its identifiers (a name variant or an email).
-#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum PersonRef {
     Id(i64),
@@ -152,6 +152,15 @@ pub struct ListActionItemsRequest {
 pub struct PersonOverviewRequest {
     /// Person id, or a name/email that resolves to exactly one person.
     pub person: PersonRef,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SearchPeopleRequest {
+    /// Case-insensitive substring matched against current names, name aliases
+    /// and emails. An empty query returns every person.
+    pub query: String,
+    /// Max results, clamped to 1..=100; defaults to 20.
+    pub limit: Option<i64>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -219,18 +228,24 @@ pub struct WriteSummaryRequest {
 }
 
 /// One action item in a write request. A row points at a person (resolved
-/// from `assignee` / `requester` text) or at a voice cluster of this meeting
-/// when the text is exactly `Speaker N`; the raw text is kept as a fallback.
+/// from `assignee` / `requester`) or at a voice cluster of this meeting when
+/// the text is exactly `Speaker N`; the raw text is kept as a fallback when
+/// the value is a name that matches nobody or several people. A numeric id
+/// selects one person exactly; an unknown id rejects the whole write.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct ActionItem {
     pub task: String,
+    /// Person id, a name that resolves to exactly one person, or `Speaker N`
+    /// for a voice cluster of this meeting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignee: Option<String>,
+    pub assignee: Option<PersonRef>,
     /// Multiple assignees for one task; each becomes its own row (D6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignees: Option<Vec<String>>,
+    pub assignees: Option<Vec<PersonRef>>,
+    /// Person id or a name that resolves to exactly one person, or `Speaker N`
+    /// for a voice cluster of this meeting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requester: Option<String>,
+    pub requester: Option<PersonRef>,
     /// ISO date ("YYYY-MM-DD") the task is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
@@ -295,6 +310,36 @@ impl ListenServer {
             .map_err(|e| McpError::internal_error(format!("failed to open listen.db: {e}"), None))?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|e| McpError::internal_error(format!("set busy timeout failed: {e}"), None))?;
+        // A database built before duplicate person names were allowed lacks the
+        // `is_system` column; using it would fail on every person query. Refuse
+        // it with the same clean-upgrade guidance the app shows. A database
+        // without a `people` table at all is left to the per-tool checks (e.g.
+        // `ensure_task_schema`) so the existing "no such table" guidance stays.
+        let has_people: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'people')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(query_err)?;
+        if has_people {
+            let has_is_system: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('people') WHERE name = 'is_system')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(query_err)?;
+            if !has_is_system {
+                return Err(McpError::internal_error(
+                    "this listen.db was created before duplicate names were allowed. Back up or \
+                     delete listen.db and the listen_audio directory, then restart kiword to begin \
+                     with an empty database."
+                        .to_string(),
+                    None,
+                ));
+            }
+        }
         // The standalone server can open an older app's database before migration.
         let has_view: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='resolved_listen_segments')",
@@ -532,7 +577,8 @@ impl ListenServer {
             format!("WHERE {}", clauses.join(" AND "))
         };
         let sql = format!(
-            "SELECT t.id, t.text, t.assignee_name, t.requester_name, t.due_at, t.status, \
+            "SELECT t.id, t.text, t.assignee_name, t.assignee_text, t.requester_name, \
+             t.requester_text, t.due_at, t.status, \
              m.id, m.title, m.started_at \
              FROM resolved_tasks t JOIN meetings m ON m.id = t.meeting_id \
              {where_clause} \
@@ -546,13 +592,15 @@ impl ListenServer {
                     "id": row.get::<_, i64>(0)?,
                     "task": row.get::<_, String>(1)?,
                     "assignee": row.get::<_, Option<String>>(2)?,
-                    "requester": row.get::<_, Option<String>>(3)?,
-                    "dueAt": row.get::<_, Option<i64>>(4)?,
-                    "status": row.get::<_, String>(5)?,
+                    "assigneeText": row.get::<_, Option<String>>(3)?,
+                    "requester": row.get::<_, Option<String>>(4)?,
+                    "requesterText": row.get::<_, Option<String>>(5)?,
+                    "dueAt": row.get::<_, Option<i64>>(6)?,
+                    "status": row.get::<_, String>(7)?,
                     "meeting": {
-                        "id": row.get::<_, i64>(6)?,
-                        "title": row.get::<_, String>(7)?,
-                        "startedAt": row.get::<_, i64>(8)?,
+                        "id": row.get::<_, i64>(8)?,
+                        "title": row.get::<_, String>(9)?,
+                        "startedAt": row.get::<_, i64>(10)?,
                     },
                 }))
             })
@@ -675,7 +723,8 @@ impl ListenServer {
         let open_action_items: Vec<serde_json::Value> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT t.id, t.text, t.assignee_name, t.requester_name, t.due_at, \
+                    "SELECT t.id, t.text, t.assignee_name, t.assignee_text, t.requester_name, \
+                     t.requester_text, t.due_at, \
                      m.id, m.title, m.started_at \
                      FROM resolved_tasks t JOIN meetings m ON m.id = t.meeting_id \
                      WHERE t.status = 'open' \
@@ -689,11 +738,13 @@ impl ListenServer {
                         "id": row.get::<_, i64>(0)?,
                         "task": row.get::<_, String>(1)?,
                         "assignee": row.get::<_, Option<String>>(2)?,
-                        "requester": row.get::<_, Option<String>>(3)?,
-                        "dueAt": row.get::<_, Option<i64>>(4)?,
-                        "meetingId": row.get::<_, i64>(5)?,
-                        "meetingTitle": row.get::<_, String>(6)?,
-                        "startedAt": row.get::<_, i64>(7)?,
+                        "assigneeText": row.get::<_, Option<String>>(3)?,
+                        "requester": row.get::<_, Option<String>>(4)?,
+                        "requesterText": row.get::<_, Option<String>>(5)?,
+                        "dueAt": row.get::<_, Option<i64>>(6)?,
+                        "meetingId": row.get::<_, i64>(7)?,
+                        "meetingTitle": row.get::<_, String>(8)?,
+                        "startedAt": row.get::<_, i64>(9)?,
                     }))
                 })
                 .map_err(query_err)?
@@ -745,6 +796,61 @@ impl ListenServer {
                 "coAttendees": co_attendees,
             }))
             .map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "Search kiword Listen people by name or email. Returns every candidate \
+                       whose current display name, a name alias or an email contains the query \
+                       (case-insensitive). Each candidate carries its local personId, display \
+                       name, emails and company domains, so an agent can disambiguate same-name \
+                       people and then reference the chosen personId in later calls. An empty \
+                       query lists everyone."
+    )]
+    fn search_people(
+        &self,
+        Parameters(req): Parameters<SearchPeopleRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let limit = req.limit.unwrap_or(20).clamp(1, 100);
+        let conn = self.open_db()?;
+        // The reserved unknown-speaker system row is never a candidate for
+        // agents; ordinary name/email matching excludes it.
+        let like = format!("%{}%", req.query.trim());
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id, p.name, \
+                        GROUP_CONCAT(DISTINCT e.value) AS emails, \
+                        GROUP_CONCAT(DISTINCT pc.domain) AS companies \
+                 FROM people p \
+                 LEFT JOIN person_identifiers e ON e.person_id = p.id AND e.kind = 'email' \
+                 LEFT JOIN person_companies pc ON pc.person_id = p.id \
+                 WHERE p.is_system = 0 AND ( \
+                     p.name LIKE ?1 COLLATE NOCASE \
+                     OR EXISTS (SELECT 1 FROM person_identifiers i \
+                                WHERE i.person_id = p.id AND i.value LIKE ?1 COLLATE NOCASE) \
+                 ) \
+                 GROUP BY p.id, p.name \
+                 ORDER BY p.name COLLATE NOCASE, p.id \
+                 LIMIT ?2",
+            )
+            .map_err(query_err)?;
+        let rows: Vec<serde_json::Value> = stmt
+            .query_map(rusqlite::params![like, limit], |row| {
+                let emails: Option<String> = row.get(2)?;
+                let companies: Option<String> = row.get(3)?;
+                Ok(serde_json::json!({
+                    "personId": row.get::<_, i64>(0)?,
+                    "name": row.get::<_, String>(1)?,
+                    "emails": split_csv(emails),
+                    "companies": split_csv(companies),
+                }))
+            })
+            .map_err(query_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(query_err)?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({ "results": rows }))
+                .map_err(serialize_err)?,
         )]))
     }
 
@@ -813,7 +919,8 @@ impl ListenServer {
         let open_action_items: Vec<serde_json::Value> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT t.id, t.text, t.assignee_name, t.requester_name, t.due_at, \
+                    "SELECT t.id, t.text, t.assignee_name, t.assignee_text, t.requester_name, \
+                     t.requester_text, t.due_at, \
                      m.id, m.title, m.started_at \
                      FROM resolved_tasks t JOIN meetings m ON m.id = t.meeting_id \
                      WHERE t.status = 'open' \
@@ -828,11 +935,13 @@ impl ListenServer {
                         "id": row.get::<_, i64>(0)?,
                         "task": row.get::<_, String>(1)?,
                         "assignee": row.get::<_, Option<String>>(2)?,
-                        "requester": row.get::<_, Option<String>>(3)?,
-                        "dueAt": row.get::<_, Option<i64>>(4)?,
-                        "meetingId": row.get::<_, i64>(5)?,
-                        "meetingTitle": row.get::<_, String>(6)?,
-                        "startedAt": row.get::<_, i64>(7)?,
+                        "assigneeText": row.get::<_, Option<String>>(3)?,
+                        "requester": row.get::<_, Option<String>>(4)?,
+                        "requesterText": row.get::<_, Option<String>>(5)?,
+                        "dueAt": row.get::<_, Option<i64>>(6)?,
+                        "meetingId": row.get::<_, i64>(7)?,
+                        "meetingTitle": row.get::<_, String>(8)?,
+                        "startedAt": row.get::<_, i64>(9)?,
                     }))
                 })
                 .map_err(query_err)?
@@ -1056,8 +1165,8 @@ impl ListenServer {
         let action_items = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, text, assignee_name, assignee_person_id, \
-                     requester_name, requester_person_id, status, due_at \
+                    "SELECT id, text, assignee_name, assignee_person_id, assignee_text, \
+                     requester_name, requester_person_id, requester_text, status, due_at \
                      FROM resolved_tasks WHERE meeting_id = ?1 \
                      ORDER BY position ASC, id ASC",
                 )
@@ -1069,10 +1178,12 @@ impl ListenServer {
                         "task": row.get::<_, String>(1)?,
                         "assignee": row.get::<_, Option<String>>(2)?,
                         "assigneeId": row.get::<_, Option<i64>>(3)?,
-                        "requester": row.get::<_, Option<String>>(4)?,
-                        "requesterId": row.get::<_, Option<i64>>(5)?,
-                        "status": row.get::<_, String>(6)?,
-                        "dueAt": row.get::<_, Option<i64>>(7)?,
+                        "assigneeText": row.get::<_, Option<String>>(4)?,
+                        "requester": row.get::<_, Option<String>>(5)?,
+                        "requesterId": row.get::<_, Option<i64>>(6)?,
+                        "requesterText": row.get::<_, Option<String>>(7)?,
+                        "status": row.get::<_, String>(8)?,
+                        "dueAt": row.get::<_, Option<i64>>(9)?,
                     }))
                 })
                 .map_err(query_err)?
@@ -1256,14 +1367,17 @@ impl ListenServer {
         description = "Write the AI action items of one kiword Listen meeting. Send the full \
                        list as it now stands: items are matched by identity (normalized text \
                        plus assignee), so existing items keep their id and the user's future \
-                       edits, new items are inserted and missing ones are deleted. Use the \
-                       names from get_meeting_overview's attendees for an assignee, or \
+                       edits, new items are inserted and missing ones are deleted. Identify an \
+                       assignee or requester by a numeric person id (from search_people or \
+                       get_person), by a name from get_meeting_overview's attendees, or with \
                        'Speaker N' for a speaker that is not named yet; give multiple \
-                       assignees with the assignees array. Each item is a task, an optional \
-                       assignee or assignees, an optional requester, an optional ISO due date \
-                       and a status of 'open' or 'done'. An empty items array clears the list. \
-                       The user scratchpad is never touched; unknown meeting ids are an \
-                       explicit error."
+                       assignees with the assignees array. A numeric id selects exactly one \
+                       person and an unknown id rejects the whole write; a name that matches \
+                       nobody or several people is kept as text without linking anyone. Each \
+                       item is a task, an optional assignee or assignees, an optional \
+                       requester, an optional ISO due date and a status of 'open' or 'done'. \
+                       An empty items array clears the list. The user scratchpad is never \
+                       touched; unknown meeting ids are an explicit error."
     )]
     fn write_meeting_action_items(
         &self,
@@ -1293,13 +1407,14 @@ impl ListenServer {
         for row in &rows {
             tx.execute(
                 "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, assignee_cluster_key, \
-                 assignee_text, requester_id, requester_cluster_key, status, due_at, position) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 assignee_text, requester_id, requester_cluster_key, requester_text, status, due_at, position) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
                  ON CONFLICT(meeting_id, item_key) DO UPDATE SET \
                  text = excluded.text, assignee_id = excluded.assignee_id, \
                  assignee_cluster_key = excluded.assignee_cluster_key, \
                  assignee_text = excluded.assignee_text, requester_id = excluded.requester_id, \
-                 requester_cluster_key = excluded.requester_cluster_key, status = excluded.status, \
+                 requester_cluster_key = excluded.requester_cluster_key, \
+                 requester_text = excluded.requester_text, status = excluded.status, \
                  due_at = excluded.due_at, position = excluded.position",
                 rusqlite::params![
                     row.meeting_id,
@@ -1310,6 +1425,7 @@ impl ListenServer {
                     row.assignee_text,
                     row.requester_id,
                     row.requester_cluster_key,
+                    row.requester_text,
                     row.status,
                     row.due_at,
                     row.position,
@@ -1407,6 +1523,15 @@ fn query_err(e: rusqlite::Error) -> McpError {
 
 fn serialize_err(e: serde_json::Error) -> McpError {
     McpError::internal_error(format!("serialize tool result failed: {e}"), None)
+}
+
+/// A GROUP_CONCAT value is a comma-separated list or NULL; split it into the
+/// individual entries, dropping the empty string NULL produces for no rows.
+fn split_csv(value: Option<String>) -> Vec<String> {
+    match value {
+        Some(s) if !s.is_empty() => s.split(',').map(str::to_owned).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// A write that lost the race with the main app is a busy error the caller can
@@ -1639,11 +1764,11 @@ fn resolve_person(conn: &Connection, person: &PersonRef) -> Result<i64, McpError
     }
     let mut stmt = conn
         .prepare(
-            "SELECT id, name FROM people WHERE name = ?1 COLLATE NOCASE \
+            "SELECT id, name FROM people WHERE is_system = 0 AND name = ?1 COLLATE NOCASE \
              UNION \
              SELECT p.id, p.name FROM people p \
              JOIN person_identifiers i ON i.person_id = p.id \
-             WHERE i.value = ?1 COLLATE NOCASE",
+             WHERE p.is_system = 0 AND i.value = ?1 COLLATE NOCASE",
         )
         .map_err(query_err)?;
     let mut candidates: Vec<(i64, String)> = stmt
@@ -1736,6 +1861,7 @@ struct TaskRow {
     assignee_text: Option<String>,
     requester_id: Option<i64>,
     requester_cluster_key: Option<String>,
+    requester_text: Option<String>,
     status: &'static str,
     due_at: Option<i64>,
     position: i64,
@@ -1780,26 +1906,33 @@ fn plan_task_rows(
         let normalized = item.task.trim().to_lowercase();
         // `assignees` (when non-empty) wins over the single `assignee`; neither
         // yields one unassigned row (D6, "one assignee per row").
-        let assignee_texts: Vec<Option<String>> = match (&item.assignees, &item.assignee) {
-            (Some(names), _) if !names.is_empty() => {
-                names.iter().map(|name| Some(name.clone())).collect()
+        let assignees: Vec<Option<&PersonRef>> = match (&item.assignees, &item.assignee) {
+            (Some(parties), _) if !parties.is_empty() => {
+                parties.iter().map(Some).collect()
             }
-            (_, Some(name)) => vec![Some(name.clone())],
+            (_, Some(party)) => vec![Some(party)],
             _ => vec![None],
         };
-        for assignee_text in assignee_texts {
-            let (assignee_id, assignee_cluster_key) =
-                resolve_task_party(conn, meeting_id, assignee_text.as_deref())?;
-            let (requester_id, requester_cluster_key) =
-                resolve_task_party(conn, meeting_id, item.requester.as_deref())?;
+        for assignee in assignees {
+            let (assignee_id, assignee_cluster_key, assignee_text) =
+                resolve_task_party(conn, meeting_id, assignee)?;
+            let (requester_id, requester_cluster_key, requester_text) =
+                resolve_task_party(conn, meeting_id, item.requester.as_ref())?;
             let due_at = match item.due.as_deref() {
                 Some(date) if !date.trim().is_empty() => Some(parse_date_to_ms(date)?),
                 _ => None,
             };
-            let item_key = format!(
-                "{normalized}{ITEM_KEY_SEP}{}",
-                assignee_text.as_deref().unwrap_or("")
-            );
+            // The row key uses the resolved identity (person id, cluster key or
+            // free text), never the raw input text, so two same-name people keep
+            // separate rows and each row keeps a stable id across reordered
+            // writes and after a person is renamed.
+            let identity = match (assignee_id, assignee_cluster_key.as_deref(), assignee_text.as_deref()) {
+                (Some(id), _, _) => format!("p:{id}"),
+                (_, Some(cluster), _) => format!("c:{cluster}"),
+                (_, _, Some(text)) => format!("t:{text}"),
+                _ => "none".to_string(),
+            };
+            let item_key = format!("{normalized}{ITEM_KEY_SEP}{identity}");
             rows.push(TaskRow {
                 meeting_id,
                 item_key,
@@ -1809,6 +1942,7 @@ fn plan_task_rows(
                 assignee_text,
                 requester_id,
                 requester_cluster_key,
+                requester_text,
                 status: item.status.as_str(),
                 due_at,
                 position,
@@ -1819,41 +1953,64 @@ fn plan_task_rows(
     Ok(rows)
 }
 
-/// Resolve an assignee/requester text to a person id or a cluster key of this
-/// meeting. The text wins as a person only when it names exactly one; an exact
+/// Resolve an assignee/requester reference to a person id or a cluster key of
+/// this meeting, plus the raw fallback text to persist. A numeric id selects
+/// that exact person and is an error when it does not exist (never a silent
+/// fallback). A name wins as a person only when it names exactly one; an exact
 /// `Speaker N` points at that display index's cluster; anything else (a
-/// nickname, a "A, B" list, an unknown name) is left as free text, never
-/// guessed (D6).
+/// nickname, an unknown or ambiguous name) is left as free text, never guessed.
 fn resolve_task_party(
     conn: &Connection,
     meeting_id: i64,
-    text: Option<&str>,
-) -> Result<(Option<i64>, Option<String>), McpError> {
-    let Some(text) = text else {
-        return Ok((None, None));
+    party: Option<&PersonRef>,
+) -> Result<(Option<i64>, Option<String>, Option<String>), McpError> {
+    let Some(party) = party else {
+        return Ok((None, None, None));
     };
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok((None, None));
-    }
-    if let Some(id) = resolve_person_id_opt(conn, text)? {
-        return Ok((Some(id), None));
-    }
-    if let Some(index) = parse_speaker_index(text) {
-        let cluster: Option<String> = conn
-            .query_row(
-                "SELECT cluster_key FROM meeting_speakers \
-                 WHERE meeting_id = ?1 AND display_index = ?2",
-                rusqlite::params![meeting_id, index],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(query_err)?;
-        if let Some(key) = cluster {
-            return Ok((None, Some(key)));
+    match party {
+        PersonRef::Id(id) => {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM people WHERE id = ?1 AND is_system = 0",
+                    rusqlite::params![id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(query_err)?
+                .is_some();
+            if !exists {
+                return Err(McpError::invalid_params(
+                    format!("person {id} not found"),
+                    None,
+                ));
+            }
+            Ok((Some(*id), None, None))
+        }
+        PersonRef::Name(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Ok((None, None, None));
+            }
+            if let Some(id) = resolve_person_id_opt(conn, text)? {
+                return Ok((Some(id), None, None));
+            }
+            if let Some(index) = parse_speaker_index(text) {
+                let cluster: Option<String> = conn
+                    .query_row(
+                        "SELECT cluster_key FROM meeting_speakers \
+                         WHERE meeting_id = ?1 AND display_index = ?2",
+                        rusqlite::params![meeting_id, index],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(query_err)?;
+                if let Some(key) = cluster {
+                    return Ok((None, Some(key), None));
+                }
+            }
+            Ok((None, None, Some(text.to_string())))
         }
     }
-    Ok((None, None))
 }
 
 /// The single `people.id` an identifier names, or `None` when it names nobody
@@ -1862,7 +2019,7 @@ fn resolve_task_party(
 fn resolve_person_id_opt(conn: &Connection, needle: &str) -> Result<Option<i64>, McpError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id FROM people WHERE name = ?1 COLLATE NOCASE \
+            "SELECT id FROM people WHERE is_system = 0 AND name = ?1 COLLATE NOCASE \
              UNION \
              SELECT person_id FROM person_identifiers WHERE value = ?1 COLLATE NOCASE",
         )
@@ -2018,11 +2175,13 @@ mod tests {
         );
         CREATE TABLE people (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
             kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'shared')),
-            is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1))
+            is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1)),
+            is_system INTEGER NOT NULL DEFAULT 0 CHECK (is_system IN (0, 1))
         );
         CREATE UNIQUE INDEX idx_people_self ON people(is_self) WHERE is_self = 1;
+        CREATE UNIQUE INDEX idx_people_system ON people(is_system) WHERE is_system = 1;
         CREATE TABLE segments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
@@ -2122,6 +2281,7 @@ mod tests {
             assignee_text TEXT,
             requester_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
             requester_cluster_key TEXT,
+            requester_text TEXT,
             status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
             due_at INTEGER,
             position INTEGER NOT NULL,
@@ -2131,10 +2291,11 @@ mod tests {
         CREATE INDEX idx_tasks_requester ON tasks(requester_id, status);
         CREATE VIEW resolved_tasks AS
         SELECT t.id, t.meeting_id, t.text, t.status, t.due_at, t.position, t.assignee_text,
+               t.requester_text,
                COALESCE(t.assignee_id, ac.speaker_id) AS assignee_person_id,
                COALESCE(ap.name, acp.name, 'Speaker ' || ac.display_index, t.assignee_text) AS assignee_name,
                COALESCE(t.requester_id, rc.speaker_id) AS requester_person_id,
-               COALESCE(rp.name, rcp.name, 'Speaker ' || rc.display_index) AS requester_name
+               COALESCE(rp.name, rcp.name, 'Speaker ' || rc.display_index, t.requester_text) AS requester_name
         FROM tasks t
         LEFT JOIN people ap ON ap.id = t.assignee_id
         LEFT JOIN meeting_speakers ao ON ao.meeting_id = t.meeting_id AND ao.cluster_key = t.assignee_cluster_key
@@ -2284,7 +2445,7 @@ mod tests {
     fn item(task: &str, assignee: Option<&str>, status: ActionItemStatus) -> ActionItem {
         ActionItem {
             task: task.to_string(),
-            assignee: assignee.map(String::from),
+            assignee: assignee.map(|name| PersonRef::Name(name.to_string())),
             assignees: None,
             requester: None,
             due: None,
@@ -2532,6 +2693,39 @@ mod tests {
     }
 
     #[test]
+    fn an_incompatible_pre_change_schema_is_rejected_with_reset_guidance() {
+        // A `people` table without `is_system` predates the duplicate-names
+        // change; the server must refuse it with the clean-upgrade message
+        // instead of failing later on every person query.
+        let path = temp_db_path("old-people-schema");
+        let conn = Connection::open(&path).expect("create temp db");
+        conn.execute_batch(
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE); \
+             CREATE TABLE meetings (id INTEGER PRIMARY KEY, mode TEXT, title TEXT, \
+             started_at INTEGER, ended_at INTEGER);",
+        )
+        .expect("old schema");
+        drop(conn);
+        let server = ListenServer::new(path);
+
+        let err = server
+            .list_meetings(Parameters(ListMeetingsRequest {
+                start_date: None,
+                end_date: None,
+                status: None,
+                mode: None,
+                folder_id: None,
+                person: None,
+                limit: None,
+                offset: None,
+            }))
+            .expect_err("incompatible schema must fail");
+        let msg = format!("{err}").to_lowercase();
+        assert!(msg.contains("duplicate names"), "{err}");
+        assert!(msg.contains("listen_audio"), "{err}");
+    }
+
+    #[test]
     fn queries_leave_the_database_untouched() {
         let now = now_ms();
         let path = seeded_db("read-only", |conn| {
@@ -2566,11 +2760,12 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exactly_eleven_tools() {
+    fn exposes_exactly_twelve_tools() {
         let tools = ListenServer::tool_router().list_all();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
         assert!(names.contains(&"get_company".to_string()));
+        assert!(names.contains(&"search_people".to_string()));
         // Writing stays reserved for the two AI-workflow tools.
         let mut write_tools: Vec<String> = names
             .iter()
@@ -2677,10 +2872,10 @@ mod tests {
         });
         let server = ListenServer::new(path);
         let mut old_item = item("old ask", Some("Bob"), ActionItemStatus::Open);
-        old_item.requester = Some("Ada".into());
+        old_item.requester = Some(PersonRef::Name("Ada".into()));
         write_items(&server, 1, vec![old_item]);
         let mut recent_item = item("recent ask", Some("Bob"), ActionItemStatus::Open);
-        recent_item.requester = Some("Ada".into());
+        recent_item.requester = Some(PersonRef::Name("Ada".into()));
         write_items(&server, 2, vec![recent_item]);
 
         // requester filter returns both, newest first.
@@ -2891,6 +3086,102 @@ mod tests {
         // A person with only a public email has no company.
         let alice_value = person_json(&server, PersonRef::Name("Alice".into()));
         assert_eq!(alice_value["companies"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn search_people_returns_candidates_with_id_and_context() {
+        let path = seeded_db("search-people", |conn| {
+            let kevin_work = person_id(conn, "Kevin");
+            add_identifier(conn, kevin_work, "email", "kevin@acme.example");
+            add_company(conn, "acme.example", "Acme", None);
+            // A second, distinct person sharing the display name.
+            let kevin_home = person_id(conn, "Kevin");
+            add_identifier(conn, kevin_home, "email", "kevin.personal@gmail.com");
+            // A third person should not match "kevin".
+            person_id(conn, "Zoe");
+        });
+        let server = ListenServer::new(path);
+
+        let value = content_json(
+            server
+                .search_people(Parameters(SearchPeopleRequest {
+                    query: "kevin".into(),
+                    limit: None,
+                }))
+                .expect("search_people should succeed"),
+        );
+        let results = value["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 2);
+        // Both candidates carry their own id, name, email and company context
+        // so an agent can pick the right one instead of guessing by name.
+        let ids: Vec<i64> = results
+            .iter()
+            .map(|r| r["personId"].as_i64().expect("personId"))
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
+        for r in results {
+            assert_eq!(r["name"], serde_json::json!("Kevin"));
+            assert!(r["emails"].as_array().unwrap().len() >= 1);
+        }
+        let first = &results[0];
+        assert_eq!(first["emails"], serde_json::json!(["kevin@acme.example"]));
+        assert_eq!(first["companies"], serde_json::json!(["acme.example"]));
+    }
+
+    #[test]
+    fn get_person_by_id_returns_the_exact_person() {
+        let path = seeded_db("person-by-id", |conn| {
+            let ada = person_id(conn, "Ada");
+            add_identifier(conn, ada, "email", "ada@acme.example");
+            person_id(conn, "Bob");
+        });
+        let server = ListenServer::new(path);
+
+        // A numeric id is taken as-is: it must resolve to that exact row even
+        // though another person exists.
+        let value = person_json(&server, PersonRef::Id(1));
+        assert_eq!(value["personId"], serde_json::json!(1));
+        assert_eq!(value["name"], serde_json::json!("Ada"));
+    }
+
+    #[test]
+    fn get_person_by_id_rejects_a_stale_id() {
+        let path = seeded_db("person-stale-id", |conn| {
+            person_id(conn, "Ada");
+        });
+        let server = ListenServer::new(path);
+
+        // A numeric id that no longer exists is an explicit error; the server
+        // never falls back to a name or to another row (design: ids are local
+        // and must be re-selected after a reset).
+        let err = server
+            .get_person(Parameters(PersonOverviewRequest {
+                person: PersonRef::Id(999),
+            }))
+            .expect_err("a missing id must fail");
+        assert!(format!("{err}").contains("person 999 not found"), "{err}");
+    }
+
+    #[test]
+    fn a_reset_database_reuses_a_numeric_id_for_a_different_person() {
+        // Two fresh databases each get their own person at id=1. The same
+        // number resolves to whichever person lives in that database; ids are
+        // local, never portable across databases (clean-upgrade guidance:
+        // discard cached ids and search again).
+        let first = seeded_db("id-reuse-a", |conn| {
+            person_id(conn, "Ada");
+        });
+        let second = seeded_db("id-reuse-b", |conn| {
+            person_id(conn, "Zoe");
+        });
+
+        let first_value = person_json(&ListenServer::new(first), PersonRef::Id(1));
+        assert_eq!(first_value["personId"], serde_json::json!(1));
+        assert_eq!(first_value["name"], serde_json::json!("Ada"));
+
+        let second_value = person_json(&ListenServer::new(second), PersonRef::Id(1));
+        assert_eq!(second_value["personId"], serde_json::json!(1));
+        assert_eq!(second_value["name"], serde_json::json!("Zoe"));
     }
 
     #[test]
@@ -3453,7 +3744,10 @@ mod tests {
         let result = write_items(&server, 1, vec![ActionItem {
             task: "Review the plan".into(),
             assignee: None,
-            assignees: Some(vec!["Alice".into(), "Bob".into()]),
+            assignees: Some(vec![
+                PersonRef::Name("Alice".into()),
+                PersonRef::Name("Bob".into()),
+            ]),
             requester: None,
             due: None,
             status: ActionItemStatus::Open,
@@ -3524,9 +3818,9 @@ mod tests {
 
         write_items(&server, 1, vec![ActionItem {
             task: "Prepare the report".into(),
-            assignee: Some("bob".into()), // case-insensitive person match
+            assignee: Some(PersonRef::Name("bob".into())), // case-insensitive person match
             assignees: None,
-            requester: Some("Alice".into()),
+            requester: Some(PersonRef::Name("Alice".into())),
             due: Some("2026-03-01".into()),
             status: ActionItemStatus::Open,
         }]);
@@ -3560,7 +3854,7 @@ mod tests {
                 meeting_id: 1,
                 items: vec![ActionItem {
                     task: "Book the room".into(),
-                    assignee: Some("Bob".into()),
+                    assignee: Some(PersonRef::Name("Bob".into())),
                     assignees: None,
                     requester: None,
                     due: Some("03/2026".into()),
@@ -3600,6 +3894,132 @@ mod tests {
             }))
             .expect_err("old schema must be rejected");
         assert!(format!("{err}").contains("no 'people' table"), "{err}");
+    }
+
+    #[test]
+    fn write_action_items_accept_a_person_id_for_assignee_and_requester() {
+        let path = seeded_db("task-by-id", |conn| {
+            insert_meeting(conn, "meeting", now_ms() - 60_000, None);
+            person_id(conn, "Ada");
+            person_id(conn, "Bob");
+        });
+        let server = ListenServer::new(path);
+
+        // A numeric id selects the exact person, independent of display name.
+        write_items(&server, 1, vec![ActionItem {
+            task: "Ship the release".into(),
+            assignee: Some(PersonRef::Id(2)),
+            assignees: None,
+            requester: Some(PersonRef::Id(1)),
+            due: None,
+            status: ActionItemStatus::Open,
+        }]);
+
+        let items = overview_json(&server, 1);
+        let items = items["actionItems"].as_array().expect("action items");
+        assert_eq!(items[0]["assignee"], serde_json::json!("Bob"));
+        assert_eq!(items[0]["assigneeId"], serde_json::json!(2));
+        assert_eq!(items[0]["requester"], serde_json::json!("Ada"));
+        assert_eq!(items[0]["requesterId"], serde_json::json!(1));
+        // Selected ids leave no unresolved text.
+        assert!(items[0]["assigneeText"].is_null());
+        assert!(items[0]["requesterText"].is_null());
+    }
+
+    #[test]
+    fn write_action_items_reject_an_absent_id_without_partial_writes() {
+        let path = seeded_db("task-absent-id", |conn| {
+            insert_meeting(conn, "meeting", now_ms() - 60_000, None);
+            person_id(conn, "Ada");
+        });
+        let server = ListenServer::new(path.clone());
+
+        // One good item and one with a stale id: the whole write must fail and
+        // leave no rows behind.
+        let err = server
+            .write_meeting_action_items(Parameters(WriteActionItemsRequest {
+                meeting_id: 1,
+                items: vec![
+                    item("Send recap", Some("Ada"), ActionItemStatus::Open),
+                    ActionItem {
+                        task: "Stale task".into(),
+                        assignee: Some(PersonRef::Id(999)),
+                        assignees: None,
+                        requester: None,
+                        due: None,
+                        status: ActionItemStatus::Open,
+                    },
+                ],
+            }))
+            .expect_err("a stale id must reject the write");
+        assert!(format!("{err}").contains("person 999 not found"), "{err}");
+        assert_eq!(task_rows(&path), vec![] as Vec<(i64, String)>);
+    }
+
+    #[test]
+    fn write_action_items_keep_same_name_assignees_separate_across_reordered_writes() {
+        let path = seeded_db("task-same-name", |conn| {
+            insert_meeting(conn, "meeting", now_ms() - 60_000, None);
+            // Two distinct people sharing the display name "Kevin".
+            person_id(conn, "Kevin");
+            person_id(conn, "Kevin");
+        });
+        let server = ListenServer::new(path.clone());
+
+        // First write assigns the task to both Kevins by id.
+        write_items(&server, 1, vec![ActionItem {
+            task: "Review the plan".into(),
+            assignee: None,
+            assignees: Some(vec![PersonRef::Id(1), PersonRef::Id(2)]),
+            requester: None,
+            due: None,
+            status: ActionItemStatus::Open,
+        }]);
+        let first = task_rows(&path);
+        assert_eq!(first.len(), 2);
+
+        // Rewrite the same list with the ids in reverse order: each row keeps
+        // its original task id because the key is the resolved person id.
+        write_items(&server, 1, vec![ActionItem {
+            task: "Review the plan".into(),
+            assignee: None,
+            assignees: Some(vec![PersonRef::Id(2), PersonRef::Id(1)]),
+            requester: None,
+            due: None,
+            status: ActionItemStatus::Open,
+        }]);
+        let second = task_rows(&path);
+        assert_eq!(second.len(), 2);
+        let first_ids: Vec<i64> = first.iter().map(|(id, _)| *id).collect();
+        let second_ids: Vec<i64> = second.iter().map(|(id, _)| *id).collect();
+        assert_eq!(first_ids, second_ids);
+    }
+
+    #[test]
+    fn write_action_items_persist_unresolved_requester_text() {
+        let path = seeded_db("task-requester-text", |conn| {
+            insert_meeting(conn, "meeting", now_ms() - 60_000, None);
+            person_id(conn, "Ada");
+        });
+        let server = ListenServer::new(path);
+
+        // An ambiguous/unresolved requester name is kept as text, with no id.
+        write_items(&server, 1, vec![ActionItem {
+            task: "Send notes".into(),
+            assignee: Some(PersonRef::Name("Ada".into())),
+            assignees: None,
+            requester: Some(PersonRef::Name("Someone Unknown".into())),
+            due: None,
+            status: ActionItemStatus::Open,
+        }]);
+
+        let items = overview_json(&server, 1);
+        let items = items["actionItems"].as_array().expect("action items");
+        assert_eq!(items[0]["assignee"], serde_json::json!("Ada"));
+        assert_eq!(items[0]["assigneeId"], serde_json::json!(1));
+        assert_eq!(items[0]["requester"], serde_json::json!("Someone Unknown"));
+        assert!(items[0]["requesterId"].is_null());
+        assert_eq!(items[0]["requesterText"], serde_json::json!("Someone Unknown"));
     }
 
     #[test]

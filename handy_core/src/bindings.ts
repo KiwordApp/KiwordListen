@@ -1393,12 +1393,15 @@ async listenListSpeakerCandidates(meetingId: number, clusterKey: string) : Promi
 }
 },
 /**
- * `uia_name` is the roster name picked as the candidate; it becomes an alias of the
- * person when they are called something else.
+ * `person_id` is the existing person the user selected (the id keeps same-name
+ * people apart); `uia_name` is the roster name picked as the candidate and
+ * becomes an alias of the person when they are called something else. When no
+ * person is selected, `name` resolves to the one person that uniquely holds it
+ * or creates a new person.
  */
-async listenRenameMeetingSpeaker(meetingId: number, clusterKey: string, name: string, uiaName: string | null) : Promise<Result<null, string>> {
+async listenRenameMeetingSpeaker(meetingId: number, clusterKey: string, name: string, personId: number | null, uiaName: string | null) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("listen_rename_meeting_speaker", { meetingId, clusterKey, name, uiaName }) };
+    return { status: "ok", data: await TAURI_INVOKE("listen_rename_meeting_speaker", { meetingId, clusterKey, name, personId, uiaName }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1428,11 +1431,12 @@ async listenClearMeetingSpeaker(meetingId: number, clusterKey: string) : Promise
 },
 /**
  * Attribute one unresolved transcript line to a person, so a far-side line the
- * live clustering left unknown can be named where it is read.
+ * live clustering left unknown can be named where it is read. `person_id` is
+ * the selected person; without it `name` resolves to one person or creates one.
  */
-async listenAssignMeetingSegment(meetingId: number, segmentId: number, name: string) : Promise<Result<null, string>> {
+async listenAssignMeetingSegment(meetingId: number, segmentId: number, name: string, personId: number | null) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("listen_assign_meeting_segment", { meetingId, segmentId, name }) };
+    return { status: "ok", data: await TAURI_INVOKE("listen_assign_meeting_segment", { meetingId, segmentId, name, personId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1441,11 +1445,12 @@ async listenAssignMeetingSegment(meetingId: number, segmentId: number, name: str
 /**
  * Attribute several unresolved lines to one person at once: the far-side lines
  * the clustering left unknown are often all one speaker, so this saves naming
- * them one at a time.
+ * them one at a time. `person_id` is the selected person; without it `name`
+ * resolves to one person or creates one.
  */
-async listenAssignMeetingSegments(meetingId: number, segmentIds: number[], name: string) : Promise<Result<null, string>> {
+async listenAssignMeetingSegments(meetingId: number, segmentIds: number[], name: string, personId: number | null) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("listen_assign_meeting_segments", { meetingId, segmentIds, name }) };
+    return { status: "ok", data: await TAURI_INVOKE("listen_assign_meeting_segments", { meetingId, segmentIds, name, personId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

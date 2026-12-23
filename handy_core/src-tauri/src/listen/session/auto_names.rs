@@ -231,7 +231,7 @@ mod tests {
         persist_live_centroids(&storage, meeting, |key| (key == "s0").then(|| voice.clone()));
 
         // The naming happens mid-meeting: enrollment reads the just-persisted voiceprint.
-        storage.rename_meeting_speaker(meeting, "s0", "John Chen", None).unwrap();
+        storage.rename_meeting_speaker(meeting, "s0", "John Chen", None, None).unwrap();
         let john = storage.ensure_speaker("John Chen").unwrap();
         let stored = profiles::all_profiles(&storage.conn()).unwrap();
         assert_eq!((stored.len(), stored[0].person_id, stored[0].sample_count), (1, john, 1));

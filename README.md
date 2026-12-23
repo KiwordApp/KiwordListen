@@ -73,9 +73,17 @@ Tools exposed to Claude and other AI agents:
 | Tool | Description |
 | --- | --- |
 | `get_live_transcript` | Pull the last N minutes of cleaned transcript during a live meeting for real-time advice. |
-| `get_active_participants` | Get voiceprint-bound participants (name, email, speaking time). |
-| `send_meeting_email` | Send a Claude-drafted follow-up email directly from the meeting context. |
-| `sync_tasks_and_events` | Push action items to Google Tasks; create follow-up events in Google Calendar. |
+| `get_active_participants` | List the people heard in the meeting in progress, each with its resolved person ID. |
+| `list_meetings` | List meetings newest first, filtered by date range, status, mode, folder or participant. |
+| `list_action_items` | List action items across meetings, filtered by assignee, requester or status. |
+| `get_person` | Describe one person by ID, name or email: identifiers, companies, recent meetings, open items and frequent co-attendees. |
+| `search_people` | Search people by name or email; each candidate carries its local person ID plus company/email context so same-name people can be told apart. |
+| `get_company` | Describe one company by email domain or name: its people, meetings and open action items. |
+| `search_meetings` | Full-text search across transcripts, user scratchpads and AI summaries. |
+| `get_meeting_overview` | Read one meeting by ID: title, attendees, scratchpad, summary and action items. |
+| `get_transcript_segment` | Read a meeting's transcript segments by ID, optionally filtered by speaker, time window or keyword. |
+| `write_meeting_summary` | Write (whole-replace) the AI-enhanced summary of a meeting as titled sections. |
+| `write_meeting_action_items` | Write a meeting's action items, identifying each assignee or requester by person ID, name or speaker. |
 
 ### Google Workspace Sync
 

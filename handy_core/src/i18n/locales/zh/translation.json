@@ -1459,7 +1459,10 @@
       "mergeBody": "把“{{name}}”并入另一个人。其会议与标识都会转移到那边，且无法撤销。",
       "mergeLabel": "合并到",
       "mergePreview": "将把 {{meetings}} 场会议与 {{identifiers}} 个标识并入 {{into}}。",
-      "mergeAction": "合并"
+      "mergeAction": "合并",
+      "duplicateNameTitle": "姓名已存在",
+      "duplicateNameBody": "已存在名为“{{name}}”的人物。要新建另一个同名人物吗？",
+      "createSeparate": "新建同名人物"
     },
     "company": {
       "view": "查看公司",

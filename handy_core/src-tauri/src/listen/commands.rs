@@ -44,16 +44,20 @@ pub fn listen_list_speaker_candidates(
     storage.speaker_candidates(meeting_id, &cluster_key).map_err(|e| e.to_string())
 }
 
-/// `uia_name` is the roster name picked as the candidate; it becomes an alias of the
-/// person when they are called something else.
+/// `person_id` is the existing person the user selected (the id keeps same-name
+/// people apart); `uia_name` is the roster name picked as the candidate and
+/// becomes an alias of the person when they are called something else. When no
+/// person is selected, `name` resolves to the one person that uniquely holds it
+/// or creates a new person.
 #[tauri::command]
 #[specta::specta]
 pub fn listen_rename_meeting_speaker(
     app: AppHandle, storage: State<'_, Arc<StorageManager>>,
-    meeting_id: i64, cluster_key: String, name: String, uia_name: Option<String>,
+    meeting_id: i64, cluster_key: String, name: String,
+    person_id: Option<i64>, uia_name: Option<String>,
 ) -> Result<(), String> {
     storage
-        .rename_meeting_speaker(meeting_id, &cluster_key, &name, uia_name.as_deref())
+        .rename_meeting_speaker(meeting_id, &cluster_key, &name, person_id, uia_name.as_deref())
         .map_err(|e| e.to_string())?;
     speakers_changed(&app, meeting_id);
     Ok(())
@@ -82,15 +86,16 @@ pub fn listen_clear_meeting_speaker(
 }
 
 /// Attribute one unresolved transcript line to a person, so a far-side line the
-/// live clustering left unknown can be named where it is read.
+/// live clustering left unknown can be named where it is read. `person_id` is
+/// the selected person; without it `name` resolves to one person or creates one.
 #[tauri::command]
 #[specta::specta]
 pub fn listen_assign_meeting_segment(
     app: AppHandle, storage: State<'_, Arc<StorageManager>>,
-    meeting_id: i64, segment_id: i64, name: String,
+    meeting_id: i64, segment_id: i64, name: String, person_id: Option<i64>,
 ) -> Result<(), String> {
     storage
-        .assign_segment_speaker(meeting_id, segment_id, &name)
+        .assign_segment_speaker(meeting_id, segment_id, &name, person_id)
         .map_err(|e| e.to_string())?;
     speakers_changed(&app, meeting_id);
     Ok(())
@@ -98,15 +103,16 @@ pub fn listen_assign_meeting_segment(
 
 /// Attribute several unresolved lines to one person at once: the far-side lines
 /// the clustering left unknown are often all one speaker, so this saves naming
-/// them one at a time.
+/// them one at a time. `person_id` is the selected person; without it `name`
+/// resolves to one person or creates one.
 #[tauri::command]
 #[specta::specta]
 pub fn listen_assign_meeting_segments(
     app: AppHandle, storage: State<'_, Arc<StorageManager>>,
-    meeting_id: i64, segment_ids: Vec<i64>, name: String,
+    meeting_id: i64, segment_ids: Vec<i64>, name: String, person_id: Option<i64>,
 ) -> Result<(), String> {
     storage
-        .assign_segments_speaker(meeting_id, &segment_ids, &name)
+        .assign_segments_speaker(meeting_id, &segment_ids, &name, person_id)
         .map_err(|e| e.to_string())?;
     speakers_changed(&app, meeting_id);
     Ok(())

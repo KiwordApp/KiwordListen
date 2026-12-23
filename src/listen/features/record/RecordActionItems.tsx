@@ -15,10 +15,7 @@ import type { ActionItem, ContactEntry, MeetingDetail } from "@/bindings";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 import { Modal } from "@listen/ui/components/Modal";
-import {
-  matchesQuery,
-  UNKNOWN_SPEAKER,
-} from "@listen/features/history/MeetingSpeakers";
+import { matchesQuery } from "@listen/features/history/MeetingSpeakers";
 
 const FIELD_CLASS =
   "mt-1 h-9 w-full rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500";
@@ -297,11 +294,7 @@ function TaskAssigneeDialog({
     void (async () => {
       const directory = await commands.listListenSpeakers();
       if (cancelled) return;
-      setPeople(
-        directory.status === "ok"
-          ? directory.data.filter((p) => p.name !== UNKNOWN_SPEAKER)
-          : [],
-      );
+      setPeople(directory.status === "ok" ? directory.data : []);
     })();
     return () => {
       cancelled = true;

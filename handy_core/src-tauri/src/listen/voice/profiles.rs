@@ -425,7 +425,7 @@ mod tests {
         let voice = unit_normalized(&[0.6, 0.8]);
         save_meeting_centroids(&storage.conn(), meeting, &[("s0".into(), voice.clone())]).unwrap();
 
-        storage.rename_meeting_speaker(meeting, "s0", "John Chen", None).unwrap();
+        storage.rename_meeting_speaker(meeting, "s0", "John Chen", None, None).unwrap();
         let john = storage.ensure_speaker("John Chen").unwrap();
         let stored = all_profiles(&storage.conn()).unwrap();
         assert_eq!(stored.len(), 1);
@@ -534,7 +534,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        storage.rename_meeting_speaker(first, "s0", "John Chen", None).unwrap();
+        storage.rename_meeting_speaker(first, "s0", "John Chen", None, None).unwrap();
         let john = storage.ensure_speaker("John Chen").unwrap();
         storage
             .transaction(|tx| {

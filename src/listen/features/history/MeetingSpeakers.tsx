@@ -21,8 +21,9 @@ import { cn } from "@listen/ui/utils/cn";
 const FIELD_CLASS =
   "mt-1 h-9 w-full rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500";
 
-// The row the backend keeps for speech nobody could be assigned to; not a person to pick.
-export const UNKNOWN_SPEAKER = "Unknown Speaker";
+// The row the backend keeps for speech nobody could be assigned to is the
+// reserved system record. The directory listing excludes it, so the UI never
+// has to filter it out by display name (a real person may share that label).
 
 /**
  * Case-insensitive subsequence match, so a partial or slightly out-of-order
@@ -37,6 +38,25 @@ export function matchesQuery(query: string, name: string): boolean {
     if (i === q.length) return true;
   }
   return q.length === 0;
+}
+
+// The context shown next to a directory entry when its display name is shared by
+// another person: the first email, else the local id (design: names are
+// searchable labels, ids are canonical identity).
+function contactDisambiguator(person: ContactEntry): string {
+  if (person.emails.length > 0) return person.emails[0];
+  return `#${person.id}`;
+}
+
+// Names that more than one entry in the list carries, so the UI can append a
+// disambiguator to those entries.
+function duplicateNames(people: ContactEntry[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const p of people) {
+    const key = p.name.toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k));
 }
 
 /**
@@ -95,6 +115,12 @@ export function SpeakerRenameDialog({
   );
   /** The roster candidate the user picked; kept as an alias when the final name differs. */
   const [uiaName, setUiaName] = useState<string | null>(null);
+  /**
+   * The person the cluster is bound to, from its current binding or the one
+   * picked below. Sent so the backend binds that exact person: with two people
+   * sharing a name, resolving the name alone would be ambiguous.
+   */
+  const [personId, setPersonId] = useState<number | null>(speaker.speaker_id);
   const [candidates, setCandidates] = useState<SpeakerCandidate[]>([]);
   const [people, setPeople] = useState<ContactEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -109,11 +135,7 @@ export function SpeakerRenameDialog({
       ]);
       if (cancelled) return;
       setCandidates(roster.status === "ok" ? roster.data : []);
-      setPeople(
-        directory.status === "ok"
-          ? directory.data.filter((p) => p.name !== UNKNOWN_SPEAKER)
-          : [],
-      );
+      setPeople(directory.status === "ok" ? directory.data : []);
     })();
     return () => {
       cancelled = true;
@@ -131,6 +153,7 @@ export function SpeakerRenameDialog({
       meetingId,
       speaker.cluster_key,
       trimmed,
+      personId,
       alias,
     );
     if (res.status === "error") {
@@ -189,6 +212,7 @@ export function SpeakerRenameDialog({
                     onClick={() => {
                       setName(candidate.name);
                       setUiaName(candidate.name);
+                      setPersonId(null);
                     }}
                   >
                     {candidate.name}
@@ -223,18 +247,29 @@ export function SpeakerRenameDialog({
                 const person = people.find(
                   (p) => String(p.id) === e.target.value,
                 );
-                if (person) setName(person.name);
+                if (person) {
+                  setName(person.name);
+                  setPersonId(person.id);
+                }
               }}
               className={FIELD_CLASS}
             >
               <option value="">
                 {t("listen.history.speakers.existingPlaceholder")}
               </option>
-              {people.map((person) => (
-                <option key={person.id} value={String(person.id)}>
-                  {person.name}
-                </option>
-              ))}
+              {(() => {
+                const dupes = duplicateNames(people);
+                return people.map((person) => {
+                  const label = dupes.has(person.name.toLowerCase())
+                    ? `${person.name} · ${contactDisambiguator(person)}`
+                    : person.name;
+                  return (
+                    <option key={person.id} value={String(person.id)}>
+                      {label}
+                    </option>
+                  );
+                });
+              })()}
             </select>
           </>
         )}
@@ -248,7 +283,10 @@ export function SpeakerRenameDialog({
           id="listen-meeting-speaker-name"
           type="text"
           value={name}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e) => {
+            setName(e.target.value);
+            setPersonId(null);
+          }}
           placeholder={t("listen.speakers.namePlaceholder")}
           autoFocus
           className={FIELD_CLASS}
@@ -306,22 +344,19 @@ export function SpeakerAssignDialog({
     void (async () => {
       const directory = await commands.listListenSpeakers();
       if (cancelled) return;
-      setPeople(
-        directory.status === "ok"
-          ? directory.data.filter((p) => p.name !== UNKNOWN_SPEAKER)
-          : [],
-      );
+      setPeople(directory.status === "ok" ? directory.data : []);
     })();
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const choose = async (name: string) => {
+  const choose = async (name: string, personId: number | null) => {
     const res = await commands.listenAssignMeetingSegments(
       meetingId,
       segmentIds,
       name,
+      personId,
     );
     if (res.status === "error") {
       setError(`${t("listen.history.speakers.error")} (${String(res.error)})`);
@@ -374,23 +409,34 @@ export function SpeakerAssignDialog({
           </p>
         ) : (
           <ul className="mt-2 flex max-h-64 flex-col gap-1 overflow-y-auto">
-            {matches.map((person) => (
-              <li key={person.id}>
-                <KiwordButton
-                  variant="ghost"
-                  onClick={() => void choose(person.name)}
-                  className="h-auto w-full justify-start rounded-kw-md px-3 py-2 text-sm font-normal text-kw-text-primary"
-                >
-                  {person.name}
-                </KiwordButton>
-              </li>
-            ))}
+            {(() => {
+              const dupes = duplicateNames(matches);
+              return matches.map((person) => {
+                const showContext = dupes.has(person.name.toLowerCase());
+                return (
+                  <li key={person.id}>
+                    <KiwordButton
+                      variant="ghost"
+                      onClick={() => void choose(person.name, person.id)}
+                      className="h-auto w-full justify-start rounded-kw-md px-3 py-2 text-sm font-normal text-kw-text-primary"
+                    >
+                      <span className="truncate">{person.name}</span>
+                      {showContext && (
+                        <span className="ml-2 shrink-0 text-xs text-kw-primary-500">
+                          {contactDisambiguator(person)}
+                        </span>
+                      )}
+                    </KiwordButton>
+                  </li>
+                );
+              });
+            })()}
           </ul>
         )}
         {canCreate && (
           <KiwordButton
             variant="outline"
-            onClick={() => void choose(typed)}
+            onClick={() => void choose(typed, null)}
             className="mt-2 h-auto w-full justify-start rounded-kw-md px-3 py-2 text-sm font-normal text-kw-text-primary"
           >
             {t("listen.history.speakers.createNew", { name: typed })}

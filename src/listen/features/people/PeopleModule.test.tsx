@@ -79,6 +79,7 @@ async function withPeoplePage(
   onCommand: (cmd: string, args: unknown) => unknown = (cmd) => {
     throw new Error(cmd);
   },
+  people: PersonOverview[] = [person],
 ) {
   // Test files share one process, so register happy-dom only when it is absent.
   if (!globalThis.document) GlobalRegistrator.register();
@@ -95,7 +96,7 @@ async function withPeoplePage(
     mockWindows("main");
     mockIPC(
       async (cmd, args) => {
-        if (cmd === "list_listen_people") return [person];
+        if (cmd === "list_listen_people") return people;
         if (cmd === "get_listen_company") return company;
         return onCommand(cmd, args);
       },
@@ -179,5 +180,52 @@ test("editing a company persists the name and notes and refreshes the header", a
       }
       throw new Error(cmd);
     },
+  );
+});
+
+test("creating a person whose name already exists asks before adding a separate one", async () => {
+  const kevin: PersonOverview = {
+    id: 7,
+    name: "Kevin",
+    kind: "person",
+    is_self: false,
+    emails: ["kevin@acme.com"],
+    companies: ["acme.com"],
+    meeting_count: 0,
+    open_task_count: 0,
+  };
+  const company = companyFixture();
+  const creates: string[] = [];
+  await withPeoplePage(
+    company,
+    async (host) => {
+      // The existing Kevin is listed with its company disambiguator ready.
+      expect(host.textContent).toContain("Kevin");
+      await clickButton(host, en.listen.people.add);
+      await setField(
+        document.body.querySelector("#listen-person-name")!,
+        "Kevin",
+      );
+      // Submitting a duplicate name must not create yet: it opens the confirm
+      // modal instead.
+      await clickButton(document.body, en.listen.speakers.createAction);
+      expect(creates).toHaveLength(0);
+      expect(document.body.textContent).toContain(
+        en.listen.people.duplicateNameTitle,
+      );
+      // The existing Kevin's context is shown so the user can decide.
+      expect(document.body.textContent).toContain("acme.com");
+      // Confirming creates a separate person with the same display name.
+      await clickButton(document.body, en.listen.people.createSeparate);
+      expect(creates).toEqual(["Kevin"]);
+    },
+    (cmd, args) => {
+      if (cmd === "create_listen_speaker") {
+        creates.push((args as { name: string }).name);
+        return 8;
+      }
+      throw new Error(cmd);
+    },
+    [kevin],
   );
 });
