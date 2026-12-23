@@ -1123,6 +1123,29 @@
       "clientWorkbuddy": "WorkBuddy",
       "pickerEmpty": "还没有安装任何 Skill，去 Skill 广场安装一个吧。"
     },
+    "agentBar": {
+      "title": "发送给 Agent",
+      "targetLabel": "目标会话",
+      "selectSession": "选择一个会话",
+      "noSessions": "在这台电脑上没有找到 Codex 会话。",
+      "skillsLabel": "Skill",
+      "noSkills": "还没有安装任何 Skill，去 Skill 广场安装一个吧。",
+      "allSkills": "全部 Skill",
+      "noMatch": "没有匹配的 Skill",
+      "inputLabel": "指令",
+      "inputPlaceholder": "输入要发送的指令",
+      "send": "发送",
+      "sending": "发送中…",
+      "needTarget": "请先选择目标会话再发送。",
+      "queued": "已入队到 {{target}}。仅表示会话已接收，Agent 可能还未处理。",
+      "unknown": "{{target}} 的状态未知，重试前请先确认该会话。",
+      "notQueued": {
+        "cliUnavailable": "未入队到 {{target}}：无法运行 Codex CLI。请安装或更新 Codex 后重试。",
+        "unsupportedCli": "未入队到 {{target}}：当前 Codex CLI 不支持入队消息。请更新 Codex 后重试。",
+        "invalidInput": "未入队到 {{target}}。请检查目标会话和文本后重试。",
+        "rejected": "{{target}} 拒绝了这条指令。请检查该会话后重试。"
+      }
+    },
     "capture": {
       "tracks": "要录哪些声音？",
       "mic": "麦克风",

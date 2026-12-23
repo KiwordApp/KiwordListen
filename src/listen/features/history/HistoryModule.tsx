@@ -2181,11 +2181,13 @@ export function HistoryModule({
       </header>
 
       {/* The detail view manages its own scroll (the transcript's line list is
-          the only scroll area), so this wrapper only scrolls the list view. */}
+          the only scroll area), so this wrapper only scrolls the list view.
+          The list view keeps extra bottom room so its last row can clear the
+          Home command bar, which floats over the bottom of the list. */}
       <div
         className={cn(
           "flex-1 min-h-0 p-6",
-          detail ? "flex flex-col overflow-hidden" : "overflow-y-auto",
+          detail ? "flex flex-col overflow-hidden" : "overflow-y-auto pb-52",
         )}
       >
         {error && (

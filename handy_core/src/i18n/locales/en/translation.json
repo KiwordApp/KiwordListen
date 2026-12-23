@@ -1123,6 +1123,29 @@
       "clientWorkbuddy": "WorkBuddy",
       "pickerEmpty": "No skills installed yet. Open Skills to install one."
     },
+    "agentBar": {
+      "title": "Send to an agent",
+      "targetLabel": "Target session",
+      "selectSession": "Choose a session",
+      "noSessions": "No Codex sessions found on this PC.",
+      "skillsLabel": "Skills",
+      "noSkills": "No installed skills yet. Install one in Skills.",
+      "allSkills": "All Skills",
+      "noMatch": "No matching skill",
+      "inputLabel": "Command",
+      "inputPlaceholder": "Type a command to send",
+      "send": "Send",
+      "sending": "Sending…",
+      "needTarget": "Choose a target session before sending.",
+      "queued": "Queued for {{target}}. The session accepted it; the agent may not have acted on it yet.",
+      "unknown": "Status unknown for {{target}}. Check that session before trying again.",
+      "notQueued": {
+        "cliUnavailable": "Nothing was queued for {{target}}: the Codex CLI could not be run. Install or update Codex, then try again.",
+        "unsupportedCli": "Nothing was queued for {{target}}: this Codex CLI cannot queue messages. Update Codex, then try again.",
+        "invalidInput": "Nothing was queued for {{target}}. Check the target session and the text, then try again.",
+        "rejected": "{{target}} rejected the command. Check that session, then try again."
+      }
+    },
     "capture": {
       "tracks": "What should be recorded?",
       "mic": "Microphone",
