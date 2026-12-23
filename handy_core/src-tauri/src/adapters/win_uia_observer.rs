@@ -17,9 +17,15 @@
 //   production tools, ...". The announce channels stay silent in
 //   content-share layouts, so the worker polls the tiles and emits
 //   unmuted/muted transitions as speaker events.
+// - Self-tile mic fast path: Teams rewrites the local user's tile name on
+//   every in-app mute/unmute, so a name-change callback on that tile emits
+//   the `Microphone` event immediately instead of waiting up to
+//   `ROSTER_POLL_MS` for the next poll (the overlay mic badge and the auto
+//   mic gate track it live).
 
 use core::ffi::c_void;
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -68,6 +74,11 @@ struct HandlerShared {
     /// the observer are both started by the session at the same instant, so
     /// "ms since observe() started" matches the segment timeline (P1).
     t0: Instant,
+    /// Last mic state the self-tile fast path reported: 0 unknown, 1 open,
+    /// 2 muted. Teams fires a burst of name changes around one mute toggle,
+    /// so this dedupes to the actual transitions (see
+    /// `HandlePropertyChangedEvent`).
+    self_mic: AtomicU8,
 }
 
 #[implement(
@@ -113,6 +124,30 @@ impl UiaEventHandler_Impl {
             is_self: false,
         });
     }
+
+    /// Fast path for the local user's own tile: Teams rewrites its name on
+    /// every in-app mute/unmute, so a name change here reports the mic state
+    /// immediately rather than waiting up to `ROSTER_POLL_MS` for the roster
+    /// poll. The overlay mic badge and the auto mic gate both key off this
+    /// `Microphone` event. `self_mic` dedupes Teams' burst of name changes
+    /// around one toggle down to the actual transition.
+    fn report_self_mic(&self, speaker_name: &str, mic_open: bool) {
+        let state = if mic_open { 1u8 } else { 2u8 };
+        if self.shared.self_mic.swap(state, Ordering::Relaxed) == state {
+            return;
+        }
+        log::info!(
+            "UIA self mic event: {speaker_name} {}",
+            if mic_open { "unmuted" } else { "muted" }
+        );
+        let _ = self.shared.tx.blocking_send(SpeakerEvent {
+            signal: SpeakerSignal::Microphone,
+            timestamp_ms: self.shared.t0.elapsed().as_millis() as u64,
+            speaker_name: speaker_name.to_string(),
+            is_speaking: mic_open,
+            is_self: true,
+        });
+    }
 }
 
 impl IUIAutomationEventHandler_Impl for UiaEventHandler_Impl {
@@ -134,6 +169,16 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for UiaEventHandler_Impl {
         newvalue: &VARIANT,
     ) -> windows::core::Result<()> {
         let changed = windows::core::BSTR::try_from(newvalue).ok().map(|s| s.to_string());
+        // Self-tile mic fast path: Teams flips the local user's tile name on
+        // every mute/unmute, so react here instead of waiting for the next
+        // roster poll. Only the self tile carries the "Myself video" prefix
+        // (`is_self`), so unrelated name changes never hit this path.
+        if propertyid == UIA_NamePropertyId {
+            if let Some((name, mic_open, true)) = changed.as_deref().and_then(parse_tile_speaker) {
+                self.report_self_mic(&name, mic_open);
+                return Ok(());
+            }
+        }
         if propertyid == UIA_NamePropertyId && changed.as_deref().is_none_or(|name| {
             parse_speaker_text(name).is_none() && !name.split(", ").skip(1).any(|s| tile_speaking_status(s).is_some())
         }) { return Ok(()); }
@@ -227,6 +272,12 @@ fn teams_announcement(name: &str, changed: Option<&str>) -> Option<(String, bool
 /// - "Jazz Zhang, Has control of production tools, muted, Context menu is
 ///   available" (only muted tiles name their mic state)
 /// - self tile: "Myself video, Kevin Cheng, ..., Muted, Has context menu"
+///
+/// Deliberately excludes the generic "Has context menu" / "Context menu is
+/// available" suffix: UIA appends it to any context-menu element, so honoring
+/// it would leak unrelated MenuItem/Image controls in as participants. The
+/// local user's tile is instead accepted by its "Myself video" prefix (see
+/// [`parse_tile_speaker`]), which no other element carries.
 const TILE_METADATA_TOKENS: &[&str] = &[
     "video is on",
     "video is off",
@@ -245,9 +296,12 @@ const TILE_METADATA_TOKENS: &[&str] = &[
 ///
 /// The display name is the first comma-separated segment (after the optional
 /// "Myself video" prefix on the local user's tile — `is_self` reports whether
-/// that prefix was present). A tile is accepted only when a later segment
-/// hits a [`TILE_METADATA_TOKENS`] entry, so unrelated menu items cannot leak
-/// in as participants.
+/// that prefix was present). A name is accepted when the "Myself video"
+/// prefix is present, or when a later segment hits a
+/// [`TILE_METADATA_TOKENS`] entry, so unrelated menu items cannot leak in as
+/// participants. The prefix alone is proof enough: on current Teams an
+/// unmuted self tile may carry no mic token and only the generic
+/// "Has context menu" suffix, which is not a usable token.
 ///
 /// `mic_open` semantics: Teams only labels tiles explicitly
 /// ("Unmuted"/"muted") and current builds mark only the muted ones, so a
@@ -270,7 +324,7 @@ fn parse_tile_speaker(text: &str) -> Option<(String, bool, bool)> {
     // metadata.)
     let name = tokens.first()?.trim().to_string();
     let mut is_speaking = true;
-    let mut saw_metadata = false;
+    let mut saw_metadata = is_self;
     for token in tokens.iter().skip(1) {
         let lower = token.trim().to_lowercase();
         if TILE_METADATA_TOKENS.contains(&lower.as_str()) {
@@ -639,7 +693,11 @@ unsafe fn register_on_element(
         .unwrap_or_else(|_| "<unnamed>".into());
     log::info!("UIA observing process {process_id} window {window_name:?}");
 
-    let shared = Arc::new(HandlerShared { tx, t0 });
+    let shared = Arc::new(HandlerShared {
+        tx,
+        t0,
+        self_mic: AtomicU8::new(0),
+    });
     let event_handler: IUIAutomationEventHandler = UiaEventHandler {
         shared: shared.clone(),
     }
@@ -969,6 +1027,15 @@ mod tests {
             ),
             Some(("Kevin Cheng".to_string(), false, true))
         );
+        // Current Teams: an unmuted self tile keeps only the generic
+        // "Has context menu" suffix, which is not a metadata token. The
+        // "Myself video" prefix alone must still admit it as an open self
+        // tile — otherwise it would be dropped and the mic badge would stay
+        // stuck on "muted".
+        assert_eq!(
+            parse_tile_speaker("Myself video, Kevin Cheng, Has context menu"),
+            Some(("Kevin Cheng".to_string(), true, true))
+        );
     }
 
     #[test]
@@ -983,6 +1050,9 @@ mod tests {
     fn rejects_tile_without_state_tokens() {
         assert_eq!(parse_tile_speaker("John Chen"), None);
         assert_eq!(parse_tile_speaker("Unmute mic (Ctrl+Shift+M)"), None);
+        // The generic context-menu suffix alone must not admit a non-self
+        // element as a participant.
+        assert_eq!(parse_tile_speaker("Share, Has context menu"), None);
     }
 
     // --- roster_transitions ---
