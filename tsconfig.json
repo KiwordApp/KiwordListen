@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "lib": ["ES2020", "ES2021.Intl", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "skipLibCheck": true,
+    "strict": true,
+
+    /* Path aliases mirror handy_core/tsconfig.json so `bun test` can resolve the
+       Listen UI under the repository-root `src/`, which lives outside the
+       handy_core workspace package. */
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./handy_core/src/*"],
+      "@listen/*": ["./src/listen/*"]
+    }
+  },
+  "include": ["src"]
+}
