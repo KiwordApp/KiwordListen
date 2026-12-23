@@ -11,7 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -677,6 +677,18 @@ function ModeIcon({ mode }: { mode: string }) {
   );
 }
 
+// The small uppercase label above a run of rows, with a hairline filling the
+// rest of the line. Grouping is carried by the label and the rule, not by
+// another nested card, so a long list stays scannable.
+function GroupHeader({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-3 px-2">
+      {children}
+      <span className="h-px flex-1 bg-kw-border" aria-hidden="true" />
+    </div>
+  );
+}
+
 // One session row. A live still-recording session has no duration or segment
 // count yet and no export/delete actions; everything else is shared, so the
 // pinned live row and the historical rows cannot drift apart.
@@ -769,6 +781,7 @@ function MeetingList({
   onSelectDay,
   onOpen,
   onOpenLive,
+  onNewDictation,
   onExport,
   onCopyEmail,
   onMove,
@@ -783,6 +796,7 @@ function MeetingList({
   onSelectDay: (day: string) => void;
   onOpen: (meetingId: number) => void;
   onOpenLive: (meetingId: number) => void;
+  onNewDictation?: () => void;
   onExport: (meeting: MeetingSummary, format: ExportFormat) => void;
   onCopyEmail: (meeting: MeetingSummary) => void;
   onMove: (meeting: MeetingSummary, spaceId: number | null) => void;
@@ -799,74 +813,96 @@ function MeetingList({
       : hasSelectedDay
         ? "listen.history.calendar.emptyDay"
         : "listen.history.empty";
+    // Only the pristine state (no active filter) is empty because nothing has
+    // been recorded, so only it invites the first recording.
+    const pristine = !hasQuery && !hasSelectedDay;
     return (
-      <p className="py-16 text-center text-sm text-kw-text-secondary">
-        {t(messageKey)}
-      </p>
+      <div className="mx-auto flex max-w-3xl flex-col items-center justify-center gap-4 py-20 text-center">
+        <span className="flex h-12 w-12 items-center justify-center rounded-kw-full bg-kw-bg-card text-kw-text-secondary shadow-kw-sm">
+          <Mic className="h-5 w-5" aria-hidden="true" />
+        </span>
+        <p className="max-w-xs text-sm text-kw-text-secondary">
+          {t(messageKey)}
+        </p>
+        {pristine && onNewDictation && (
+          <KiwordButton onClick={onNewDictation} className="gap-2">
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            {t("listen.history.newDictation")}
+          </KiwordButton>
+        )}
+      </div>
     );
   }
   const locale = i18n.language || undefined;
   return (
-    <div className="mx-auto flex max-w-3xl flex-col gap-3">
+    <div className="mx-auto flex max-w-3xl flex-col gap-6">
       {/* A live session is pinned above every group, regardless of the day or
           query filter, so an in-progress dictation can always be reopened
           from the front of the list. */}
       {liveMeetings.length > 0 && (
-        <KiwordCard className="border-kw-error/30 p-2">
-          <div className="flex items-center gap-2 px-2 py-1">
-            <span
-              aria-hidden="true"
-              className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-kw-error"
-            />
-            <span className="text-xs font-medium text-kw-text-secondary">
+        <section className="flex flex-col gap-2">
+          <GroupHeader>
+            <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-kw-text-secondary">
+              <span
+                aria-hidden="true"
+                className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-kw-error"
+              />
               {t("listen.history.inProgress")}
             </span>
-          </div>
-          <div className="mt-1 flex flex-col">
-            {liveMeetings.map((m) => (
-              <MeetingRow
-                key={m.id}
-                meeting={m}
-                live
-                exportingId={exportingId}
-                spaces={spaces}
-                onOpen={() => onOpenLive(m.id)}
-              />
-            ))}
-          </div>
-        </KiwordCard>
-      )}
-      {groupByLocalDay(meetings).map(([day, dayMeetings]) => {
-        const heading = dayHeadingLabel(day, locale);
-        return (
-          <KiwordCard key={day} className="p-2">
-            {/* The heading filters the list to its own day, exactly as picking
-                that day in the calendar does. */}
-            <KiwordButton
-              variant="ghost"
-              onClick={() => onSelectDay(day)}
-              aria-label={t("listen.history.group.showDay", { date: heading })}
-              className="h-auto px-2 py-1 text-xs font-medium text-kw-text-secondary"
-            >
-              {heading}
-            </KiwordButton>
-            <div className="mt-1 flex flex-col">
-              {dayMeetings.map((m) => (
+          </GroupHeader>
+          <KiwordCard className="p-1.5">
+            <div className="flex flex-col">
+              {liveMeetings.map((m) => (
                 <MeetingRow
                   key={m.id}
                   meeting={m}
-                  live={false}
+                  live
                   exportingId={exportingId}
                   spaces={spaces}
-                  onOpen={() => onOpen(m.id)}
-                  onExport={(format) => onExport(m, format)}
-                  onCopyEmail={() => onCopyEmail(m)}
-                  onMove={(spaceId) => onMove(m, spaceId)}
-                  onDelete={() => onDelete(m)}
+                  onOpen={() => onOpenLive(m.id)}
                 />
               ))}
             </div>
           </KiwordCard>
+        </section>
+      )}
+      {groupByLocalDay(meetings).map(([day, dayMeetings]) => {
+        const heading = dayHeadingLabel(day, locale);
+        return (
+          <section key={day} className="flex flex-col gap-2">
+            {/* The heading filters the list to its own day, exactly as picking
+                that day in the calendar does. */}
+            <GroupHeader>
+              <KiwordButton
+                variant="ghost"
+                onClick={() => onSelectDay(day)}
+                aria-label={t("listen.history.group.showDay", {
+                  date: heading,
+                })}
+                className="h-auto shrink-0 px-1.5 py-0.5 text-xs font-semibold uppercase tracking-wide text-kw-text-secondary hover:bg-transparent hover:text-kw-text-primary"
+              >
+                {heading}
+              </KiwordButton>
+            </GroupHeader>
+            <KiwordCard className="p-1.5">
+              <div className="flex flex-col">
+                {dayMeetings.map((m) => (
+                  <MeetingRow
+                    key={m.id}
+                    meeting={m}
+                    live={false}
+                    exportingId={exportingId}
+                    spaces={spaces}
+                    onOpen={() => onOpen(m.id)}
+                    onExport={(format) => onExport(m, format)}
+                    onCopyEmail={() => onCopyEmail(m)}
+                    onMove={(spaceId) => onMove(m, spaceId)}
+                    onDelete={() => onDelete(m)}
+                  />
+                ))}
+              </div>
+            </KiwordCard>
+          </section>
         );
       })}
     </div>
@@ -893,29 +929,41 @@ function scrollableParent(node: HTMLElement | null): HTMLElement | null {
 }
 
 // The transcript panel: reading the transcript while naming or batch-assigning
-// the speakers of a line, plus sound sync. Owns the player so a line click can
-// drive the playhead (audio t=0 is the meeting's start, a segment's offset is
-// `start_ms - started_at`); while playing, the line under the playhead is
-// emphasised and scrolled into view, clearing on pause. Each line can be
-// highlighted, and a filter narrows the list to highlights only.
+// the speakers of a line, plus sound sync. The player itself lives in the
+// detail view (its bar stays mounted across tabs), so this panel only reads the
+// playhead and drives the same player (audio t=0 is the meeting's start, a
+// segment's offset is `start_ms - started_at`); while playing, the line under
+// the playhead is emphasised and scrolled into view, clearing on pause. Each
+// line can be highlighted, and a filter narrows the list to highlights only.
 function DetailSegments({
   detail,
   speakers,
   onChanged,
+  audioSrc,
+  playhead,
+  playerRef,
+  deleteModalOpen,
 }: {
   detail: MeetingDetail;
   speakers: MeetingSpeaker[];
   onChanged: () => void;
+  /** The detail view's resolved audio URL, or null when the meeting has none. */
+  audioSrc: string | null;
+  /** The detail view's playhead, in seconds, so the transcript can light the
+   *  line under it. Playback itself is driven through `playerRef`. */
+  playhead: number | null;
+  /** The detail view's player handle, so a line click can seek the shared bar. */
+  playerRef: RefObject<ListenAudioPlayerHandle | null>;
+  /** The recording-delete dialog is owned by the detail view; while it is open
+   *  the review hotkeys stand down. */
+  deleteModalOpen: boolean;
 }) {
   const { t } = useTranslation();
-  const playerRef = useRef<ListenAudioPlayerHandle>(null);
   const lineRefs = useRef(new Map<number, HTMLElement>());
   const listRef = useRef<HTMLDivElement>(null);
   const programmaticScrollAt = useRef(0);
-  const [playhead, setPlayhead] = useState<number | null>(null);
   const [highlightsOnly, setHighlightsOnly] = useState(false);
   const [followPlayhead, setFollowPlayhead] = useState(true);
-  const [deleteOpen, setDeleteOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<MeetingSpeaker | null>(null);
   const [assignIds, setAssignIds] = useState<number[] | null>(null);
   const [selecting, setSelecting] = useState(false);
@@ -927,9 +975,6 @@ function DetailSegments({
   const [reviewIndex, setReviewIndex] = useState(0);
   const [reviewOnly, setReviewOnly] = useState(false);
 
-  const audioSrc = detail.audio
-    ? convertFileSrc(detail.audio.path, "asset")
-    : null;
   const byCluster = useMemo(
     () => new Map(speakers.map((s) => [s.cluster_key, s])),
     [speakers],
@@ -1080,7 +1125,7 @@ function DetailSegments({
   // or the user is typing in a field.
   const handleReviewKey = (event: KeyboardEvent) => {
     if (reviewSpeaker === null) return;
-    if (renameTarget !== null || assignIds !== null || deleteOpen) return;
+    if (renameTarget !== null || assignIds !== null || deleteModalOpen) return;
     const target = event.target as HTMLElement | null;
     if (
       target &&
@@ -1141,53 +1186,24 @@ function DetailSegments({
     onChanged();
   };
 
-  const deleteRecording = async () => {
-    const res = await commands.deleteListenMeetingAudio(detail.id);
-    setDeleteOpen(false);
-    if (res.status === "error") {
-      setError(res.error);
-      return;
-    }
-    playerRef.current?.pause();
-    setPlayhead(null);
-    onChanged();
-  };
+  // The highlights filter can empty the list while the transcript itself is
+  // full, so the message (and its icon) names which of the two applies.
+  const highlightsEmpty = highlightsOnly && detail.segments.length > 0;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Fixed above the transcript: playback, naming a line, or acting on a
-          selection never means scrolling back up to the Speakers card. Only
-          the lines below this block scroll. */}
-      <div className="shrink-0 pb-3">
+      {/* Fixed above the transcript: naming a line, or acting on a selection,
+          never means scrolling back up to the Speakers card. Only the lines
+          below this block scroll. */}
+      <div className="flex shrink-0 flex-col gap-3 pb-3">
         <MeetingSpeakers
           meetingId={detail.id}
           speakers={speakers}
           onReview={startReview}
           reviewingKey={reviewSpeaker?.cluster_key ?? null}
         />
-        {audioSrc && (
-          <div className="mx-auto mt-3 flex max-w-3xl items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
-            <ListenAudioPlayer
-              ref={playerRef}
-              src={audioSrc}
-              onTimeUpdate={setPlayhead}
-              onPlayingChange={(playing) => {
-                if (!playing) setPlayhead(null);
-              }}
-              className="min-w-0 flex-1"
-            />
-            <KiwordButton
-              variant="ghost"
-              size="icon"
-              onClick={() => setDeleteOpen(true)}
-              aria-label={t("listen.history.deleteRecording")}
-            >
-              <Trash2 className="h-4 w-4" aria-hidden="true" />
-            </KiwordButton>
-          </div>
-        )}
         {reviewSpeaker !== null && (
-          <div className="mx-auto mt-3 flex max-w-3xl flex-wrap items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
+          <div className="flex flex-wrap items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
             <span className="min-w-0 flex-1 truncate text-xs text-kw-text-secondary">
               {t("listen.history.speakers.reviewing", {
                 name:
@@ -1269,7 +1285,7 @@ function DetailSegments({
           </div>
         )}
         {detail.segments.length > 0 && (
-          <div className="mx-auto mt-3 flex max-w-3xl flex-wrap items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <KiwordButton
               variant={highlightsOnly ? "default" : "outline"}
               size="sm"
@@ -1342,172 +1358,183 @@ function DetailSegments({
             {t("listen.history.loadError")} ({error})
           </p>
         )}
-        <div
-          ref={listRef}
-          className="mx-auto flex w-full max-w-3xl flex-col gap-3"
-        >
+        <div ref={listRef} className="w-full">
           {visibleSegments.length === 0 ? (
-            <p className="w-full py-16 text-center text-sm text-kw-text-secondary">
-              {t(
-                highlightsOnly && detail.segments.length > 0
-                  ? "listen.history.highlight.none"
-                  : "listen.history.noSegments",
-              )}
-            </p>
+            <div className="flex w-full flex-col items-center justify-center gap-3 py-16 text-center">
+              <span className="flex h-12 w-12 items-center justify-center rounded-kw-full bg-kw-bg-card text-kw-text-secondary shadow-kw-sm">
+                {highlightsEmpty ? (
+                  <Bookmark className="h-5 w-5" aria-hidden="true" />
+                ) : (
+                  <Mic className="h-5 w-5" aria-hidden="true" />
+                )}
+              </span>
+              <p className="max-w-xs text-sm text-kw-text-secondary">
+                {t(
+                  highlightsEmpty
+                    ? "listen.history.highlight.none"
+                    : "listen.history.noSegments",
+                )}
+              </p>
+            </div>
           ) : (
-            visibleSegments.map((seg) => {
-              // A line that belongs to a voice cluster is named right here, so
-              // reading down the transcript never means scrolling back to the card.
-              const speaker =
-                seg.cluster_key === null
-                  ? undefined
-                  : byCluster.get(seg.cluster_key);
-              const label = seg.speaker_label ?? seg.speaker_name;
-              const canAssign = isAssignable(seg);
-              const picking = selecting && canAssign;
-              const isSelected = selected.has(seg.id);
-              return (
-                <KiwordCard
-                  key={seg.id}
-                  ref={(el) => {
-                    if (el) lineRefs.current.set(seg.id, el);
-                    else lineRefs.current.delete(seg.id);
-                  }}
-                  role={picking ? "checkbox" : undefined}
-                  aria-checked={picking ? isSelected : undefined}
-                  aria-label={
-                    picking ? t("listen.history.speakers.selectLine") : undefined
-                  }
-                  tabIndex={picking ? 0 : undefined}
-                  onClick={picking ? () => toggle(seg.id) : undefined}
-                  onKeyDown={
-                    picking
-                      ? (e) => {
-                          if (e.key === " " || e.key === "Enter") {
-                            e.preventDefault();
-                            toggle(seg.id);
+            <KiwordCard className="p-1.5 [&>*+*]:border-t [&>*+*]:border-kw-border">
+              {visibleSegments.map((seg) => {
+                // A line that belongs to a voice cluster is named right here, so
+                // reading down the transcript never means scrolling back to the card.
+                const speaker =
+                  seg.cluster_key === null
+                    ? undefined
+                    : byCluster.get(seg.cluster_key);
+                const label = seg.speaker_label ?? seg.speaker_name;
+                const canAssign = isAssignable(seg);
+                const picking = selecting && canAssign;
+                const isSelected = selected.has(seg.id);
+                return (
+                  <div
+                    key={seg.id}
+                    ref={(el) => {
+                      if (el) lineRefs.current.set(seg.id, el);
+                      else lineRefs.current.delete(seg.id);
+                    }}
+                    role={picking ? "checkbox" : undefined}
+                    aria-checked={picking ? isSelected : undefined}
+                    aria-label={
+                      picking
+                        ? t("listen.history.speakers.selectLine")
+                        : undefined
+                    }
+                    tabIndex={picking ? 0 : undefined}
+                    onClick={picking ? () => toggle(seg.id) : undefined}
+                    onKeyDown={
+                      picking
+                        ? (e) => {
+                            if (e.key === " " || e.key === "Enter") {
+                              e.preventDefault();
+                              toggle(seg.id);
+                            }
                           }
-                        }
-                      : undefined
-                  }
-                  className={cn(
-                    "p-4 transition-colors",
-                    seg.highlighted && "border-kw-warning/60 bg-kw-warning/10",
-                    picking && "cursor-pointer",
-                    picking && isSelected && "ring-2 ring-kw-primary-500",
-                    !picking &&
-                      (activeId === seg.id || reviewedSegId === seg.id) &&
-                      "ring-2 ring-kw-primary-500",
-                    selecting && !canAssign && "opacity-50",
-                    // Outside the reviewed speaker: dim so the focus stays on
-                    // the lines being checked (hidden entirely when "only").
-                    reviewSpeaker !== null &&
-                      seg.cluster_key !== reviewSpeaker.cluster_key &&
-                      "opacity-40",
-                  )}
-                >
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-kw-text-secondary">
-                    {/* In selection mode the line toggles instead of opening a dialog. */}
-                    {picking ? (
-                      <span className="flex items-center gap-1 text-xs font-medium text-kw-text-primary">
-                        {isSelected ? (
-                          <CheckCircle2
-                            className="h-4 w-4 text-kw-primary-500"
+                        : undefined
+                    }
+                    className={cn(
+                      "rounded-kw-lg px-3 py-3 transition-colors hover:bg-kw-bg-hover",
+                      seg.highlighted &&
+                        "bg-kw-warning/10 ring-1 ring-inset ring-kw-warning/60",
+                      picking && "cursor-pointer",
+                      picking && isSelected && "ring-2 ring-kw-primary-500",
+                      !picking &&
+                        (activeId === seg.id || reviewedSegId === seg.id) &&
+                        "ring-2 ring-kw-primary-500",
+                      selecting && !canAssign && "opacity-50",
+                      // Outside the reviewed speaker: dim so the focus stays on
+                      // the lines being checked (hidden entirely when "only").
+                      reviewSpeaker !== null &&
+                        seg.cluster_key !== reviewSpeaker.cluster_key &&
+                        "opacity-40",
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-kw-text-secondary">
+                      {/* In selection mode the line toggles instead of opening a dialog. */}
+                      {picking ? (
+                        <span className="flex items-center gap-1 text-xs font-medium text-kw-text-primary">
+                          {isSelected ? (
+                            <CheckCircle2
+                              className="h-4 w-4 text-kw-primary-500"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Circle className="h-4 w-4" aria-hidden="true" />
+                          )}
+                          {label ?? t("listen.history.unknownSpeaker")}
+                        </span>
+                      ) : speaker ? (
+                        <KiwordButton
+                          variant="ghost"
+                          onClick={() => setRenameTarget(speaker)}
+                          aria-label={t("listen.history.speakers.rename")}
+                          className="h-auto gap-1 rounded-kw-full bg-kw-bg-hover px-2 py-0.5 text-xs font-medium text-kw-text-primary"
+                        >
+                          {speaker.display_name}
+                          <Pencil className="h-3 w-3" aria-hidden="true" />
+                        </KiwordButton>
+                      ) : canAssign ? (
+                        <KiwordButton
+                          variant="ghost"
+                          onClick={() => setAssignIds([seg.id])}
+                          aria-label={t("listen.history.speakers.assign")}
+                          className="h-auto gap-1 rounded-kw-full bg-kw-bg-hover px-2 py-0.5 text-xs font-medium text-kw-text-primary"
+                        >
+                          {label ?? t("listen.history.unknownSpeaker")}
+                          <UserPlus className="h-3 w-3" aria-hidden="true" />
+                        </KiwordButton>
+                      ) : (
+                        <span className="font-medium text-kw-text-primary">
+                          {label ?? t("listen.history.unknownSpeaker")}
+                        </span>
+                      )}
+                      {seg.chapter_title && (
+                        <span className="rounded-kw-full bg-kw-bg-hover px-2 py-0.5">
+                          {seg.chapter_title}
+                        </span>
+                      )}
+                      {seg.is_overlapping && (
+                        <span className="rounded-kw-full bg-kw-bg-hover px-2 py-0.5">
+                          {t("listen.history.overlapping")}
+                        </span>
+                      )}
+                      <span className="ml-auto tabular-nums">
+                        {formatTimestamp(seg.start_ms)}
+                      </span>
+                      {!picking && (
+                        <KiwordButton
+                          variant="ghost"
+                          size="icon"
+                          aria-pressed={seg.highlighted}
+                          aria-label={t(
+                            seg.highlighted
+                              ? "listen.history.highlight.unmark"
+                              : "listen.history.highlight.mark",
+                          )}
+                          onClick={() => void toggleHighlight(seg)}
+                        >
+                          <Bookmark
+                            className={cn(
+                              "h-4 w-4",
+                              seg.highlighted && "text-kw-warning",
+                            )}
                             aria-hidden="true"
                           />
-                        ) : (
-                          <Circle className="h-4 w-4" aria-hidden="true" />
-                        )}
-                        {label ?? t("listen.history.unknownSpeaker")}
-                      </span>
-                    ) : speaker ? (
-                      <KiwordButton
-                        variant="ghost"
-                        onClick={() => setRenameTarget(speaker)}
-                        aria-label={t("listen.history.speakers.rename")}
-                        className="h-auto gap-1 rounded-kw-full bg-kw-bg-hover px-2 py-0.5 text-xs font-medium text-kw-text-primary"
-                      >
-                        {speaker.display_name}
-                        <Pencil className="h-3 w-3" aria-hidden="true" />
-                      </KiwordButton>
-                    ) : canAssign ? (
-                      <KiwordButton
-                        variant="ghost"
-                        onClick={() => setAssignIds([seg.id])}
-                        aria-label={t("listen.history.speakers.assign")}
-                        className="h-auto gap-1 rounded-kw-full bg-kw-bg-hover px-2 py-0.5 text-xs font-medium text-kw-text-primary"
-                      >
-                        {label ?? t("listen.history.unknownSpeaker")}
-                        <UserPlus className="h-3 w-3" aria-hidden="true" />
-                      </KiwordButton>
+                        </KiwordButton>
+                      )}
+                    </div>
+                    {picking ? (
+                      <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-kw-text-primary">
+                        {seg.text}
+                      </p>
                     ) : (
-                      <span className="font-medium text-kw-text-primary">
-                        {label ?? t("listen.history.unknownSpeaker")}
-                      </span>
-                    )}
-                    {seg.chapter_title && (
-                      <span className="rounded-kw-full bg-kw-bg-hover px-2 py-0.5">
-                        {seg.chapter_title}
-                      </span>
-                    )}
-                    {seg.is_overlapping && (
-                      <span className="rounded-kw-full bg-kw-bg-hover px-2 py-0.5">
-                        {t("listen.history.overlapping")}
-                      </span>
-                    )}
-                    <span className="ml-auto tabular-nums">
-                      {formatTimestamp(seg.start_ms)}
-                    </span>
-                    {!picking && (
-                      <KiwordButton
-                        variant="ghost"
-                        size="icon"
-                        aria-pressed={seg.highlighted}
-                        aria-label={t(
-                          seg.highlighted
-                            ? "listen.history.highlight.unmark"
-                            : "listen.history.highlight.mark",
+                      <button
+                        type="button"
+                        disabled={!audioSrc}
+                        onClick={() => seekTo(seg.start_ms)}
+                        className={cn(
+                          "mt-2 block w-full rounded-kw-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kw-primary-500",
+                          audioSrc && "cursor-pointer",
                         )}
-                        onClick={() => void toggleHighlight(seg)}
                       >
-                        <Bookmark
-                          className={cn(
-                            "h-4 w-4",
-                            seg.highlighted && "text-kw-warning",
-                          )}
-                          aria-hidden="true"
-                        />
-                      </KiwordButton>
+                        <span className="block whitespace-pre-wrap text-sm leading-relaxed text-kw-text-primary">
+                          {seg.text}
+                        </span>
+                      </button>
                     )}
                   </div>
-                  {picking ? (
-                    <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-kw-text-primary">
-                      {seg.text}
-                    </p>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={!audioSrc}
-                      onClick={() => seekTo(seg.start_ms)}
-                      className={cn(
-                        "mt-2 block w-full rounded-kw-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kw-primary-500",
-                        audioSrc && "cursor-pointer hover:bg-kw-bg-hover",
-                      )}
-                    >
-                      <span className="block whitespace-pre-wrap text-sm leading-relaxed text-kw-text-primary">
-                        {seg.text}
-                      </span>
-                    </button>
-                  )}
-                </KiwordCard>
-              );
-            })
+                );
+              })}
+            </KiwordCard>
           )}
         </div>
         {/* Shown once the user has scrolled by hand: playback no longer drags
             the list, but this floats them back to the playing line on demand. */}
         {!followPlayhead && activeId !== null && (
-          <div className="sticky bottom-4 z-10 mx-auto flex max-w-3xl justify-end">
+          <div className="sticky bottom-4 z-10 flex justify-end">
             <KiwordButton
               variant="default"
               size="sm"
@@ -1538,6 +1565,122 @@ function DetailSegments({
           }}
         />
       )}
+    </div>
+  );
+}
+
+// Detail view over the shared record tabs. The audio bar is owned here, above
+// the tabs, so playback controls stay reachable whichever panel is open and the
+// playhead survives a tab switch. Panels receive the already-loaded `detail`
+// fields as initial data, so opening a meeting still issues exactly one
+// `getListenMeeting`; only the active tab's panel is mounted. Keyed by meeting
+// id at the call site so switching meetings resets to Transcript.
+function RecordDetailView({
+  detail,
+  onChanged,
+  activeTab,
+  onTabChange,
+}: {
+  detail: MeetingDetail;
+  onChanged: () => void;
+  activeTab: RecordTabId;
+  onTabChange: (tab: RecordTabId) => void;
+}) {
+  const { t } = useTranslation();
+  // Owned here so the Speakers card and the transcript lines read the same list
+  // and a rename from either refreshes both through one event.
+  const speakers = useMeetingSpeakers(detail.id, onChanged);
+  // Playback lives here, not in the transcript panel, so the bar keeps its
+  // position and its playhead across tab switches.
+  const playerRef = useRef<ListenAudioPlayerHandle>(null);
+  const [playhead, setPlayhead] = useState<number | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const audioSrc = detail.audio
+    ? convertFileSrc(detail.audio.path, "asset")
+    : null;
+
+  const deleteRecording = async () => {
+    const res = await commands.deleteListenMeetingAudio(detail.id);
+    setDeleteOpen(false);
+    if (res.status === "error") {
+      setDeleteError(res.error);
+      return;
+    }
+    setDeleteError(null);
+    playerRef.current?.pause();
+    setPlayhead(null);
+    onChanged();
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      {audioSrc && (
+        <div className="mb-3 flex shrink-0 items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
+          <ListenAudioPlayer
+            ref={playerRef}
+            src={audioSrc}
+            onTimeUpdate={setPlayhead}
+            onPlayingChange={(playing) => {
+              if (!playing) setPlayhead(null);
+            }}
+            className="min-w-0 flex-1"
+          />
+          <KiwordButton
+            variant="ghost"
+            size="icon"
+            onClick={() => setDeleteOpen(true)}
+            aria-label={t("listen.history.deleteRecording")}
+          >
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+          </KiwordButton>
+        </div>
+      )}
+      {deleteError && (
+        <p
+          role="alert"
+          className="mb-3 shrink-0 rounded-kw-md bg-kw-error/10 p-3 text-sm text-kw-error"
+        >
+          {t("listen.history.loadError")} ({deleteError})
+        </p>
+      )}
+      <RecordTabs
+        active={activeTab}
+        onChange={onTabChange}
+        fillHeight
+        panels={{
+          transcript: (
+            <DetailSegments
+              detail={detail}
+              speakers={speakers}
+              onChanged={onChanged}
+              audioSrc={audioSrc}
+              playhead={playhead}
+              playerRef={playerRef}
+              deleteModalOpen={deleteOpen}
+            />
+          ),
+          myNote: (
+            <RecordNote
+              meetingId={detail.id}
+              initialMarkdown={detail.user_scratchpad}
+            />
+          ),
+          aiSummary: (
+            <RecordSummary
+              meetingId={detail.id}
+              initialSections={detail.enhanced_summary}
+            />
+          ),
+          todoList: (
+            <RecordActionItems
+              meetingId={detail.id}
+              initialItems={detail.action_items}
+            />
+          ),
+        }}
+      />
       <Modal
         isOpen={deleteOpen}
         label={t("listen.history.deleteRecordingConfirmTitle")}
@@ -1567,60 +1710,6 @@ function DetailSegments({
         </div>
       </Modal>
     </div>
-  );
-}
-
-// Detail view over the shared record tabs. Panels receive the already-loaded
-// `detail` fields as initial data, so opening a meeting still issues exactly
-// one `getListenMeeting`; only the active tab's panel is mounted. Keyed by
-// meeting id at the call site so switching meetings resets to Transcript.
-function RecordDetailView({
-  detail,
-  onChanged,
-  activeTab,
-  onTabChange,
-}: {
-  detail: MeetingDetail;
-  onChanged: () => void;
-  activeTab: RecordTabId;
-  onTabChange: (tab: RecordTabId) => void;
-}) {
-  // Owned here so the Speakers card and the transcript lines read the same list
-  // and a rename from either refreshes both through one event.
-  const speakers = useMeetingSpeakers(detail.id, onChanged);
-  return (
-    <RecordTabs
-      active={activeTab}
-      onChange={onTabChange}
-      fillHeight
-      panels={{
-        transcript: (
-          <DetailSegments
-            detail={detail}
-            speakers={speakers}
-            onChanged={onChanged}
-          />
-        ),
-        myNote: (
-          <RecordNote
-            meetingId={detail.id}
-            initialMarkdown={detail.user_scratchpad}
-          />
-        ),
-        aiSummary: (
-          <RecordSummary
-            meetingId={detail.id}
-            initialSections={detail.enhanced_summary}
-          />
-        ),
-        todoList: (
-          <RecordActionItems
-            meetingId={detail.id}
-            initialItems={detail.action_items}
-          />
-        ),
-      }}
-    />
   );
 }
 
@@ -2022,6 +2111,16 @@ export function HistoryModule({
   const copySectionEmail = (meetingId: number, sectionId: ExportSectionId) =>
     copyEmail(meetingId, (detail) => buildSectionEmail(detail, t, sectionId));
 
+  // The list header names whatever collection is on screen, so picking a Space
+  // in the sidebar is echoed here instead of a fixed "Home".
+  const scopeTitle =
+    spaceFilter === "my-notes"
+      ? t("listen.spaces.myNotes")
+      : typeof spaceFilter === "number"
+        ? (spaces.find((space) => space.id === spaceFilter)?.name ??
+          t("listen.app.nav.home"))
+        : t("listen.app.nav.home");
+
   return (
     <div className="flex h-full flex-col">
       <header className="flex shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card px-6 py-4">
@@ -2036,7 +2135,8 @@ export function HistoryModule({
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
               {t("listen.history.back")}
             </KiwordButton>
-            <div className="flex min-w-0 flex-1 flex-col">
+            <ModeIcon mode={detail.mode} />
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
               {titleDraft === null ? (
                 <div className="flex min-w-0 items-center gap-1">
                   <h2 className="truncate font-kw-display text-lg font-semibold text-kw-text-primary">
@@ -2094,7 +2194,7 @@ export function HistoryModule({
                   </KiwordButton>
                 </div>
               )}
-              <p className="text-xs text-kw-text-secondary">
+              <p className="truncate text-xs text-kw-text-secondary">
                 {t(modeLabelKey(detail.mode))}
                 {" · "}
                 {formatDateTime(detail.started_at)}
@@ -2133,10 +2233,10 @@ export function HistoryModule({
         ) : (
           <>
             <h2 className="font-kw-display text-lg font-semibold text-kw-text-primary">
-              {t("listen.app.nav.home")}
+              {scopeTitle}
             </h2>
             <div className="ml-auto flex items-center gap-2">
-              <div className="relative w-72">
+              <div className="relative w-72 max-w-full min-w-0">
                 <Search
                   className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-kw-text-secondary"
                   aria-hidden="true"
@@ -2207,13 +2307,15 @@ export function HistoryModule({
           </p>
         )}
         {detail ? (
-          <RecordDetailView
-            key={detail.id}
-            detail={detail}
-            onChanged={() => void openDetail(detail.id)}
-            activeTab={detailTab}
-            onTabChange={setDetailTab}
-          />
+          <div className="mx-auto flex w-full max-w-3xl flex-1 min-h-0 flex-col">
+            <RecordDetailView
+              key={detail.id}
+              detail={detail}
+              onChanged={() => void openDetail(detail.id)}
+              activeTab={detailTab}
+              onTabChange={setDetailTab}
+            />
+          </div>
         ) : (
           <MeetingList
             liveMeetings={liveMeetings}
@@ -2225,6 +2327,7 @@ export function HistoryModule({
             onSelectDay={setSelectedDay}
             onOpen={(id) => void openDetail(id)}
             onOpenLive={() => onOpenLiveDictation?.()}
+            onNewDictation={onNewDictation}
             onExport={(m, format) => void exportMeeting(m.id, m.title, format)}
             onCopyEmail={(m) => void copyMeetingEmail(m.id)}
             onMove={(m, spaceId) => void moveMeeting(m, spaceId)}

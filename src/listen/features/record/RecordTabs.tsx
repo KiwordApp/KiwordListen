@@ -8,6 +8,8 @@
 import { useRef } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { ListChecks, Mic, Pencil, Sparkles } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { cn } from "@listen/ui/utils/cn";
 
@@ -15,6 +17,15 @@ import { cn } from "@listen/ui/utils/cn";
 const TAB_IDS = ["transcript", "myNote", "aiSummary", "todoList"] as const;
 
 export type RecordTabId = (typeof TAB_IDS)[number];
+
+// One icon per tab, reusing the icons each panel already shows in its empty
+// state, so a tab and the surface it opens read as the same thing.
+const TAB_ICONS: Record<RecordTabId, LucideIcon> = {
+  transcript: Mic,
+  myNote: Pencil,
+  aiSummary: Sparkles,
+  todoList: ListChecks,
+};
 
 interface RecordTabsProps {
   /** Currently selected tab (controlled). */
@@ -69,35 +80,39 @@ export function RecordTabs({
   };
 
   return (
-    <div className={cn(fillHeight && "flex h-full min-h-0 flex-col")}>
+    <div className={cn(fillHeight && "flex flex-1 min-h-0 flex-col")}>
       <div
         role="tablist"
-        className="flex shrink-0 items-center gap-1 rounded-kw-lg border border-kw-border bg-kw-bg-page p-1"
+        className="flex w-fit shrink-0 items-center gap-1 rounded-kw-lg border border-kw-border bg-kw-bg-page p-1"
       >
-        {TAB_IDS.map((id) => (
-          <KiwordButton
-            key={id}
-            ref={(el) => {
-              tabRefs.current[id] = el;
-            }}
-            variant="ghost"
-            role="tab"
-            id={`record-tab-${id}`}
-            aria-selected={active === id}
-            aria-controls={`record-panel-${id}`}
-            tabIndex={active === id ? 0 : -1}
-            onClick={() => onChange(id)}
-            onKeyDown={onKeyDown}
-            className={cn(
-              "h-7 rounded-kw-md px-3 text-xs font-medium focus-visible:ring-1 focus-visible:ring-offset-0",
-              active === id
-                ? "bg-kw-bg-card text-kw-text-primary shadow-kw-sm hover:bg-kw-bg-card"
-                : "text-kw-text-secondary hover:bg-transparent hover:text-kw-text-primary",
-            )}
-          >
-            {t(`listen.record.tabs.${id}`)}
-          </KiwordButton>
-        ))}
+        {TAB_IDS.map((id) => {
+          const Icon = TAB_ICONS[id];
+          return (
+            <KiwordButton
+              key={id}
+              ref={(el) => {
+                tabRefs.current[id] = el;
+              }}
+              variant="ghost"
+              role="tab"
+              id={`record-tab-${id}`}
+              aria-selected={active === id}
+              aria-controls={`record-panel-${id}`}
+              tabIndex={active === id ? 0 : -1}
+              onClick={() => onChange(id)}
+              onKeyDown={onKeyDown}
+              className={cn(
+                "h-7 gap-1.5 rounded-kw-md px-3 text-xs font-medium focus-visible:ring-1 focus-visible:ring-offset-0",
+                active === id
+                  ? "bg-kw-bg-card text-kw-text-primary shadow-kw-sm hover:bg-kw-bg-card"
+                  : "text-kw-text-secondary hover:bg-transparent hover:text-kw-text-primary",
+              )}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {t(`listen.record.tabs.${id}`)}
+            </KiwordButton>
+          );
+        })}
       </div>
       <div
         role="tabpanel"

@@ -9,7 +9,7 @@
 import { memo, useCallback, useEffect, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, Circle, Pencil, UserPlus } from "lucide-react";
+import { CheckCircle2, Circle, ListChecks, Pencil, UserPlus } from "lucide-react";
 import { commands, events } from "@/bindings";
 import type { ActionItem, ContactEntry, MeetingDetail } from "@/bindings";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
@@ -172,9 +172,14 @@ export const RecordActionItems = memo(function RecordActionItems({
   // Waiting for the live load, or loaded but empty: show the hint.
   if (items === null || items.length === 0) {
     return (
-      <p className="py-16 text-center text-sm text-kw-text-secondary">
-        {t("listen.record.todoEmpty")}
-      </p>
+      <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
+        <span className="flex h-12 w-12 items-center justify-center rounded-kw-full bg-kw-bg-card text-kw-text-secondary shadow-kw-sm">
+          <ListChecks className="h-5 w-5" aria-hidden="true" />
+        </span>
+        <p className="max-w-xs text-sm text-kw-text-secondary">
+          {t("listen.record.todoEmpty")}
+        </p>
+      </div>
     );
   }
   const assigningItem = items.find((item) => item.id === assigningId) ?? null;

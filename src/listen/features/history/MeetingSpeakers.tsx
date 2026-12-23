@@ -520,7 +520,7 @@ export function MeetingSpeakers({
       : speakers.filter((s) => s.cluster_key !== mergeDialog.target.cluster_key);
 
   return (
-    <div className="mx-auto mb-4 max-w-3xl">
+    <div>
       <KiwordCard className="p-4">
         <h3 className="text-sm font-medium text-kw-text-primary">
           {t("listen.history.speakers.title")}
