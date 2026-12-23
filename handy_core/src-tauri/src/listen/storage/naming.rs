@@ -129,6 +129,8 @@ pub(crate) fn record_email(conn: &Connection, person: i64, email: &str) -> Resul
          VALUES (?1, 'email', ?2, 'manual', ?3)",
         params![person, value, chrono::Utc::now().timestamp_millis()],
     )?;
+    // An email links its person to a company the moment its domain is known (D5).
+    super::ensure_companies_for_person(conn, person)?;
     Ok(stored == 1)
 }
 
@@ -189,6 +191,8 @@ fn write_participants(conn: &Connection, meeting: i64, roster: &[RosterRow]) -> 
     };
     for row in roster {
         let person = person_for_name(conn, &row.name)?;
+        // A participant who already has an email links their company too (D5).
+        super::ensure_companies_for_person(conn, person)?;
         let spoke = spoke_people.contains(&person);
         let existing: Option<(bool, Option<i64>, Option<i64>)> = conn
             .query_row(

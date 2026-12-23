@@ -9,9 +9,23 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowLeft, Mail, Merge, Pencil, Trash2, UserPlus, X } from "lucide-react";
+import {
+  ArrowLeft,
+  Building2,
+  Mail,
+  Merge,
+  Pencil,
+  Trash2,
+  UserPlus,
+  X,
+} from "lucide-react";
 import { commands, events } from "@/bindings";
-import type { MergePreview, PersonDetail, PersonOverview } from "@/bindings";
+import type {
+  CompanyDetail,
+  MergePreview,
+  PersonDetail,
+  PersonOverview,
+} from "@/bindings";
 import { Modal } from "@listen/ui/components/Modal";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
@@ -66,9 +80,11 @@ function Badges({ kind, isSelf }: { kind: string; isSelf: boolean }) {
 function PeopleList({
   people,
   onOpen,
+  onOpenCompany,
 }: {
   people: PersonOverview[];
   onOpen: (personId: number) => void;
+  onOpenCompany: (domain: string) => void;
 }) {
   const { t } = useTranslation();
   return (
@@ -76,11 +92,11 @@ function PeopleList({
       {people.map((person) => {
         const isUnknown = person.name === UNKNOWN_SPEAKER;
         return (
-          <KiwordCard key={person.id} className="flex items-center gap-2 p-2">
+          <KiwordCard key={person.id} className="flex flex-col gap-1 p-2">
             <KiwordButton
               variant="ghost"
               onClick={() => onOpen(person.id)}
-              className="h-auto min-w-0 flex-1 flex-col items-start gap-1 rounded-kw-lg px-3 py-2 text-left"
+              className="h-auto w-full min-w-0 flex-col items-start gap-1 rounded-kw-lg px-3 py-2 text-left"
             >
               <span className="flex w-full items-center gap-2">
                 <span className="truncate text-sm font-medium text-kw-text-primary">
@@ -88,24 +104,28 @@ function PeopleList({
                 </span>
                 <Badges kind={person.kind} isSelf={person.is_self} />
               </span>
-              {person.companies.length > 0 && (
-                <span className="flex flex-wrap gap-1">
-                  {person.companies.map((company) => (
-                    <span
-                      key={company}
-                      className="rounded-kw-full bg-kw-bg-page px-2 py-0.5 text-xs text-kw-text-secondary"
-                    >
-                      {company}
-                    </span>
-                  ))}
-                </span>
-              )}
               <span className="text-xs text-kw-text-secondary">
                 {t("listen.people.meetingsCount", { count: person.meeting_count })}
                 {" · "}
                 {t("listen.people.tasksCount", { count: person.open_task_count })}
               </span>
             </KiwordButton>
+            {/* Chips sit alongside the person button, never inside it: a button
+                cannot nest another button. */}
+            {person.companies.length > 0 && (
+              <div className="flex flex-wrap gap-1 px-3 pb-1">
+                {person.companies.map((domain) => (
+                  <button
+                    key={domain}
+                    type="button"
+                    onClick={() => onOpenCompany(domain)}
+                    className="rounded-kw-full bg-kw-bg-page px-2 py-0.5 text-xs text-kw-text-secondary hover:text-kw-primary-500"
+                  >
+                    {domain}
+                  </button>
+                ))}
+              </div>
+            )}
           </KiwordCard>
         );
       })}
@@ -245,10 +265,10 @@ function PersonDetailView({
             <div className="mt-1 flex flex-wrap gap-1">
               {detail.companies.map((company) => (
                 <span
-                  key={company}
+                  key={company.domain}
                   className="rounded-kw-full bg-kw-primary-500/10 px-2 py-0.5 text-xs text-kw-primary-500"
                 >
-                  {company}
+                  {company.name}
                 </span>
               ))}
             </div>
@@ -343,6 +363,131 @@ function PersonDetailView({
   );
 }
 
+// The company view groups everything a company is known by: the people linked
+// through its email domain, the meetings those people attended and the open
+// action items assigned to them.
+function CompanyView({
+  detail,
+  onEdit,
+  onOpenPerson,
+  onOpenMeeting,
+}: {
+  detail: CompanyDetail;
+  onEdit: () => void;
+  onOpenPerson: (personId: number) => void;
+  onOpenMeeting: (meetingId: number) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="mx-auto flex max-w-3xl flex-col gap-4">
+      <div className="flex flex-wrap gap-2">
+        <KiwordButton variant="outline" size="sm" onClick={onEdit}>
+          <Pencil className="h-4 w-4" aria-hidden="true" />
+          {t("listen.company.edit")}
+        </KiwordButton>
+      </div>
+
+      {detail.notes && (
+        <KiwordCard className="p-4">
+          <h3 className="text-sm font-medium text-kw-text-primary">
+            {t("listen.company.notesLabel")}
+          </h3>
+          <p className="mt-2 whitespace-pre-wrap text-sm text-kw-text-primary">
+            {detail.notes}
+          </p>
+        </KiwordCard>
+      )}
+
+      <KiwordCard className="p-4">
+        <h3 className="text-sm font-medium text-kw-text-primary">
+          {t("listen.company.peopleLabel")}
+        </h3>
+        {detail.people.length === 0 ? (
+          <p className="mt-2 text-xs text-kw-text-secondary">
+            {t("listen.company.noPeople")}
+          </p>
+        ) : (
+          <ul className="mt-2 flex flex-wrap gap-2">
+            {detail.people.map((person) => (
+              <li key={person.id}>
+                <KiwordButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onOpenPerson(person.id)}
+                  className="rounded-kw-full bg-kw-bg-hover px-3 py-1 text-sm text-kw-text-primary"
+                >
+                  {person.name === UNKNOWN_SPEAKER
+                    ? t("listen.speakers.unknownSpeaker")
+                    : person.name}
+                </KiwordButton>
+              </li>
+            ))}
+          </ul>
+        )}
+      </KiwordCard>
+
+      <KiwordCard className="p-4">
+        <h3 className="text-sm font-medium text-kw-text-primary">
+          {t("listen.people.meetingsLabel")}
+        </h3>
+        {detail.meetings.length === 0 ? (
+          <p className="mt-2 text-xs text-kw-text-secondary">
+            {t("listen.people.noMeetings")}
+          </p>
+        ) : (
+          <ul className="mt-2 flex flex-col gap-1">
+            {detail.meetings.map((meeting) => (
+              <li key={meeting.id}>
+                <KiwordButton
+                  variant="ghost"
+                  onClick={() => onOpenMeeting(meeting.id)}
+                  className="h-auto w-full flex-col items-start gap-0.5 rounded-kw-md px-2 py-1.5 text-left"
+                >
+                  <span className="w-full truncate text-sm text-kw-text-primary">
+                    {meeting.title}
+                  </span>
+                  <span className="text-xs text-kw-text-secondary">
+                    {t(modeLabelKey(meeting.mode))}
+                    {" · "}
+                    {formatDateTime(meeting.started_at)}
+                  </span>
+                </KiwordButton>
+              </li>
+            ))}
+          </ul>
+        )}
+      </KiwordCard>
+
+      <KiwordCard className="p-4">
+        <h3 className="text-sm font-medium text-kw-text-primary">
+          {t("listen.people.tasksLabel")}
+        </h3>
+        {detail.tasks.length === 0 ? (
+          <p className="mt-2 text-xs text-kw-text-secondary">
+            {t("listen.people.noTasks")}
+          </p>
+        ) : (
+          <ul className="mt-2 flex flex-col gap-1">
+            {detail.tasks.map((task) => (
+              <li
+                key={task.id}
+                className="flex items-start gap-2 text-sm text-kw-text-primary"
+              >
+                <span className="min-w-0 flex-1">{task.text}</span>
+                {(task.assignee ?? task.requester) && (
+                  <span className="shrink-0 text-xs text-kw-text-secondary">
+                    {task.assignee ?? task.requester}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </KiwordCard>
+    </div>
+  );
+}
+
 export function PeopleModule({
   onOpenMeeting,
   onImmersiveChange,
@@ -355,14 +500,19 @@ export function PeopleModule({
   const { t } = useTranslation();
   const [people, setPeople] = useState<PersonOverview[] | null>(null);
   const [detail, setDetail] = useState<PersonDetail | null>(null);
+  const [companyDetail, setCompanyDetail] = useState<CompanyDetail | null>(null);
+  const [companyEdit, setCompanyEdit] = useState<{
+    name: string;
+    notes: string;
+  } | null>(null);
   const [company, setCompany] = useState("all");
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [error, setError] = useState<string | null>(null);
   const selectedId = detail?.id ?? null;
 
   useLayoutEffect(() => {
-    onImmersiveChange?.(detail !== null);
-  }, [detail, onImmersiveChange]);
+    onImmersiveChange?.(detail !== null || companyDetail !== null);
+  }, [detail, companyDetail, onImmersiveChange]);
 
   const loadList = useCallback(async () => {
     const res = await commands.listListenPeople();
@@ -386,6 +536,26 @@ export function PeopleModule({
       setDetail(res.data);
     },
     [t],
+  );
+
+  const openCompany = useCallback(async (domain: string) => {
+    const res = await commands.getListenCompany(domain);
+    if (res.status === "error") {
+      setError(`${t("listen.company.loadError")} (${res.error})`);
+      return;
+    }
+    setError(null);
+    setCompanyDetail(res.data);
+  }, [t]);
+
+  // Opening a company from a person replaces the person detail: watching one
+  // entity at a time keeps the back button's meaning unambiguous.
+  const openCompanyFromList = useCallback(
+    async (domain: string) => {
+      setDetail(null);
+      await openCompany(domain);
+    },
+    [openCompany],
   );
 
   const reload = useCallback(() => {
@@ -444,6 +614,27 @@ export function PeopleModule({
         setDetail(null);
         void loadList();
       }
+    }
+  };
+
+  // The domain is the company's immutable key; only the display name and notes
+  // are editable. An empty notes field clears the notes.
+  const submitCompanyEdit = async () => {
+    if (companyEdit === null || companyDetail === null) return;
+    const current = companyEdit;
+    const domain = companyDetail.domain;
+    setCompanyEdit(null);
+    if (
+      report(
+        await commands.updateListenCompany(
+          domain,
+          current.name.trim(),
+          current.notes.trim() === "" ? null : current.notes.trim(),
+        ),
+        "listen.company.editError",
+      )
+    ) {
+      await openCompany(domain);
     }
   };
 
@@ -537,7 +728,31 @@ export function PeopleModule({
   return (
     <div className="flex h-full flex-col">
       <header className="flex shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card px-6 py-4">
-        {detail ? (
+        {companyDetail ? (
+          <>
+            <KiwordButton
+              variant="ghost"
+              size="sm"
+              onClick={() => setCompanyDetail(null)}
+              aria-label={t("listen.people.back")}
+            >
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+              {t("listen.people.back")}
+            </KiwordButton>
+            <div className="flex min-w-0 items-center gap-2">
+              <Building2
+                className="h-5 w-5 shrink-0 text-kw-text-secondary"
+                aria-hidden="true"
+              />
+              <h2 className="truncate font-kw-display text-lg font-semibold text-kw-text-primary">
+                {companyDetail.name}
+              </h2>
+              <span className="shrink-0 rounded-kw-full bg-kw-bg-page px-2 py-0.5 text-xs text-kw-text-secondary">
+                {companyDetail.domain}
+              </span>
+            </div>
+          </>
+        ) : detail ? (
           <>
             <KiwordButton
               variant="ghost"
@@ -578,6 +793,16 @@ export function PeopleModule({
                   ))}
                 </select>
               )}
+              {/* The filter narrows the list; this opens the chosen company. */}
+              {company !== "all" && (
+                <KiwordButton
+                  variant="outline"
+                  onClick={() => void openCompany(company)}
+                >
+                  <Building2 className="h-4 w-4" aria-hidden="true" />
+                  {t("listen.company.view")}
+                </KiwordButton>
+              )}
               <KiwordButton onClick={() => setDialog({ kind: "create", name: "" })}>
                 <UserPlus className="h-4 w-4" aria-hidden="true" />
                 {t("listen.people.add")}
@@ -596,7 +821,22 @@ export function PeopleModule({
             {error}
           </p>
         )}
-        {detail ? (
+        {companyDetail ? (
+          <CompanyView
+            detail={companyDetail}
+            onEdit={() =>
+              setCompanyEdit({
+                name: companyDetail.name,
+                notes: companyDetail.notes ?? "",
+              })
+            }
+            onOpenPerson={(personId) => {
+              setCompanyDetail(null);
+              void openDetail(personId);
+            }}
+            onOpenMeeting={(meetingId) => onOpenMeeting?.(meetingId)}
+          />
+        ) : detail ? (
           <PersonDetailView
             detail={detail}
             mergeTargets={mergeTargets}
@@ -614,7 +854,11 @@ export function PeopleModule({
             {t(company === "all" ? "listen.people.empty" : "listen.people.noResults")}
           </p>
         ) : (
-          <PeopleList people={visible} onOpen={(id) => void openDetail(id)} />
+          <PeopleList
+            people={visible}
+            onOpen={(id) => void openDetail(id)}
+            onOpenCompany={(domain) => void openCompanyFromList(domain)}
+          />
         )}
       </div>
 
@@ -791,6 +1035,78 @@ export function PeopleModule({
             </KiwordButton>
             <KiwordButton variant="danger" onClick={() => void submit()}>
               {t("listen.speakers.deleteConfirmAction")}
+            </KiwordButton>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        isOpen={companyEdit !== null}
+        label={t("listen.company.editTitle")}
+        onClose={() => setCompanyEdit(null)}
+        className="w-full max-w-md"
+      >
+        <div className="p-6">
+          <h3 className="font-kw-display text-lg font-semibold text-kw-text-primary">
+            {t("listen.company.editTitle")}
+          </h3>
+          <label
+            htmlFor="listen-company-domain"
+            className="mt-4 block text-sm text-kw-text-secondary"
+          >
+            {t("listen.company.domainLabel")}
+          </label>
+          {/* The domain keys the company and never changes, so it is read-only. */}
+          <input
+            id="listen-company-domain"
+            type="text"
+            value={companyDetail?.domain ?? ""}
+            readOnly
+            disabled
+            className={FIELD_CLASS}
+          />
+          <label
+            htmlFor="listen-company-name"
+            className="mt-4 block text-sm text-kw-text-secondary"
+          >
+            {t("listen.company.nameLabel")}
+          </label>
+          <input
+            id="listen-company-name"
+            type="text"
+            value={companyEdit?.name ?? ""}
+            onChange={(e) =>
+              setCompanyEdit((c) => (c ? { ...c, name: e.target.value } : c))
+            }
+            autoFocus
+            className={FIELD_CLASS}
+          />
+          <label
+            htmlFor="listen-company-notes"
+            className="mt-4 block text-sm text-kw-text-secondary"
+          >
+            {t("listen.company.notesLabel")}
+          </label>
+          <textarea
+            id="listen-company-notes"
+            value={companyEdit?.notes ?? ""}
+            onChange={(e) =>
+              setCompanyEdit((c) => (c ? { ...c, notes: e.target.value } : c))
+            }
+            placeholder={t("listen.company.notesPlaceholder")}
+            className="mt-1 h-24 w-full rounded-kw-md border border-kw-border bg-kw-bg-page px-3 py-2 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
+          />
+          <div className="mt-6 flex justify-end gap-2">
+            <KiwordButton variant="outline" onClick={() => setCompanyEdit(null)}>
+              {t("listen.company.cancel")}
+            </KiwordButton>
+            <KiwordButton
+              onClick={() => void submitCompanyEdit()}
+              disabled={
+                companyEdit === null || companyEdit.name.trim().length === 0
+              }
+            >
+              {t("listen.company.save")}
             </KiwordButton>
           </div>
         </div>

@@ -2,10 +2,10 @@
 //
 // A standalone "MCP stdio <-> SQLite" bridge launched by MCP clients. It
 // shares no code with handy_core and opens `listen.db` with a busy timeout so
-// concurrent main-app writes are never lost. Exactly ten tools are exposed,
+// concurrent main-app writes are never lost. Exactly eleven tools are exposed,
 // nothing else:
 //
-// Read (8):
+// Read (9):
 // - `get_live_transcript`: segments from the meeting in progress, or from
 //   the last N minutes (default 10) of completed meetings
 // - `get_active_participants`: speakers heard in the meeting in progress, each
@@ -22,6 +22,8 @@
 // - `get_person`: one person's name and email identifiers, companies, recent
 //   meetings, open action items and frequent co-attendees (never phone,
 //   WeChat or voiceprint data)
+// - `get_company`: one company's display name, email domain, notes, its
+//   derived people, its meetings and its open action items
 //
 // Write (2, reserved for the AI agent workflow):
 // - `write_meeting_summary`: replace the whole `enhanced_summary` JSON
@@ -61,6 +63,8 @@ const PERSON_MEETING_LIMIT: i64 = 5;
 const PERSON_COOCCURRENCE_LIMIT: i64 = 5;
 /// Cap on the open action items `get_person` reports.
 const PERSON_TASK_LIMIT: i64 = 50;
+/// How many people `get_company` reports for one company.
+const COMPANY_PEOPLE_LIMIT: i64 = 50;
 /// Hard cap so a chatty meeting cannot flood the model context.
 const MAX_SEGMENTS: i64 = 500;
 /// One day in milliseconds, for inclusive "YYYY-MM-DD" end bounds.
@@ -148,6 +152,12 @@ pub struct ListActionItemsRequest {
 pub struct PersonOverviewRequest {
     /// Person id, or a name/email that resolves to exactly one person.
     pub person: PersonRef,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CompanyOverviewRequest {
+    /// Company email domain (case-insensitive) or its display name.
+    pub company: String,
 }
 
 /// Which column `search_meetings` looks at.
@@ -560,10 +570,11 @@ impl ListenServer {
         description = "Describe one kiword Listen person: their current display name, kind \
                        (person/shared), isSelf, their name and email identifiers only (phone, \
                        WeChat and voiceprint data are never returned), the companies derived \
-                       from their email domains, their most recent meetings (default 5), their \
-                       open action items as assignee or requester (capped at 50) and the people \
-                       they meet most often (default 5). Accepts an id, name or email; an \
-                       unresolvable or ambiguous value is an explicit error listing the candidates."
+                       from their email domains (each with its name and domain), their most \
+                       recent meetings (default 5), their open action items as assignee or \
+                       requester (capped at 50) and the people they meet most often (default \
+                       5). Accepts an id, name or email; an unresolvable or ambiguous value is \
+                       an explicit error listing the candidates."
     )]
     fn get_person(
         &self,
@@ -608,15 +619,25 @@ impl ListenServer {
             rows
         };
 
-        let companies: Vec<String> = {
+        // Companies are derived from the person's non-public email domains. The
+        // stored company row supplies the display name; a domain with no row
+        // yet falls back to the domain itself.
+        let companies: Vec<serde_json::Value> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT DISTINCT domain FROM person_companies \
-                     WHERE person_id = ?1 ORDER BY domain COLLATE NOCASE",
+                    "SELECT pc.domain, COALESCE(c.name, pc.domain) AS name \
+                     FROM person_companies pc \
+                     LEFT JOIN companies c ON c.domain = pc.domain \
+                     WHERE pc.person_id = ?1 ORDER BY pc.domain COLLATE NOCASE",
                 )
                 .map_err(query_err)?;
-            let rows: Vec<String> = stmt
-                .query_map(rusqlite::params![person_id], |row| row.get(0))
+            let rows: Vec<serde_json::Value> = stmt
+                .query_map(rusqlite::params![person_id], |row| {
+                    Ok(serde_json::json!({
+                        "name": row.get::<_, String>(1)?,
+                        "domain": row.get::<_, String>(0)?,
+                    }))
+                })
                 .map_err(query_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(query_err)?;
@@ -722,6 +743,112 @@ impl ListenServer {
                 "recentMeetings": recent_meetings,
                 "openActionItems": open_action_items,
                 "coAttendees": co_attendees,
+            }))
+            .map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "Describe one kiword Listen company: its display name, email domain and \
+                       notes, the people derived from that domain, its meetings (default 5, \
+                       newest first) and its open action items assigned to anyone there \
+                       (capped at 50). Accepts a domain (case-insensitive) or the company's \
+                       display name; an unknown value is an explicit error."
+    )]
+    fn get_company(
+        &self,
+        Parameters(req): Parameters<CompanyOverviewRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let conn = self.open_db()?;
+        let (domain, name, notes) = resolve_company(&conn, &req.company)?;
+
+        // People derived from the domain, name order for a stable listing.
+        let people: Vec<serde_json::Value> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT p.id, p.name FROM person_companies pc \
+                     JOIN people p ON p.id = pc.person_id \
+                     WHERE pc.domain = ?1 ORDER BY p.name COLLATE NOCASE, p.id LIMIT ?2",
+                )
+                .map_err(query_err)?;
+            let rows: Vec<serde_json::Value> = stmt
+                .query_map(rusqlite::params![domain, COMPANY_PEOPLE_LIMIT], |row| {
+                    Ok(serde_json::json!({
+                        "personId": row.get::<_, i64>(0)?,
+                        "name": row.get::<_, String>(1)?,
+                    }))
+                })
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            rows
+        };
+
+        // Meetings anyone at the company took part in, newest first.
+        let meetings: Vec<serde_json::Value> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT m.id, m.title, m.started_at \
+                     FROM person_companies pc \
+                     JOIN meeting_participants mp ON mp.person_id = pc.person_id \
+                     JOIN meetings m ON m.id = mp.meeting_id \
+                     WHERE pc.domain = ?1 ORDER BY m.started_at DESC LIMIT ?2",
+                )
+                .map_err(query_err)?;
+            let rows: Vec<serde_json::Value> = stmt
+                .query_map(rusqlite::params![domain, PERSON_MEETING_LIMIT], |row| {
+                    Ok(serde_json::json!({
+                        "meetingId": row.get::<_, i64>(0)?,
+                        "title": row.get::<_, String>(1)?,
+                        "startedAt": row.get::<_, i64>(2)?,
+                    }))
+                })
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            rows
+        };
+
+        // Open items assigned to anyone at the company, newest meeting first.
+        let open_action_items: Vec<serde_json::Value> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.id, t.text, t.assignee_name, t.requester_name, t.due_at, \
+                     m.id, m.title, m.started_at \
+                     FROM resolved_tasks t JOIN meetings m ON m.id = t.meeting_id \
+                     WHERE t.status = 'open' \
+                       AND t.assignee_person_id IN \
+                           (SELECT person_id FROM person_companies WHERE domain = ?1) \
+                     ORDER BY m.started_at DESC, t.position ASC, t.id ASC LIMIT ?2",
+                )
+                .map_err(query_err)?;
+            let rows: Vec<serde_json::Value> = stmt
+                .query_map(rusqlite::params![domain, PERSON_TASK_LIMIT], |row| {
+                    Ok(serde_json::json!({
+                        "id": row.get::<_, i64>(0)?,
+                        "task": row.get::<_, String>(1)?,
+                        "assignee": row.get::<_, Option<String>>(2)?,
+                        "requester": row.get::<_, Option<String>>(3)?,
+                        "dueAt": row.get::<_, Option<i64>>(4)?,
+                        "meetingId": row.get::<_, i64>(5)?,
+                        "meetingTitle": row.get::<_, String>(6)?,
+                        "startedAt": row.get::<_, i64>(7)?,
+                    }))
+                })
+                .map_err(query_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(query_err)?;
+            rows
+        };
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&serde_json::json!({
+                "domain": domain,
+                "name": name,
+                "notes": notes,
+                "people": people,
+                "meetings": meetings,
+                "openActionItems": open_action_items,
             }))
             .map_err(serialize_err)?,
         )]))
@@ -1245,10 +1372,12 @@ impl ServerHandler for ListenServer {
              (speech slices), search_meetings (FTS5 transcripts plus scratchpad/summary \
              search), get_live_transcript and get_active_participants (meeting in progress; \
              each heard participant carries its resolved personId for get_person), \
-             list_action_items (action items by assignee/requester/status/date across meetings) \
-             and get_person (one person's name and email identifiers, companies, recent \
+             list_action_items (action items by assignee/requester/status/date across meetings), \
+             get_person (one person's name and email identifiers, companies, recent \
              meetings, open action items and frequent co-attendees; phone, WeChat and \
-             voiceprint data are never returned). A person is named by id, name or email: an \
+             voiceprint data are never returned) and get_company (one company's name, domain, \
+             notes, derived people, meetings and open action items). A person is named by id, \
+             name or email, and a company by domain or display name: an \
              unresolvable or ambiguous reference is an error that lists the candidates, never \
              an empty result. Write \
              tools, reserved for your workflow: write_meeting_summary whole-replaces the \
@@ -1541,6 +1670,54 @@ fn resolve_person(conn: &Connection, person: &PersonRef) -> Result<i64, McpError
                 None,
             ))
         }
+    }
+}
+
+/// Resolve a company to its `(domain, name, notes)`: a stored `companies` row
+/// matches by domain (case-insensitive) or display name; a domain the person
+/// data knows but no row was stored for yet falls back to itself as the name.
+/// An unknown value is an explicit client error, never an empty result.
+fn resolve_company(
+    conn: &Connection,
+    company: &str,
+) -> Result<(String, String, Option<String>), McpError> {
+    let needle = company.trim();
+    if needle.is_empty() {
+        return Err(McpError::invalid_params("company is empty", None));
+    }
+    let stored = conn
+        .query_row(
+            "SELECT domain, name, notes FROM companies \
+             WHERE domain = ?1 COLLATE NOCASE OR name = ?1 COLLATE NOCASE \
+             ORDER BY (domain = ?1 COLLATE NOCASE) DESC, name COLLATE NOCASE LIMIT 1",
+            [needle],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(query_err)?;
+    if let Some(found) = stored {
+        return Ok(found);
+    }
+    let derived = conn
+        .query_row(
+            "SELECT DISTINCT domain FROM person_companies WHERE domain = ?1 COLLATE NOCASE LIMIT 1",
+            [needle],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(query_err)?;
+    match derived {
+        Some(domain) => Ok((domain.clone(), domain, None)),
+        None => Err(McpError::invalid_params(
+            format!("no company matches '{needle}'"),
+            None,
+        )),
     }
 }
 
@@ -1916,6 +2093,14 @@ mod tests {
         FROM person_identifiers i
         WHERE i.kind = 'email'
           AND lower(substr(i.value, instr(i.value, '@') + 1)) NOT IN (SELECT domain FROM public_mail_domains);
+        CREATE TABLE companies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            name TEXT NOT NULL,
+            notes TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
         CREATE TABLE meeting_participants (
             meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
             person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
@@ -2152,6 +2337,16 @@ mod tests {
         .expect("insert participant");
     }
 
+    /// Upsert a company row as the app's email-domain derivation writes it.
+    fn add_company(conn: &Connection, domain: &str, name: &str, notes: Option<&str>) {
+        conn.execute(
+            "INSERT INTO companies (domain, name, notes, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 0, 0)",
+            rusqlite::params![domain, name, notes],
+        )
+        .expect("insert company");
+    }
+
     fn action_items_json(server: &ListenServer, req: ListActionItemsRequest) -> serde_json::Value {
         content_json(
             server
@@ -2165,6 +2360,16 @@ mod tests {
             server
                 .get_person(Parameters(PersonOverviewRequest { person }))
                 .expect("get_person should succeed"),
+        )
+    }
+
+    fn company_json(server: &ListenServer, company: &str) -> serde_json::Value {
+        content_json(
+            server
+                .get_company(Parameters(CompanyOverviewRequest {
+                    company: company.to_string(),
+                }))
+                .expect("get_company should succeed"),
         )
     }
 
@@ -2361,14 +2566,16 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exactly_ten_tools() {
+    fn exposes_exactly_eleven_tools() {
         let tools = ListenServer::tool_router().list_all();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
+        let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
+        assert!(names.contains(&"get_company".to_string()));
         // Writing stays reserved for the two AI-workflow tools.
-        let mut write_tools: Vec<String> = tools
+        let mut write_tools: Vec<String> = names
             .iter()
-            .map(|tool| tool.name.to_string())
             .filter(|name| name.starts_with("write_"))
+            .cloned()
             .collect();
         write_tools.sort();
         assert_eq!(
@@ -2621,6 +2828,7 @@ mod tests {
             add_identifier(conn, ada, "email", "ada@gmail.com");
             add_identifier(conn, ada, "phone", "13800000000");
             add_identifier(conn, ada, "wechat", "ada_wx");
+            add_company(conn, "acme.example", "Acme, Inc.", Some("key account"));
             let alice = person_id(conn, "Alice");
             add_identifier(conn, alice, "email", "alice@gmail.com");
 
@@ -2643,8 +2851,12 @@ mod tests {
         assert_eq!(value["name"], serde_json::json!("Ada"));
         assert_eq!(value["kind"], serde_json::json!("person"));
         assert_eq!(value["isSelf"], serde_json::json!(false));
-        // Only the non-public email domain is a company.
-        assert_eq!(value["companies"], serde_json::json!(["acme.example"]));
+        // Only the non-public email domain is a company, reported with its
+        // stored display name and domain.
+        assert_eq!(
+            value["companies"],
+            serde_json::json!([{ "name": "Acme, Inc.", "domain": "acme.example" }]),
+        );
         // Every list has a cap.
         assert_eq!(
             value["recentMeetings"].as_array().expect("meetings").len(),
@@ -2679,6 +2891,103 @@ mod tests {
         // A person with only a public email has no company.
         let alice_value = person_json(&server, PersonRef::Name("Alice".into()));
         assert_eq!(alice_value["companies"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn schema_mirrors_the_companies_table() {
+        let path = temp_db_path("schema-companies");
+        let conn = Connection::open(&path).expect("create temp db");
+        conn.execute_batch(SCHEMA_SQL).expect("apply schema");
+
+        // The table exists with the columns handy_core's baseline declares.
+        let mut stmt = conn.prepare("PRAGMA table_info(companies)").expect("table_info");
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+        assert_eq!(
+            columns,
+            ["id", "domain", "name", "notes", "created_at", "updated_at"]
+        );
+
+        // `domain` is UNIQUE COLLATE NOCASE, so the same domain in a different
+        // case cannot become a second company.
+        conn.execute(
+            "INSERT INTO companies (domain, name, created_at, updated_at) \
+             VALUES ('acme.example', 'Acme', 0, 0)",
+            [],
+        )
+        .expect("insert company");
+        assert!(
+            conn.execute(
+                "INSERT INTO companies (domain, name, created_at, updated_at) \
+                 VALUES ('ACME.EXAMPLE', 'Acme', 0, 0)",
+                [],
+            )
+            .is_err(),
+            "domain must be unique case-insensitively",
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn get_company_returns_people_meetings_and_open_items() {
+        let now = now_ms();
+        let mut meeting_id = 0;
+        let path = seeded_db("company-overview", |conn| {
+            add_company(conn, "acme.example", "Acme, Inc.", Some("key account"));
+            let ada = person_id(conn, "Ada");
+            let ben = person_id(conn, "Ben");
+            add_identifier(conn, ada, "email", "ada@acme.example");
+            add_identifier(conn, ben, "email", "ben@acme.example");
+            let meeting =
+                insert_meeting_titled(conn, "meeting", "Kickoff", now - 3_600_000, Some(now - 1_800_000));
+            add_participant(conn, meeting, ada, true);
+            add_participant(conn, meeting, ben, false);
+            meeting_id = meeting;
+        });
+        let server = ListenServer::new(path);
+        write_items(&server, meeting_id, vec![
+            item("send recap", Some("Ada"), ActionItemStatus::Open),
+            item("old thing", Some("Ada"), ActionItemStatus::Done),
+        ]);
+
+        // Resolve by domain; the stored name and notes come through.
+        let value = company_json(&server, "acme.example");
+        assert_eq!(value["domain"], serde_json::json!("acme.example"));
+        assert_eq!(value["name"], serde_json::json!("Acme, Inc."));
+        assert_eq!(value["notes"], serde_json::json!("key account"));
+        // People derived from the domain, name order.
+        assert_eq!(
+            value["people"],
+            serde_json::json!([
+                { "personId": 1, "name": "Ada" },
+                { "personId": 2, "name": "Ben" },
+            ]),
+        );
+        assert_eq!(value["meetings"].as_array().expect("meetings").len(), 1);
+        assert_eq!(value["meetings"][0]["title"], serde_json::json!("Kickoff"));
+        // Only the open item is reported.
+        let items = value["openActionItems"].as_array().expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["task"], serde_json::json!("send recap"));
+
+        // A company is also addressable by its display name.
+        let by_name = company_json(&server, "acme, inc.");
+        assert_eq!(by_name["domain"], serde_json::json!("acme.example"));
+    }
+
+    #[test]
+    fn get_company_rejects_an_unknown_value() {
+        let path = seeded_db("company-unknown", |_conn| {});
+        let server = ListenServer::new(path);
+        let err = server
+            .get_company(Parameters(CompanyOverviewRequest {
+                company: "nowhere.example".into(),
+            }))
+            .expect_err("an unknown company must be an error");
+        assert!(format!("{err:?}").contains("no company matches"));
     }
 
     #[test]
@@ -3427,7 +3736,10 @@ mod tests {
 
         // The meeting in progress reads through the same resolved view.
         assert_eq!(transcript_json(&server, Some(10))["segments"][0]["speaker"], serde_json::json!("Speaker 1"));
-        assert_eq!(participants_json(&server)["participants"], serde_json::json!(["Speaker 1"]));
+        assert_eq!(
+            participants_json(&server)["participants"],
+            serde_json::json!([{ "name": "Speaker 1", "personId": null }]),
+        );
 
         // Voice material never reaches the database the MCP server reads.
         let conn = Connection::open(&path).expect("reopen temp db");
