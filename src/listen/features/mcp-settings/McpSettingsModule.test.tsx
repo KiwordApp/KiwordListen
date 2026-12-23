@@ -10,7 +10,8 @@ import type { McpStatusSnapshot } from "@/bindings";
 import { McpSettingsModule } from "./McpSettingsModule";
 
 test("batch setup retries only missing agents and never replaces a changed entry", async () => {
-  GlobalRegistrator.register();
+  // Test files share one process, so register happy-dom only when it is absent.
+  if (!globalThis.document) GlobalRegistrator.register();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   await i18n
     .use(initReactI18next)
@@ -37,7 +38,8 @@ test("batch setup retries only missing agents and never replaces a changed entry
   document.body.append(host);
   const root = createRoot(host);
   const click = async (label: string) => {
-    const button = [...host.querySelectorAll("button")].find(
+    // Modals portal to document.body, outside `host`, so search the whole body.
+    const button = [...document.body.querySelectorAll("button")].find(
       (b) => b.textContent === label || b.getAttribute("aria-label") === label,
     );
     expect(button).toBeDefined();

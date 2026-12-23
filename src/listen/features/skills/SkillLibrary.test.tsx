@@ -16,7 +16,8 @@ import {
 import { SkillsNavBadge } from "./SkillsNavBadge";
 
 test("a catalog user can browse, filter, read a prompt, configure MCP and create a skill", async () => {
-  GlobalRegistrator.register();
+  // Test files share one process, so register happy-dom only when it is absent.
+  if (!globalThis.document) GlobalRegistrator.register();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   await i18n
     .use(initReactI18next)
@@ -272,7 +273,8 @@ async function withSkillsPage(
   },
   badgeOnly = false,
 ) {
-  GlobalRegistrator.register();
+  // Test files share one process, so register happy-dom only when it is absent.
+  if (!globalThis.document) GlobalRegistrator.register();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const host = document.createElement("div");
   document.body.append(host);
@@ -596,7 +598,7 @@ test("Claude Code MCP status is reused across skills and rechecked on demand and
 });
 
 test("catalog checks skip all IPC for fresh snapshots and refresh a stale catalog once", async () => {
-  GlobalRegistrator.register();
+  if (!globalThis.document) GlobalRegistrator.register();
   try {
     const { snapshot } = skillFixture();
     const commands: string[] = [];

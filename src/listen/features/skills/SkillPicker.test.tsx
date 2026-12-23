@@ -10,7 +10,8 @@ import type { SkillSnapshot } from "@/bindings";
 import { readSkillSnapshot } from "./skillCatalogStore";
 
 test("the picker copies the installed command and links to the plaza", async () => {
-  GlobalRegistrator.register();
+  // Test files share one process, so register happy-dom only when it is absent.
+  if (!globalThis.document) GlobalRegistrator.register();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   await i18n
     .use(initReactI18next)
@@ -110,6 +111,10 @@ test("the picker copies the installed command and links to the plaza", async () 
     await act(async () => readSkillSnapshot());
     await act(async () => find("Use a skill")!.click());
     await act(async () => find("Meeting recap")!.click());
+    // McpSetup is lazy-loaded: the dynamic import settles on a macrotask, so pump
+    // the event loop until its chunk resolves before asserting its copy.
+    for (let i = 0; i < 5 && !host.textContent?.includes("Configure Codex"); i++)
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
     expect(host.textContent).toContain("Configure Codex");
     await act(async () => find("Configure Codex")!.click());
     await act(async () => find("Copy skill command")!.click());
