@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { CaptureProcess } from "@/bindings";
 import { captureSourceLabel } from "@listen/ui/utils/captureSource";
 import { CaptureAppIcon } from "@listen/ui/components/CaptureAppIcon";
-import { AppWindow, ArrowDown, Mic, MicOff, Plus, X } from "lucide-react";
+import { AppWindow, ArrowDown, FileAudio, Mic, MicOff, Plus, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import "@listen/ui/theme/variables.css";
@@ -19,7 +19,7 @@ import {
 // Mirrors listen::session::{SessionState, SessionMode} and the
 // ListenSessionStateEvent payload (bindings are regenerated in 4.6).
 type SessionState = "idle" | "recording" | "paused" | "finalizing" | "done";
-type SessionMode = "meeting" | "lecture" | "dictation";
+type SessionMode = "meeting" | "lecture" | "dictation" | "import";
 
 interface ListenSessionStateEvent {
   mic_unavailable?: boolean;
@@ -754,8 +754,13 @@ const StatusOverlay: React.FC = () => {
       </span>
     ) : null;
 
-  const hasMic = mode != null && mode !== "lecture";
-  const hasApp = mode != null && (mode !== "dictation" || source != null);
+  // An import transcribes a decoded file rather than a live capture: it has
+  // no microphone or app track, so the pill shows a single file icon instead
+  // of the mic/app pair (which would wrongly read as "recording").
+  const isImport = mode === "import";
+  const hasMic = !isImport && mode != null && mode !== "lecture";
+  const hasApp =
+    !isImport && mode != null && (mode !== "dictation" || source != null);
   const sourceLabel = mode
     ? captureSourceLabel(t, mode, source, true, micUnavailable)
     : "";
@@ -892,16 +897,22 @@ const StatusOverlay: React.FC = () => {
             aria-label={sourceLabel}
             title={sourceLabel}
           >
-            {hasMic &&
-              (micBadge ??
-                (micUnavailable ? <MicOff size={16} /> : <Mic size={16} />))}
-            {hasMic && hasApp && <Plus size={10} aria-hidden="true" />}
-            {hasApp &&
-              (source ? (
-                <CaptureAppIcon app={source} size={19} />
-              ) : (
-                <AppWindow size={18} />
-              ))}
+            {isImport ? (
+              <FileAudio size={16} aria-hidden="true" />
+            ) : (
+              <>
+                {hasMic &&
+                  (micBadge ??
+                    (micUnavailable ? <MicOff size={16} /> : <Mic size={16} />))}
+                {hasMic && hasApp && <Plus size={10} aria-hidden="true" />}
+                {hasApp &&
+                  (source ? (
+                    <CaptureAppIcon app={source} size={19} />
+                  ) : (
+                    <AppWindow size={18} />
+                  ))}
+              </>
+            )}
           </span>
         )}
         <button
