@@ -1,16 +1,20 @@
-.skill-workspace {
+.skill-module {
   height: 100%;
   min-width: 0;
-  overflow: auto;
+  overflow: hidden;
+  /* The module (not just the scroll area) is the query container so the fixed
+     header and the list respond to the same width. */
   container-type: inline-size;
-  padding: clamp(16px, 3vw, 40px);
   color: var(--kw-text-primary);
 }
-.skill-workspace > * {
-  max-width: 1060px;
-  margin-inline: auto;
+.skill-workspace {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* Matches the header's 24px so content and title share one left edge and
+     the blocks fill the content area instead of sitting in a centered column. */
+  padding: 24px;
 }
-.skill-page-heading,
 .skill-sync,
 .skill-nav,
 .skill-prompt-panel header,
@@ -21,11 +25,9 @@
   gap: 10px;
   flex-wrap: wrap;
 }
-.skill-page-heading,
 .skill-prompt-panel header {
   justify-content: space-between;
 }
-.skill-page-heading h2,
 .skill-personal-title {
   font-size: clamp(24px, 3vw, 34px);
   font-weight: 650;
@@ -173,7 +175,6 @@
 }
 .skill-detail,
 .skill-editor {
-  max-width: 800px;
   margin-top: 20px;
   overflow-wrap: anywhere;
 }
