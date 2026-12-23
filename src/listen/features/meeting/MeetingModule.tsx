@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  ArrowLeft,
   FileAudio,
   HelpCircle,
   Loader2,
@@ -36,6 +37,7 @@ import {
   stampCaptionSpeaker,
 } from "@listen/ui/utils/captionSpeaker";
 import { ApplicationPicker } from "./ApplicationPicker";
+import { CustomWordsCard } from "./CustomWords";
 import { RecordActionItems } from "@listen/features/record/RecordActionItems";
 import { RecordNote } from "@listen/features/record/RecordNote";
 import { RecordSummary } from "@listen/features/record/RecordSummary";
@@ -84,6 +86,13 @@ interface MeetingModuleProps {
   /** Reports whether a live session is on screen, so the shell can hide its
    *  navigation and give the transcript the full width. */
   onImmersiveChange?: (immersive: boolean) => void;
+  /** Closes the dictation view and returns to the Home list. Provided when the
+   *  module is hosted as a Home sub-view; a live session keeps recording in
+   *  the background, so leaving only detaches the view. */
+  onBack?: () => void;
+  /** The Space a session started here is filed into (`null` = "My Notes").
+   *  Set when the user opens a Space before starting a new meeting. */
+  initialFolderId?: number | null;
 }
 
 export function MeetingModule({
@@ -92,6 +101,8 @@ export function MeetingModule({
   pendingImportPath = null,
   onImportPathConsumed,
   onImmersiveChange,
+  onBack,
+  initialFolderId = null,
 }: MeetingModuleProps) {
   const { t } = useTranslation();
 
@@ -509,8 +520,10 @@ export function MeetingModule({
     }
     // Loopback modes always have a selection here (gated above); dictation
     // passes the picked app only when one is selected (optional loopback).
+    // A Space opened before starting a new meeting files it there (task 4.3);
+    // otherwise the session starts unfiled ("My Notes").
     const pid = selected?.process_id ?? null;
-    const res = await commands.startListenSession(mode, pid);
+    const res = await commands.startListenSession(mode, pid, initialFolderId);
     if (res.status === "error") {
       setPending(null);
       if (res.error.includes("no longer available")) {
@@ -656,6 +669,17 @@ export function MeetingModule({
   return (
     <div className="flex h-full flex-col">
       <header className="flex shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card px-6 py-4">
+        {onBack && (
+          <KiwordButton
+            variant="ghost"
+            size="sm"
+            onClick={onBack}
+            aria-label={t("listen.history.back")}
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            {t("listen.history.back")}
+          </KiwordButton>
+        )}
         <h2 className="font-kw-display text-lg font-semibold text-kw-text-primary">
           {t("listen.app.nav.dictation")}
         </h2>
@@ -1065,6 +1089,13 @@ export function MeetingModule({
               </div>
             </div>
           </KiwordCard>
+        )}
+
+        {/* The custom-vocabulary editor lives on the Dictation page now, next
+            to the recording controls, so it is only shown when no session is
+            active (idle/done). It replaced the standalone Home page. */}
+        {!activeState && state !== "finalizing" && (
+          <CustomWordsCard className="mt-4 w-full max-w-xl" />
         )}
       </div>
 

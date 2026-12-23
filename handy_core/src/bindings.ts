@@ -1273,6 +1273,95 @@ async getListenPerson(personId: number) : Promise<Result<PersonDetail, string>> 
 }
 },
 /**
+ * The company directory (D5): every company linked to at least one person.
+ */
+async listListenCompanies() : Promise<Result<CompanySummary[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_listen_companies") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Everything the company view shows for one company, keyed by its domain (D5/D6).
+ */
+async getListenCompany(domain: string) : Promise<Result<CompanyDetail, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_listen_company", { domain }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Update a company's display name and notes (D4); the domain is immutable.
+ */
+async updateListenCompany(domain: string, name: string, notes: string | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_listen_company", { domain, name, notes }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Every Space (sidebar collections), by name. "My Notes" is the absence of a
+ * Space, so the built-in item is not in this list.
+ */
+async listListenSpaces() : Promise<Result<Space[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_listen_spaces") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Create a Space and return it; a duplicate name is rejected.
+ */
+async createListenSpace(name: string) : Promise<Result<Space, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("create_listen_space", { name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Rename a Space; its meetings follow because they key on its id.
+ */
+async renameListenSpace(spaceId: number, name: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("rename_listen_space", { spaceId, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Delete a Space; its meetings fall back to "My Notes".
+ */
+async deleteListenSpace(spaceId: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_listen_space", { spaceId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Move a meeting into a Space (`Some`) or back to "My Notes" (`None`).
+ */
+async setListenMeetingSpace(meetingId: number, spaceId: number | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_listen_meeting_space", { meetingId, spaceId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * What merging one person into another would fold in (D4): the meetings and
  * identifiers the UI shows in the confirm dialog before `listen_merge_speakers`.
  */
@@ -1694,9 +1783,9 @@ async listListenCaptureProcesses(kind: CaptureProcessKind) : Promise<Result<Capt
     else return { status: "error", error: e  as any };
 }
 },
-async startListenSession(mode: SessionMode, processId: number | null) : Promise<Result<null, string>> {
+async startListenSession(mode: SessionMode, processId: number | null, folderId: number | null) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("start_listen_session", { mode, processId }) };
+    return { status: "ok", data: await TAURI_INVOKE("start_listen_session", { mode, processId, folderId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2192,6 +2281,25 @@ claude_code: boolean;
 workbuddy: boolean }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 /**
+ * Everything the company view shows for one company (D5/D6): the editable
+ * name/notes plus the derived people, meetings and open action items.
+ */
+export type CompanyDetail = { id: number; domain: string; name: string; notes: string | null; people: CompanyPerson[]; meetings: MeetingSummary[]; tasks: TaskDebt[] }
+/**
+ * One person linked to a company, derived from their email domain.
+ */
+export type CompanyPerson = { id: number; name: string }
+/**
+ * A company as seen from a person: the display name and the domain it is keyed
+ * by (the domain is what links the two, and never changes).
+ */
+export type CompanyRef = { name: string; domain: string }
+/**
+ * One row of the company directory: the stable id, the canonical domain and the
+ * editable display name.
+ */
+export type CompanySummary = { id: number; domain: string; name: string }
+/**
  * One directory entry as seen by the UI. `kind` is 'person' or 'shared' (a
  * meeting-room account behind several people); `is_self` marks the local user;
  * `emails` are the addresses the user typed by hand (D4).
@@ -2471,7 +2579,13 @@ bound_score: number | null }
 /**
  * List/search row for the History module (FR-11): one finished session.
  */
-export type MeetingSummary = { id: number; mode: string; title: string; started_at: number; ended_at: number | null; segment_count: number }
+export type MeetingSummary = { id: number; mode: string; title: string; started_at: number; ended_at: number | null; segment_count: number; 
+/**
+ * The Space the meeting is filed in, or `None` for "My Notes" (the
+ * unfiled default). Carried on the list row so the UI can filter by
+ * Space without a second lookup.
+ */
+folder_id: number | null }
 /**
  * What a merge would fold in, shown before the user confirms (D4): the
  * meetings that will also list the survivor and how many identifiers move.
@@ -2558,7 +2672,7 @@ export type PersonCooccurrence = { person_id: number; name: string; meetings: nu
  * companies, the meetings they joined (including ones they stayed silent in),
  * their open action items in either direction and the people they meet most.
  */
-export type PersonDetail = { id: number; name: string; kind: string; is_self: boolean; identifiers: PersonIdentifier[]; companies: string[]; meetings: MeetingSummary[]; tasks: TaskDebt[]; cooccurrences: PersonCooccurrence[] }
+export type PersonDetail = { id: number; name: string; kind: string; is_self: boolean; identifiers: PersonIdentifier[]; companies: CompanyRef[]; meetings: MeetingSummary[]; tasks: TaskDebt[]; cooccurrences: PersonCooccurrence[] }
 /**
  * One identifier of a person shown on the People page detail (D4). Only `name`
  * and `email` are exposed; phone, wechat and voice data never reach the UI.
@@ -2690,6 +2804,13 @@ export type SkillSnapshot = { cache: Cache | null; records: Records; intact: str
  */
 customDir: string }
 export type SoundTheme = "marimba" | "pop" | "custom"
+/**
+ * A named Space (a project or subject several meetings belong to), stored as
+ * an `entities(entity_type='folder')` row. The built-in "My Notes" is not a
+ * row at all: it is the absence of a Space (`meetings.folder_id IS NULL`), so
+ * it can never be renamed or deleted.
+ */
+export type Space = { id: number; name: string }
 /**
  * Speaker-attribution grey release (design D10). `off` keeps UIA attribution
  * (plus the near-end voiced threshold); `shadow` computes and records the
