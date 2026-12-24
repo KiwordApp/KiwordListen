@@ -531,8 +531,9 @@ fn manual_remove_command() -> String {
 }
 
 /// Locates the Claude Code CLI on PATH, probing the native executable before
-/// the npm shim (the same names the `Clients` detection uses).
-fn resolve_cli(name: &str) -> Option<PathBuf> {
+/// the npm shim (the same names the `Clients` detection uses). Shared with the
+/// Home command bar's send path (design D4).
+pub(super) fn resolve_cli(name: &str) -> Option<PathBuf> {
     let names = if cfg!(windows) {
         vec![format!("{name}.exe"), format!("{name}.cmd")]
     } else {

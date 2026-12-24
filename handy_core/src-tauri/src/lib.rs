@@ -908,6 +908,8 @@ pub fn run(cli_args: CliArgs) {
             listen::claude_connect::get_mcp_manual_config,
             listen::agent_bar::list_codex_sessions,
             listen::agent_bar::send_codex_command,
+            listen::claude_bar::list_claude_sessions,
+            listen::claude_bar::send_claude_command,
             listen::commands::list_listen_capture_processes,
             listen::commands::start_listen_session,
             listen::commands::start_listen_import_session,

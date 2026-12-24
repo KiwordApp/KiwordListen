@@ -37,6 +37,19 @@ pub struct CodexSession {
     pub name: String,
     /// Last update time recorded by Codex (RFC 3339, UTC).
     pub updated_at: String,
+    /// Last segment of the thread's working directory, so the selector can
+    /// group sessions by project (design D10). Empty when the directory has no
+    /// usable last segment.
+    pub project: String,
+}
+
+/// The last segment of a filesystem path, for either separator, so a working
+/// directory becomes the project name shown in the selector (design D10). A
+/// path with no usable segment (empty or separator-only) yields `None`.
+pub(super) fn last_path_segment(path: &str) -> Option<String> {
+    path.rsplit(|c| c == '/' || c == '\\')
+        .find(|segment| !segment.is_empty())
+        .map(str::to_string)
 }
 
 /// The Codex home: `CODEX_HOME` when set, else `~/.codex` (the same
@@ -63,7 +76,7 @@ fn sessions_in_catalog(db: &Path) -> Vec<CodexSession> {
     // bar still shows its empty state if the wait runs out.
     let _ = conn.busy_timeout(Duration::from_millis(500));
     let Ok(mut statement) = conn.prepare(
-        "SELECT thread_id, display_title, source_recency_at \
+        "SELECT thread_id, display_title, source_recency_at, cwd \
          FROM local_thread_catalog \
          WHERE missing_candidate = 0 AND cwd IS NOT NULL \
          ORDER BY source_recency_at DESC",
@@ -75,15 +88,17 @@ fn sessions_in_catalog(db: &Path) -> Vec<CodexSession> {
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, f64>(2)?,
+            row.get::<_, String>(3)?,
         ))
     }) else {
         return Vec::new();
     };
     rows.filter_map(Result::ok)
-        .map(|(id, name, recency)| CodexSession {
+        .map(|(id, name, recency, cwd)| CodexSession {
             id,
             name,
             updated_at: rfc3339_from_epoch_seconds(recency),
+            project: last_path_segment(&cwd).unwrap_or_default(),
         })
         .collect()
 }
@@ -116,6 +131,10 @@ pub struct CodexSessionList {
     /// Candidate sessions, newest first (empty when the catalogue is
     /// unavailable).
     pub sessions: Vec<CodexSession>,
+    /// Whether a supported native Codex CLI is installed (design D9). The bar
+    /// reports an uninstalled CLI and blocks sending to it, so the user sees
+    /// the reason before typing instead of only after a failed send.
+    pub cli_installed: bool,
 }
 
 /// Candidate Codex sessions for the command bar, newest first. An unavailable
@@ -131,6 +150,9 @@ pub async fn list_codex_sessions(app: AppHandle) -> CodexSessionList {
     CodexSessionList {
         home: home.map(|path| path.to_string_lossy().into_owned()),
         sessions,
+        // The same signal the send path uses: no resolved native executable is
+        // exactly "CLI unavailable" (design D3, D9).
+        cli_installed: resolve_native_codex().is_some(),
     }
 }
 
@@ -457,6 +479,29 @@ mod tests {
         assert_eq!(sessions[0].name, "Newer");
         // Epoch seconds become an RFC 3339 (UTC) instant the bar can parse.
         assert_eq!(sessions[0].updated_at, "2026-12-23T04:26:40Z");
+        // The working directory's last segment becomes the project name.
+        assert_eq!(sessions[0].project, "project");
+    }
+
+    #[test]
+    fn takes_the_last_path_segment_for_either_separator() {
+        // A project name is the last segment of the session's directory,
+        // whichever separator the store recorded (design D10).
+        assert_eq!(
+            last_path_segment("C:/Documents/Demo/TomatoAnimation"),
+            Some("TomatoAnimation".to_string())
+        );
+        assert_eq!(
+            last_path_segment("C:\\Documents\\Demo\\TomatoAnimation"),
+            Some("TomatoAnimation".to_string())
+        );
+        // A trailing separator is ignored; a path with no segment has none.
+        assert_eq!(
+            last_path_segment("C:/Documents/Demo/"),
+            Some("Demo".to_string())
+        );
+        assert_eq!(last_path_segment(""), None);
+        assert_eq!(last_path_segment("/"), None);
     }
 
     #[test]
@@ -499,6 +544,7 @@ mod tests {
             id: UUID.to_string(),
             name: "Meeting recap".to_string(),
             updated_at: "2026-12-23T00:59:20.9812244Z".to_string(),
+            project: "project".to_string(),
         }]
     }
 

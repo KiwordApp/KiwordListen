@@ -1,11 +1,21 @@
-// AgentCommandBar component tests (openspec: add-listen-agent-command-bar).
+// AgentCommandBar component tests (openspec: add-listen-claude-command-bar,
+// extending add-listen-agent-command-bar).
 //
 // Covers tasks 4.1–4.5: the rendered parts, sending a Skill invocation in one
-// click, the slash skill search, offering only installed skills, the
-// Skills-plaza shortcut, the disabled and empty states, restoring only an exact
-// home/id target, and the queued / not-queued / unknown outcomes with a single
-// submission and no automatic retry. Follows the repo's happy-dom + mockIPC
-// component-test pattern (see SkillLibrary.test.tsx).
+// click, the skill search, offering only installed skills, the Skills-plaza
+// shortcut, the disabled and empty states, restoring only an exact home/id
+// target, and the queued / not-queued / unknown outcomes with a single
+// submission and no automatic retry. Also covers the agent dropdown (design
+// D1): each agent's own sessions, installed skills, search prefix, invocation
+// syntax and remembered target (design D1, D6, D7), the block on an agent
+// whose CLI is not installed (design D9), and the project grouping of the
+// target list (design D10). Finally covers the copy fallback (design D11):
+// Enter submits, and whenever the bar cannot deliver — a missing CLI, no
+// target, or a send the CLI rejected or left unknown — the same action copies
+// the command and tells the user to paste it in. WorkBuddy, which installs
+// skills but has no send backend, is covered as copy-only (design D12).
+// Follows the repo's happy-dom + mockIPC component-test pattern (see
+// SkillLibrary.test.tsx).
 
 import { expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
@@ -21,25 +31,45 @@ import { AgentCommandBar } from "./AgentCommandBar";
 
 const bar = en.listen.agentBar;
 const HOME = "/home/user/.codex";
-const TARGET_KEY = "kiword.listen.agentBar.target";
+const CLAUDE_HOME = "/home/user/.claude";
+const TARGET_KEY = "kiword.listen.agentBar.target.codex";
+const CLAUDE_TARGET_KEY = "kiword.listen.agentBar.target.claudeCode";
 
-type Session = { id: string; name: string; updatedAt: string };
+type Session = {
+  id: string;
+  name: string;
+  updatedAt: string;
+  project: string;
+};
 
 const SESSIONS: Session[] = [
   {
     id: "aaaa1111-1111-1111-1111-111111111111",
     name: "Weekly sync",
     updatedAt: "2026-12-22T07:04:00Z",
+    project: "Myproject",
   },
   {
     id: "bbbb2222-2222-2222-2222-222222222222",
     name: "Weekly sync",
     updatedAt: "2026-12-21T02:15:00Z",
+    project: "Myproject",
   },
   {
     id: "cccc3333-3333-3333-3333-333333333333",
     name: "",
     updatedAt: "not-a-timestamp",
+    project: "Myproject",
+  },
+];
+
+/** Claude Code session ids are transcript file names, not UUIDs (design D2). */
+const CLAUDE_SESSIONS: Session[] = [
+  {
+    id: "8f3a1c2d-9e4b-4a7c-8d1e-2f3a4b5c6d7e",
+    name: "Claude notes",
+    updatedAt: "2026-12-22T07:04:00Z",
+    project: "Myproject",
   },
 ];
 
@@ -64,10 +94,17 @@ function withTarget(template: string, target: string): string {
   return template.replace("{{target}}", target);
 }
 
+/** Mirrors i18next `{{agent}}` interpolation for a single placeholder. */
+function withAgentText(template: string, agent: string): string {
+  return template.replace("{{agent}}", agent);
+}
+
 function makeSnapshot(
   options: {
     skills?: { id: string; name: string }[];
     registered?: string[];
+    claudeRegistered?: string[];
+    workbuddyRegistered?: string[];
     custom?: { id: string; body: string }[];
   } = {},
 ) {
@@ -98,9 +135,23 @@ function makeSnapshot(
       codex_desktop: false,
       claude_desktop: false,
       claude_code: false,
+      workbuddy: false,
     },
     registrations: Object.fromEntries(
-      (options.registered ?? []).map((id) => [id, { codexIntact: true }]),
+      Array.from(
+        new Set([
+          ...(options.registered ?? []),
+          ...(options.claudeRegistered ?? []),
+          ...(options.workbuddyRegistered ?? []),
+        ]),
+      ).map((id) => [
+        id,
+        {
+          codexIntact: (options.registered ?? []).includes(id),
+          claudeCodeIntact: (options.claudeRegistered ?? []).includes(id),
+          workbuddyIntact: (options.workbuddyRegistered ?? []).includes(id),
+        },
+      ]),
     ),
     customSkills: (options.custom ?? []).map((skill) => ({
       id: skill.id,
@@ -123,7 +174,12 @@ async function withBar(
   setup: {
     snapshot: Snapshot;
     sessions: Session[];
+    claudeSessions?: Session[];
+    claudeHome?: string | null;
+    codexCliInstalled?: boolean;
+    claudeCliInstalled?: boolean;
     seedTarget?: { home: string | null; id: string };
+    seedClaudeTarget?: { home: string | null; id: string };
     onOpenSkills?: () => void;
   },
   verify: (host: HTMLElement) => Promise<void>,
@@ -144,10 +200,26 @@ async function withBar(
     if (setup.seedTarget)
       localStorage.setItem(TARGET_KEY, JSON.stringify(setup.seedTarget));
     else localStorage.removeItem(TARGET_KEY);
+    if (setup.seedClaudeTarget)
+      localStorage.setItem(
+        CLAUDE_TARGET_KEY,
+        JSON.stringify(setup.seedClaudeTarget),
+      );
+    else localStorage.removeItem(CLAUDE_TARGET_KEY);
     mockIPC(async (cmd, args) => {
       if (cmd === "listen_skill_snapshot") return setup.snapshot;
       if (cmd === "list_codex_sessions")
-        return { home: HOME, sessions: setup.sessions };
+        return {
+          home: HOME,
+          sessions: setup.sessions,
+          cliInstalled: setup.codexCliInstalled ?? true,
+        };
+      if (cmd === "list_claude_sessions")
+        return {
+          home: setup.claudeHome ?? CLAUDE_HOME,
+          sessions: setup.claudeSessions ?? [],
+          cliInstalled: setup.claudeCliInstalled ?? true,
+        };
       return handle(cmd, args);
     });
     await act(async () => {
@@ -182,12 +254,32 @@ async function clickButton(host: Element, text: string) {
   await act(async () => button!.click());
 }
 
+/** The agent dropdown and the target picker each open a listbox, so each is
+ *  addressed by its own label (design D1, D5). */
+function agentTrigger(host: Element) {
+  return host.querySelector<HTMLButtonElement>(
+    `button[aria-haspopup="listbox"][aria-label="${bar.agentLabel}"]`,
+  )!;
+}
+
+function targetTrigger(host: Element) {
+  return host.querySelector<HTMLButtonElement>(
+    `button[aria-haspopup="listbox"][aria-label="${bar.targetLabel}"]`,
+  )!;
+}
+
+/** Opens the agent dropdown and clicks the option with this display name. */
+async function switchTo(host: Element, name: string) {
+  await act(async () => agentTrigger(host).click());
+  const option = Array.from(
+    host.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+  ).find((button) => button.textContent === name)!;
+  await act(async () => option.click());
+}
+
 /** Opens the target listbox and clicks the option at `index` (design D5). */
 async function selectSession(host: Element, index: number) {
-  const trigger = host.querySelector<HTMLButtonElement>(
-    'button[aria-haspopup="listbox"]',
-  )!;
-  await act(async () => trigger.click());
+  await act(async () => targetTrigger(host).click());
   const option = host.querySelectorAll<HTMLButtonElement>('[role="option"]')[
     index
   ]!;
@@ -196,9 +288,7 @@ async function selectSession(host: Element, index: number) {
 
 /** The trigger shows the selected title, or the placeholder when none is set. */
 function triggerLabel(host: Element) {
-  return host.querySelector<HTMLButtonElement>(
-    'button[aria-haspopup="listbox"]',
-  )!.textContent;
+  return targetTrigger(host).textContent;
 }
 
 async function typeInput(host: Element, value: string) {
@@ -214,6 +304,22 @@ async function typeInput(host: Element, value: string) {
 
 function inputValue(host: Element) {
   return host.querySelector<HTMLInputElement>("input")!.value;
+}
+
+/** Installs a clipboard spy and returns the texts it was asked to write, so a
+ *  copy fallback can be asserted (design D11). */
+function stubClipboard() {
+  const writes: string[] = [];
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: (text: string) => {
+        writes.push(text);
+        return Promise.resolve();
+      },
+    },
+  });
+  return writes;
 }
 
 // Let async invoke handlers and their continuations settle.
@@ -233,11 +339,11 @@ test("renders the target selector, skills, command input and send action", async
   await withBar({ snapshot, sessions: SESSIONS }, async (host) => {
     const region = host.querySelector("[role=region]");
     expect(region?.getAttribute("aria-label")).toBe(bar.title);
-    const trigger = host.querySelector('button[aria-haspopup="listbox"]');
+    const trigger = targetTrigger(host);
     expect(trigger).toBeDefined();
     expect(triggerLabel(host)).toBe(bar.selectSession);
     // Opening the listbox reveals one option per candidate session.
-    await act(async () => (trigger as HTMLButtonElement).click());
+    await act(async () => trigger.click());
     expect(host.querySelectorAll('[role="option"]').length).toBe(
       SESSIONS.length,
     );
@@ -247,6 +353,48 @@ test("renders the target selector, skills, command input and send action", async
       host.querySelector(`input[aria-label="${bar.inputLabel}"]`),
     ).toBeDefined();
     expect(findButton(host, bar.send)).toBeDefined();
+  });
+});
+
+test("groups the target list by project, newest project first", async () => {
+  const snapshot = makeSnapshot({});
+  const mixed: Session[] = [
+    {
+      id: "p1-a",
+      name: "Alpha one",
+      updatedAt: "2026-12-22T07:00:00Z",
+      project: "Alpha",
+    },
+    {
+      id: "p2-a",
+      name: "Beta one",
+      updatedAt: "2026-12-22T06:00:00Z",
+      project: "Beta",
+    },
+    {
+      id: "p1-b",
+      name: "Alpha two",
+      updatedAt: "2026-12-22T05:00:00Z",
+      project: "Alpha",
+    },
+  ];
+  await withBar({ snapshot, sessions: mixed }, async (host) => {
+    await act(async () => targetTrigger(host).click());
+    // Each project heads its own section, in first-appearance (recency) order.
+    const groups = Array.from(host.querySelectorAll('[role="group"]'));
+    expect(groups.map((group) => group.getAttribute("aria-label"))).toEqual([
+      "Alpha",
+      "Beta",
+    ]);
+    // Sessions keep their recency order inside a section.
+    const options = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    );
+    expect(options.map((option) => option.children[0].textContent)).toEqual([
+      "Alpha one",
+      "Alpha two",
+      "Beta one",
+    ]);
   });
 });
 
@@ -369,18 +517,22 @@ test("a skill click queues its invocation into the selected session", async () =
   );
 });
 
-test("send waits for a target session and non-blank text", async () => {
+test("the send action sends with a target and copies without one", async () => {
   const snapshot = makeSnapshot({});
   await withBar({ snapshot, sessions: SESSIONS }, async (host) => {
-    const send = findButton(host, bar.send)!;
-    expect(send.disabled).toBe(true); // nothing selected, empty input
+    // Nothing selected, empty input: nothing to send or copy.
+    expect(findButton(host, bar.send)!.disabled).toBe(true);
+    // Text but no target: the same action copies instead of sending.
     await typeInput(host, "do the thing");
-    expect(send.disabled).toBe(true); // text but no target
+    expect(findButton(host, bar.send)).toBeUndefined();
+    expect(findButton(host, bar.copy)!.disabled).toBe(false);
     expect(host.textContent).toContain(bar.needTarget);
+    // Target and text: it becomes the send action again.
     await selectSession(host, 0);
-    expect(send.disabled).toBe(false); // target and text
+    expect(findButton(host, bar.send)!.disabled).toBe(false);
+    // Blank text: nothing to send or copy.
     await typeInput(host, "   ");
-    expect(send.disabled).toBe(true); // blank text
+    expect(findButton(host, bar.send)!.disabled).toBe(true);
   });
 });
 
@@ -390,10 +542,10 @@ test("an empty session list shows the empty state and blocks sending", async () 
     registered: ["recap"],
   });
   await withBar({ snapshot, sessions: [] }, async (host) => {
-    expect(host.textContent).toContain(bar.noSessions);
-    const trigger = host.querySelector<HTMLButtonElement>(
-      'button[aria-haspopup="listbox"]',
-    )!;
+    expect(host.textContent).toContain(
+      withAgentText(bar.noSessions, bar.agentCodex),
+    );
+    const trigger = targetTrigger(host);
     expect(trigger.disabled).toBe(true); // no candidates to pick from
     expect(triggerLabel(host)).toBe(bar.selectSession);
     expect(findButton(host, bar.send)!.disabled).toBe(true);
@@ -415,9 +567,7 @@ test("restores a remembered target on an exact home and id match", async () => {
       // The remembered id still restores even though its row moved; the trigger
       // shows that session's title.
       expect(triggerLabel(host)).toBe(SESSIONS[0].name);
-      const trigger = host.querySelector<HTMLButtonElement>(
-        'button[aria-haspopup="listbox"]',
-      )!;
+      const trigger = targetTrigger(host);
       await act(async () => trigger.click());
       const options = Array.from(
         host.querySelectorAll<HTMLButtonElement>('[role="option"]'),
@@ -588,10 +738,7 @@ test("a pending send submits once, locks the target and preserves later edits", 
         send.click();
       });
       // The target is locked while one submission is in flight.
-      expect(
-        host.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]')!
-          .disabled,
-      ).toBe(true);
+      expect(targetTrigger(host).disabled).toBe(true);
       await typeInput(host, "edited while waiting");
       await act(async () => {
         finishSend({ kind: "queued" });
@@ -611,3 +758,371 @@ test("a pending send submits once, locks the target and preserves later edits", 
     },
   );
 });
+
+test("the agent picker is a dropdown listing every agent, the current one selected", async () => {
+  const snapshot = makeSnapshot({});
+  await withBar({ snapshot, sessions: SESSIONS }, async (host) => {
+    // Collapsed, the dropdown shows the current agent.
+    expect(agentTrigger(host).textContent).toBe(bar.agentCodex);
+    await act(async () => agentTrigger(host).click());
+    const options = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    );
+    // One entry per agent the skill install also supports (design D1, D12), so
+    // another agent is another entry, including the copy-only WorkBuddy.
+    expect(options.map((option) => option.textContent)).toEqual([
+      bar.agentCodex,
+      bar.agentClaudeCode,
+      bar.agentWorkbuddy,
+    ]);
+    expect(options[0].getAttribute("aria-selected")).toBe("true");
+    expect(options[1].getAttribute("aria-selected")).toBe("false");
+  });
+});
+
+test("switches to Claude Code: its own sessions and its own skill invocation", async () => {
+  const snapshot = makeSnapshot({
+    skills: [{ id: "recap", name: "Meeting recap" }],
+    claudeRegistered: ["recap"],
+  });
+  const sent: { sessionId: string; message: string }[] = [];
+  await withBar(
+    {
+      snapshot,
+      sessions: SESSIONS,
+      claudeSessions: CLAUDE_SESSIONS,
+      claudeHome: CLAUDE_HOME,
+    },
+    async (host) => {
+      // Codex is the default agent, so nothing is selected before the switch.
+      expect(triggerLabel(host)).toBe(bar.selectSession);
+      await switchTo(host, bar.agentClaudeCode);
+      // Claude lists its own sessions, not Codex's.
+      await selectSession(host, 0);
+      expect(triggerLabel(host)).toBe(CLAUDE_SESSIONS[0].name);
+      // The Skill button sends Claude's own invocation `/<id>`.
+      await clickButton(host, "Meeting recap");
+      await flush();
+      // Typed text goes to the same Claude session through the Claude command.
+      await typeInput(host, "hello claude");
+      await clickButton(host, bar.send);
+      await flush();
+      expect(sent).toEqual([
+        { sessionId: CLAUDE_SESSIONS[0].id, message: "/recap" },
+        { sessionId: CLAUDE_SESSIONS[0].id, message: "hello claude" },
+      ]);
+    },
+    (cmd, args) => {
+      if (cmd === "send_claude_command") {
+        sent.push(args as { sessionId: string; message: string });
+        return { kind: "queued" };
+      }
+      throw new Error(cmd);
+    },
+  );
+});
+
+test("offers each agent only the skills installed for it", async () => {
+  const snapshot = makeSnapshot({
+    skills: [
+      { id: "recap", name: "Meeting recap" },
+      { id: "draft", name: "Draft follow-up" },
+    ],
+    registered: ["recap"],
+    claudeRegistered: ["draft"],
+  });
+  await withBar(
+    { snapshot, sessions: SESSIONS, claudeSessions: CLAUDE_SESSIONS },
+    async (host) => {
+      // Codex offers only the skill installed for Codex.
+      expect(findButton(host, "Meeting recap")).toBeDefined();
+      expect(findButton(host, "Draft follow-up")).toBeUndefined();
+      // Claude Code offers only the skill installed for Claude Code.
+      await switchTo(host, bar.agentClaudeCode);
+      expect(findButton(host, "Draft follow-up")).toBeDefined();
+      expect(findButton(host, "Meeting recap")).toBeUndefined();
+    },
+  );
+});
+
+test("Claude Code searches with @ and fills a /invocation, while / stays a message", async () => {
+  const snapshot = makeSnapshot({
+    skills: [{ id: "recap", name: "Meeting recap" }],
+    claudeRegistered: ["recap"],
+  });
+  const sent: { sessionId: string; message: string }[] = [];
+  await withBar(
+    { snapshot, sessions: SESSIONS, claudeSessions: CLAUDE_SESSIONS },
+    async (host) => {
+      await switchTo(host, bar.agentClaudeCode);
+      await selectSession(host, 0);
+      // "/recap" is a plain message for Claude, not a search: no list, sendable.
+      await typeInput(host, "/recap");
+      expect(host.querySelectorAll('[role="option"]')).toHaveLength(0);
+      expect(findButton(host, bar.send)!.disabled).toBe(false);
+      // "@rec" opens the skill search; Enter fills the "/recap" invocation.
+      await typeInput(host, "@rec");
+      const options = Array.from(
+        host.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+      );
+      expect(options).toHaveLength(1);
+      expect(options[0].textContent).toBe("Meeting recap");
+      await act(async () => {
+        Simulate.keyDown(host.querySelector("input")!, { key: "Enter" });
+      });
+      await flush();
+      expect(inputValue(host)).toBe("/recap ");
+      await clickButton(host, bar.send);
+      await flush();
+      expect(sent).toEqual([
+        { sessionId: CLAUDE_SESSIONS[0].id, message: "/recap" },
+      ]);
+    },
+    (cmd, args) => {
+      if (cmd === "send_claude_command") {
+        sent.push(args as { sessionId: string; message: string });
+        return { kind: "queued" };
+      }
+      throw new Error(cmd);
+    },
+  );
+});
+
+test("switching agents clears the draft and any outcome", async () => {
+  const snapshot = makeSnapshot({});
+  const queuedText = withTarget(bar.queued, describe(SESSIONS[0]));
+  await withBar(
+    { snapshot, sessions: SESSIONS, claudeSessions: CLAUDE_SESSIONS },
+    async (host) => {
+      await selectSession(host, 0);
+      await typeInput(host, "draft text");
+      await clickButton(host, bar.send);
+      await flush();
+      expect(host.textContent).toContain(queuedText);
+      await switchTo(host, bar.agentClaudeCode);
+      // The draft and the outcome belonged to Codex; Claude has no target yet.
+      expect(host.textContent).not.toContain(queuedText);
+      expect(inputValue(host)).toBe("");
+      expect(triggerLabel(host)).toBe(bar.selectSession);
+    },
+    (cmd) => {
+      if (cmd === "send_codex_command") return { kind: "queued" };
+      throw new Error(cmd);
+    },
+  );
+});
+
+test("an empty Claude session list shows the Claude empty state", async () => {
+  const snapshot = makeSnapshot({});
+  await withBar(
+    { snapshot, sessions: SESSIONS, claudeSessions: [] },
+    async (host) => {
+      await switchTo(host, bar.agentClaudeCode);
+      expect(host.textContent).toContain(
+        withAgentText(bar.noSessions, bar.agentClaudeCode),
+      );
+      expect(host.textContent).not.toContain(
+        withAgentText(bar.noSessions, bar.agentCodex),
+      );
+    },
+  );
+});
+
+test("remembers a separate target for each agent", async () => {
+  const snapshot = makeSnapshot({});
+  await withBar(
+    {
+      snapshot,
+      sessions: SESSIONS,
+      claudeSessions: CLAUDE_SESSIONS,
+      seedTarget: { home: HOME, id: SESSIONS[0].id },
+      seedClaudeTarget: { home: CLAUDE_HOME, id: CLAUDE_SESSIONS[0].id },
+    },
+    async (host) => {
+      // Codex restores its own remembered target.
+      expect(triggerLabel(host)).toBe(SESSIONS[0].name);
+      expect(localStorage.getItem(TARGET_KEY)).toContain(SESSIONS[0].id);
+      // Claude Code restores its own, from an independent key (design D7).
+      await switchTo(host, bar.agentClaudeCode);
+      expect(triggerLabel(host)).toBe(CLAUDE_SESSIONS[0].name);
+      expect(localStorage.getItem(CLAUDE_TARGET_KEY)).toContain(
+        CLAUDE_SESSIONS[0].id,
+      );
+    },
+  );
+});
+
+test("says the CLI is not installed and copies instead of sending", async () => {
+  const snapshot = makeSnapshot({
+    skills: [{ id: "recap", name: "Meeting recap" }],
+    registered: ["recap"],
+  });
+  await withBar(
+    { snapshot, sessions: SESSIONS, codexCliInstalled: false },
+    async (host) => {
+      // The uninstalled agent is named, and the "choose a target" prompt that
+      // would otherwise invite a send is gone (design D9).
+      expect(host.textContent).toContain(
+        withAgentText(bar.notInstalled, bar.agentCodex),
+      );
+      expect(host.textContent).not.toContain(bar.needTarget);
+      // The draft stays editable so it can be copied, but sending and the skill
+      // buttons are blocked.
+      expect(host.querySelector<HTMLInputElement>("input")!.disabled).toBe(
+        false,
+      );
+      expect(findButton(host, bar.send)!.disabled).toBe(true);
+      expect(findButton(host, "Meeting recap")!.disabled).toBe(true);
+      // Typing turns the send action into a copy fallback.
+      await typeInput(host, "copy me");
+      expect(findButton(host, bar.copy)!.disabled).toBe(false);
+    },
+  );
+});
+
+test("switching to an agent whose CLI is installed clears the block", async () => {
+  const snapshot = makeSnapshot({});
+  await withBar(
+    {
+      snapshot,
+      sessions: SESSIONS,
+      claudeSessions: CLAUDE_SESSIONS,
+      claudeCliInstalled: false,
+    },
+    async (host) => {
+      // Codex is installed, so it is usable and shows no such notice.
+      expect(host.textContent).not.toContain(
+        withAgentText(bar.notInstalled, bar.agentCodex),
+      );
+      // Claude Code is blocked, but the switch stays available.
+      await switchTo(host, bar.agentClaudeCode);
+      expect(host.textContent).toContain(
+        withAgentText(bar.notInstalled, bar.agentClaudeCode),
+      );
+      // Switching back restores the usable Codex bar.
+      await switchTo(host, bar.agentCodex);
+      expect(host.textContent).not.toContain(
+        withAgentText(bar.notInstalled, bar.agentClaudeCode),
+      );
+    },
+  );
+});
+
+test("Enter sends the command when a target is selected", async () => {
+  const snapshot = makeSnapshot({});
+  const sent: { threadId: string; message: string }[] = [];
+  await withBar(
+    { snapshot, sessions: SESSIONS },
+    async (host) => {
+      await selectSession(host, 0);
+      await typeInput(host, "run it");
+      await act(async () => {
+        Simulate.keyDown(host.querySelector("input")!, { key: "Enter" });
+      });
+      await flush();
+      expect(sent).toEqual([{ threadId: SESSIONS[0].id, message: "run it" }]);
+      expect(inputValue(host)).toBe("");
+    },
+    (cmd, args) => {
+      if (cmd === "send_codex_command") {
+        sent.push(args as { threadId: string; message: string });
+        return { kind: "queued" };
+      }
+      throw new Error(cmd);
+    },
+  );
+});
+
+test("Enter copies the command when there is no target to send to", async () => {
+  const snapshot = makeSnapshot({});
+  await withBar({ snapshot, sessions: SESSIONS }, async (host) => {
+    const writes = stubClipboard();
+    await typeInput(host, "no target yet");
+    await act(async () => {
+      Simulate.keyDown(host.querySelector("input")!, { key: "Enter" });
+    });
+    await flush();
+    expect(writes).toEqual(["no target yet"]);
+    expect(host.textContent).toContain(
+      withAgentText(bar.copied, bar.agentCodex),
+    );
+  });
+});
+
+test("a rejected send copies the command for a manual paste", async () => {
+  const snapshot = makeSnapshot({});
+  const target = describe(SESSIONS[0]);
+  await withBar(
+    { snapshot, sessions: SESSIONS },
+    async (host) => {
+      const writes = stubClipboard();
+      await selectSession(host, 0);
+      await typeInput(host, "nope");
+      await clickButton(host, bar.send);
+      await flush();
+      // The outcome is reported and the command is copied alongside it.
+      expect(writes).toEqual(["nope"]);
+      expect(host.textContent).toContain(
+        withTarget(bar.notQueued.rejected, target),
+      );
+      expect(host.textContent).toContain(
+        withAgentText(bar.copied, bar.agentCodex),
+      );
+    },
+    (cmd) => {
+      if (cmd === "send_codex_command")
+        return { kind: "notQueued", reason: "rejected" };
+      throw new Error(cmd);
+    },
+  );
+});
+
+test("WorkBuddy shows its installed skills and only copies the command", async () => {
+  const snapshot = makeSnapshot({
+    skills: [
+      { id: "recap", name: "Meeting recap" },
+      { id: "draft", name: "Draft follow-up" },
+    ],
+    workbuddyRegistered: ["recap"],
+  });
+  const sent: unknown[] = [];
+  await withBar(
+    { snapshot, sessions: SESSIONS },
+    async (host) => {
+      const writes = stubClipboard();
+      await switchTo(host, bar.agentWorkbuddy);
+      // WorkBuddy has no session store, so the target row is gone and no
+      // "choose a target" prompt is shown (design D12).
+      expect(targetTrigger(host)).toBeNull();
+      expect(host.textContent).toContain(
+        withAgentText(bar.copyOnlyHint, bar.agentWorkbuddy),
+      );
+      expect(host.textContent).not.toContain(bar.needTarget);
+      // It offers only the skills installed for WorkBuddy.
+      expect(findButton(host, "Meeting recap")).toBeDefined();
+      expect(findButton(host, "Draft follow-up")).toBeUndefined();
+      // A skill button copies its invocation instead of sending.
+      await clickButton(host, "Meeting recap");
+      await flush();
+      expect(writes).toEqual(["/recap"]);
+      expect(host.textContent).toContain(
+        withAgentText(bar.copied, bar.agentWorkbuddy),
+      );
+      // Free text copies the whole command; nothing is ever sent.
+      await typeInput(host, "#123 do it");
+      expect(findButton(host, bar.send)).toBeUndefined();
+      await clickButton(host, bar.copy);
+      await flush();
+      expect(writes).toEqual(["/recap", "#123 do it"]);
+      expect(sent).toEqual([]);
+    },
+    (cmd) => {
+      if (cmd === "send_codex_command" || cmd === "send_claude_command") {
+        sent.push(cmd);
+        return { kind: "queued" };
+      }
+      throw new Error(cmd);
+    },
+  );
+});
+

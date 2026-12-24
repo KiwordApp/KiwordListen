@@ -1796,6 +1796,23 @@ async listCodexSessions() : Promise<CodexSessionList> {
 async sendCodexCommand(threadId: string, message: string) : Promise<SendCodexOutcome> {
     return await TAURI_INVOKE("send_codex_command", { threadId, message });
 },
+/**
+ * Candidate Claude Code sessions for the command bar, newest first. An
+ * unavailable store yields an empty list so the bar can show its empty state.
+ */
+async listClaudeSessions() : Promise<ClaudeSessionList> {
+    return await TAURI_INVOKE("list_claude_sessions");
+},
+/**
+ * Delivers `message` to the Claude Code session identified by `session_id`,
+ * in the background.
+ * 
+ * Send-only: the reply is never fetched, and the returned outcome reports
+ * acceptance rather than execution (design D5).
+ */
+async sendClaudeCommand(sessionId: string, message: string) : Promise<SendClaudeOutcome> {
+    return await TAURI_INVOKE("send_claude_command", { sessionId, message });
+},
 async listListenCaptureProcesses(kind: CaptureProcessKind) : Promise<Result<CaptureProcess[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_listen_capture_processes", { kind }) };
@@ -2287,6 +2304,55 @@ killed: boolean;
  * Whether Claude Desktop was (re)launched afterwards.
  */
 launched: boolean }
+/**
+ * One candidate target: the identity the send path binds to, plus what the
+ * user needs to recognize it in the selector.
+ */
+export type ClaudeSession = { 
+/**
+ * Full session id — the stable key for sending and for restoring a
+ * previous selection. Titles repeat and can be truncated, so they are
+ * never used to address a session.
+ */
+id: string; 
+/**
+ * Title as Claude Code recorded it, or empty when the transcript holds no
+ * title.
+ */
+name: string; 
+/**
+ * Last update time from the transcript's modification time (RFC 3339,
+ * UTC).
+ */
+updatedAt: string; 
+/**
+ * Last segment of the session's working directory, so the selector can
+ * group sessions by project (design D10). Empty when no tail line records
+ * a usable directory.
+ */
+project: string }
+/**
+ * Candidate sessions for the command bar, plus the Claude home they came from.
+ * 
+ * The home travels with the list so the bar can bind a remembered target to
+ * the exact home and full session id (design D7): a target is restored only
+ * when both still match, and never falls back to a distinct home.
+ */
+export type ClaudeSessionList = { 
+/**
+ * Resolved Claude home, or `None` when it cannot be determined.
+ */
+home: string | null; 
+/**
+ * Candidate sessions, newest first (empty when the store is unavailable).
+ */
+sessions: ClaudeSession[]; 
+/**
+ * Whether the `claude` CLI is installed (design D9). The bar reports an
+ * uninstalled CLI and blocks sending to it, so the user sees the reason
+ * before typing instead of only after a failed send.
+ */
+cliInstalled: boolean }
 export type Clients = { codex_cli: boolean; codex_desktop: boolean; claude_desktop: boolean; 
 /**
  * Claude Code is present if the CLI is on PATH, the `~/.claude` directory
@@ -2319,7 +2385,13 @@ name: string;
 /**
  * Last update time recorded by Codex (RFC 3339, UTC).
  */
-updatedAt: string }
+updatedAt: string; 
+/**
+ * Last segment of the thread's working directory, so the selector can
+ * group sessions by project (design D10). Empty when the directory has no
+ * usable last segment.
+ */
+project: string }
 /**
  * Candidate sessions for the command bar, plus the Codex home they came from.
  * 
@@ -2336,7 +2408,13 @@ home: string | null;
  * Candidate sessions, newest first (empty when the catalogue is
  * unavailable).
  */
-sessions: CodexSession[] }
+sessions: CodexSession[]; 
+/**
+ * Whether a supported native Codex CLI is installed (design D9). The bar
+ * reports an uninstalled CLI and blocks sending to it, so the user sees
+ * the reason before typing instead of only after a failed send.
+ */
+cliInstalled: boolean }
 /**
  * Everything the company view shows for one company (D5/D6): the editable
  * name/notes plus the derived people, meetings and open action items.
@@ -2843,6 +2921,26 @@ uncovered_bindings: string[];
  * warning banner appears and explains why recording refused.
  */
 recorder_blocked: boolean }
+/**
+ * Outcome of one send attempt: the same three-state shape as the Codex path
+ * (design D5). `Queued` means only that the CLI accepted the message in the
+ * background — never that a turn ran or a reply exists.
+ */
+export type SendClaudeOutcome = 
+/**
+ * The CLI reported that the message was accepted.
+ */
+{ kind: "queued" } | 
+/**
+ * Nothing was sent; `reason` distinguishes setup guidance from a
+ * CLI-reported rejection.
+ */
+{ kind: "notQueued"; reason: NotQueuedReason } | 
+/**
+ * The CLI started but its result could not be determined (timeout or an
+ * abnormal termination). A retry may duplicate the message.
+ */
+{ kind: "unknown" }
 /**
  * Outcome of one send attempt. `Queued` means only that the CLI accepted the
  * message into the session's queue — never that a turn ran or a reply exists.
