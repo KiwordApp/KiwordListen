@@ -1809,15 +1809,21 @@ export function HistoryModule({
     };
   }, []);
 
-  // A finished meeting is persisted before the session broadcasts `done`, so
-  // reload the list on that transition: this surfaces the new row and clears
-  // the pinned live row without waiting for a manual refresh. Only the `done`
-  // edge refreshes, so an unrelated state or query change never re-fetches.
+  // Reload the list when the set of rows changes. Starting a session writes a
+  // fresh row the moment it goes live, and a finished one is persisted before
+  // the session broadcasts `done`; refreshing on just those two edges surfaces
+  // the pinned live row and drops the finished meeting into its day group
+  // without waiting for a manual refresh. Every other transition (pause,
+  // resume, `finalizing`) leaves the list untouched, so no redundant fetch
+  // fires.
   const previousSessionState = useRef(sessionState);
   useEffect(() => {
     const previous = previousSessionState.current;
     previousSessionState.current = sessionState;
-    if (previous !== "done" && sessionState === "done") void refresh(query);
+    const wasLive = previous === "recording" || previous === "paused";
+    const isLive = sessionState === "recording" || sessionState === "paused";
+    if ((isLive && !wasLive) || (sessionState === "done" && previous !== "done"))
+      void refresh(query);
   }, [sessionState, refresh, query]);
 
   // Unfinished rows (no end time) are never part of the history: they are
@@ -2282,12 +2288,13 @@ export function HistoryModule({
 
       {/* The detail view manages its own scroll (the transcript's line list is
           the only scroll area), so this wrapper only scrolls the list view.
-          The list view keeps extra bottom room so its last row can clear the
-          Home command bar, which floats over the bottom of the list. */}
+          Both views keep extra bottom room so their last row and the detail
+          column clear the Home command bar, which floats over the bottom of
+          the list and the detail alike. */}
       <div
         className={cn(
-          "flex-1 min-h-0 p-6",
-          detail ? "flex flex-col overflow-hidden" : "overflow-y-auto pb-52",
+          "flex-1 min-h-0 p-6 pb-52",
+          detail ? "flex flex-col overflow-hidden" : "overflow-y-auto",
         )}
       >
         {error && (
