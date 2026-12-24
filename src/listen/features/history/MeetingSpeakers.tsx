@@ -9,6 +9,7 @@
 // rename dialog right where a line is read, instead of scrolling back to the card.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { AudioLines, Check, ChevronDown, Merge, Pencil } from "lucide-react";
 import { commands, events } from "@/bindings";
@@ -466,11 +467,15 @@ export function MeetingSpeakers({
   speakers,
   onReview,
   reviewingKey = null,
+  actions,
 }: {
   meetingId: number;
   speakers: MeetingSpeaker[];
   onReview?: (speaker: MeetingSpeaker) => void;
   reviewingKey?: string | null;
+  /** Controls about the speakers, shown at the right of the header (the history
+   *  detail puts its line-selection controls here). */
+  actions?: ReactNode;
 }) {
   const { t } = useTranslation();
   const [renameTarget, setRenameTarget] = useState<MeetingSpeaker | null>(null);
@@ -526,28 +531,37 @@ export function MeetingSpeakers({
   return (
     <div>
       <KiwordCard className="p-4">
-        {/* The header is the toggle: it always shows who spoke, and reveals the
-            hint and the per-speaker tools only when opened. */}
-        <button
-          type="button"
-          onClick={() => setExpanded((prev) => !prev)}
-          aria-expanded={expanded}
-          className="flex w-full items-center gap-2 text-left"
-        >
-          <ChevronDown
-            className={cn(
-              "h-4 w-4 shrink-0 text-kw-text-secondary transition-transform",
-              !expanded && "-rotate-90",
-            )}
-            aria-hidden="true"
-          />
-          <span className="shrink-0 text-sm font-medium text-kw-text-primary">
-            {t("listen.history.speakers.title")}
-          </span>
-          <span className="min-w-0 flex-1 truncate text-xs text-kw-text-secondary">
-            {speakers.map((speaker) => speaker.display_name).join(" · ")}
-          </span>
-        </button>
+        <div className="flex w-full items-center gap-2">
+          {/* The header toggles the body: it always shows who spoke, and reveals
+              the hint and the per-speaker tools only when opened. */}
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            aria-expanded={expanded}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          >
+            <ChevronDown
+              className={cn(
+                "h-4 w-4 shrink-0 text-kw-text-secondary transition-transform",
+                !expanded && "-rotate-90",
+              )}
+              aria-hidden="true"
+            />
+            <span className="shrink-0 text-sm font-medium text-kw-text-primary">
+              {t("listen.history.speakers.title")}
+            </span>
+            <span className="min-w-0 flex-1 truncate text-xs text-kw-text-secondary">
+              {speakers.map((speaker) => speaker.display_name).join(" · ")}
+            </span>
+          </button>
+          {/* Controls that act on the speakers stay on the header (outside the
+              toggle), so they remain reachable while the body is collapsed. */}
+          {actions && (
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+              {actions}
+            </div>
+          )}
+        </div>
         {expanded && (
           <>
             <p className="mt-2 text-xs text-kw-text-secondary">

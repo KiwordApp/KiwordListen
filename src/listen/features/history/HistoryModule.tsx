@@ -949,6 +949,7 @@ function DetailSegments({
   selected,
   onToggleSelect,
   onAssignLines,
+  speakerActions,
 }: {
   detail: MeetingDetail;
   speakers: MeetingSpeaker[];
@@ -973,6 +974,9 @@ function DetailSegments({
   onToggleSelect: (id: number) => void;
   /** Open the assign dialog for one line (the per-line assign button). */
   onAssignLines: (ids: number[]) => void;
+  /** The batch-selection controls, owned by the detail view, shown on the
+   *  Speakers card because naming a line and picking lines are the same job. */
+  speakerActions?: ReactNode;
 }) {
   const { t } = useTranslation();
   const lineRefs = useRef(new Map<number, HTMLElement>());
@@ -1192,12 +1196,23 @@ function DetailSegments({
           never means scrolling back up to the Speakers card. Only the lines
           below this block scroll. */}
       <div className="flex shrink-0 flex-col gap-3 pb-3">
-        <MeetingSpeakers
-          meetingId={detail.id}
-          speakers={speakers}
-          onReview={startReview}
-          reviewingKey={reviewSpeaker?.cluster_key ?? null}
-        />
+        {speakers.length > 0 ? (
+          <MeetingSpeakers
+            meetingId={detail.id}
+            speakers={speakers}
+            onReview={startReview}
+            reviewingKey={reviewSpeaker?.cluster_key ?? null}
+            actions={speakerActions}
+          />
+        ) : (
+          // No clusters to show, but lines may still be waiting for a name, so
+          // the selection controls (which the card would carry) stand alone.
+          speakerActions && (
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {speakerActions}
+            </div>
+          )
+        )}
         {reviewSpeaker !== null && (
           <div className="flex flex-wrap items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
             <span className="min-w-0 flex-1 truncate text-xs text-kw-text-secondary">
@@ -1545,70 +1560,73 @@ function RecordDetailView({
       return next;
     });
 
-  // On the transcript tab only: these filters narrow the transcript list, so
-  // above the note or the summary they would be misleading.
-  const transcriptActions =
-    activeTab === "transcript" && detail.segments.length > 0 ? (
-      <>
+  // The transcript filters live next to what they act on instead of on their own
+  // row above the lines: "Bookmarks only" on the audio bar (it narrows the
+  // timeline) and the line-selection controls on the Speakers card (they pin
+  // lines to a person). Both then cost no vertical room of their own.
+  const bookmarksButton =
+    detail.segments.length > 0 ? (
+      <KiwordButton
+        variant={highlightsOnly ? "default" : "outline"}
+        size="sm"
+        aria-pressed={highlightsOnly}
+        onClick={() => setHighlightsOnly((prev) => !prev)}
+      >
+        <Bookmark className="mr-1 h-4 w-4" aria-hidden="true" />
+        {t("listen.history.highlight.only")}
+      </KiwordButton>
+    ) : null;
+
+  const selectControls =
+    assignableIds.length > 0 ? (
+      selecting ? (
+        <>
+          <span className="text-xs text-kw-text-secondary">
+            {t("listen.history.speakers.selectedCount", {
+              count: selected.size,
+            })}
+          </span>
+          <KiwordButton
+            variant="ghost"
+            size="sm"
+            onClick={() =>
+              setSelected(allSelected ? new Set() : new Set(assignableIds))
+            }
+          >
+            {t(
+              allSelected
+                ? "listen.history.speakers.selectNone"
+                : "listen.history.speakers.selectAll",
+            )}
+          </KiwordButton>
+          <KiwordButton
+            size="sm"
+            disabled={selected.size === 0}
+            onClick={() => setAssignIds([...selected])}
+          >
+            {t("listen.history.speakers.assignSelected")}
+          </KiwordButton>
+          <KiwordButton
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setSelecting(false);
+              setSelected(new Set());
+            }}
+          >
+            {t("listen.history.speakers.selectCancel")}
+          </KiwordButton>
+        </>
+      ) : (
         <KiwordButton
-          variant={highlightsOnly ? "default" : "outline"}
+          variant="ghost"
           size="sm"
-          aria-pressed={highlightsOnly}
-          onClick={() => setHighlightsOnly((prev) => !prev)}
+          onClick={() => setSelecting(true)}
         >
-          <Bookmark className="mr-1 h-4 w-4" aria-hidden="true" />
-          {t("listen.history.highlight.only")}
+          {t("listen.history.speakers.selectStart")}
         </KiwordButton>
-        {assignableIds.length > 0 &&
-          (selecting ? (
-            <>
-              <span className="text-xs text-kw-text-secondary">
-                {t("listen.history.speakers.selectedCount", {
-                  count: selected.size,
-                })}
-              </span>
-              <KiwordButton
-                variant="ghost"
-                size="sm"
-                onClick={() =>
-                  setSelected(allSelected ? new Set() : new Set(assignableIds))
-                }
-              >
-                {t(
-                  allSelected
-                    ? "listen.history.speakers.selectNone"
-                    : "listen.history.speakers.selectAll",
-                )}
-              </KiwordButton>
-              <KiwordButton
-                size="sm"
-                disabled={selected.size === 0}
-                onClick={() => setAssignIds([...selected])}
-              >
-                {t("listen.history.speakers.assignSelected")}
-              </KiwordButton>
-              <KiwordButton
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setSelecting(false);
-                  setSelected(new Set());
-                }}
-              >
-                {t("listen.history.speakers.selectCancel")}
-              </KiwordButton>
-            </>
-          ) : (
-            <KiwordButton
-              variant="ghost"
-              size="sm"
-              onClick={() => setSelecting(true)}
-            >
-              {t("listen.history.speakers.selectStart")}
-            </KiwordButton>
-          ))}
-      </>
-    ) : undefined;
+      )
+    ) : null;
 
   const audioSrc = detail.audio
     ? convertFileSrc(detail.audio.path, "asset")
@@ -1629,27 +1647,6 @@ function RecordDetailView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {audioSrc && (
-        <div className="mb-3 flex shrink-0 items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
-          <ListenAudioPlayer
-            ref={playerRef}
-            src={audioSrc}
-            onTimeUpdate={setPlayhead}
-            onPlayingChange={(playing) => {
-              if (!playing) setPlayhead(null);
-            }}
-            className="min-w-0 flex-1"
-          />
-          <KiwordButton
-            variant="ghost"
-            size="icon"
-            onClick={() => setDeleteOpen(true)}
-            aria-label={t("listen.history.deleteRecording")}
-          >
-            <Trash2 className="h-4 w-4" aria-hidden="true" />
-          </KiwordButton>
-        </div>
-      )}
       {deleteError && (
         <p
           role="alert"
@@ -1662,7 +1659,36 @@ function RecordDetailView({
         active={activeTab}
         onChange={onTabChange}
         fillHeight
-        actions={transcriptActions}
+        toolbar={
+          audioSrc || bookmarksButton ? (
+            <div className="flex items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
+              {audioSrc && (
+                <ListenAudioPlayer
+                  ref={playerRef}
+                  src={audioSrc}
+                  onTimeUpdate={setPlayhead}
+                  onPlayingChange={(playing) => {
+                    if (!playing) setPlayhead(null);
+                  }}
+                  className="min-w-0 flex-1"
+                />
+              )}
+              {bookmarksButton && (
+                <div className="ml-auto shrink-0">{bookmarksButton}</div>
+              )}
+              {audioSrc && (
+                <KiwordButton
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => setDeleteOpen(true)}
+                  aria-label={t("listen.history.deleteRecording")}
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                </KiwordButton>
+              )}
+            </div>
+          ) : undefined
+        }
         panels={{
           transcript: (
             <DetailSegments
@@ -1679,6 +1705,7 @@ function RecordDetailView({
               selected={selected}
               onToggleSelect={toggleSelect}
               onAssignLines={setAssignIds}
+              speakerActions={selectControls}
             />
           ),
           myNote: (

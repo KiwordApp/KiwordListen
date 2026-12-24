@@ -35,11 +35,11 @@ interface RecordTabsProps {
   /** Panels keyed by tab id; only the active one is mounted. */
   panels: Record<RecordTabId, ReactNode>;
   /**
-   * Controls shown at the right end of the tab row, on the same line as the
-   * tabs. The history detail puts its transcript filters here so the filters
-   * cost no extra row above the lines.
+   * A bar shown between the tab row and the active panel (the history detail
+   * docks its audio player here, just under the tabs). Kept mounted across tab
+   * switches, so playback survives a switch.
    */
-  actions?: ReactNode;
+  toolbar?: ReactNode;
   /**
    * Fill the parent's height and let the active panel own the scroll, instead
    * of growing with its content. The history detail uses this so the tab bar
@@ -52,7 +52,7 @@ export function RecordTabs({
   active,
   onChange,
   panels,
-  actions,
+  toolbar,
   fillHeight = false,
 }: RecordTabsProps) {
   const { t } = useTranslation();
@@ -88,46 +88,42 @@ export function RecordTabs({
 
   return (
     <div className={cn(fillHeight && "flex flex-1 min-h-0 flex-col")}>
-      <div className="flex shrink-0 items-center gap-3">
-        <div
-          role="tablist"
-          className="flex w-fit shrink-0 items-center gap-1 rounded-kw-lg border border-kw-border bg-kw-bg-page p-1"
-        >
-          {TAB_IDS.map((id) => {
-            const Icon = TAB_ICONS[id];
-            return (
-              <KiwordButton
-                key={id}
-                ref={(el) => {
-                  tabRefs.current[id] = el;
-                }}
-                variant="ghost"
-                role="tab"
-                id={`record-tab-${id}`}
-                aria-selected={active === id}
-                aria-controls={`record-panel-${id}`}
-                tabIndex={active === id ? 0 : -1}
-                onClick={() => onChange(id)}
-                onKeyDown={onKeyDown}
-                className={cn(
-                  "h-7 gap-1.5 rounded-kw-md px-3 text-xs font-medium focus-visible:ring-1 focus-visible:ring-offset-0",
-                  active === id
-                    ? "bg-kw-bg-card text-kw-text-primary shadow-kw-sm hover:bg-kw-bg-card"
-                    : "text-kw-text-secondary hover:bg-transparent hover:text-kw-text-primary",
-                )}
-              >
-                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                {t(`listen.record.tabs.${id}`)}
-              </KiwordButton>
-            );
-          })}
-        </div>
-        {actions && (
-          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
-            {actions}
-          </div>
-        )}
+      <div
+        role="tablist"
+        className="flex w-fit shrink-0 items-center gap-1 rounded-kw-lg border border-kw-border bg-kw-bg-page p-1"
+      >
+        {TAB_IDS.map((id) => {
+          const Icon = TAB_ICONS[id];
+          return (
+            <KiwordButton
+              key={id}
+              ref={(el) => {
+                tabRefs.current[id] = el;
+              }}
+              variant="ghost"
+              role="tab"
+              id={`record-tab-${id}`}
+              aria-selected={active === id}
+              aria-controls={`record-panel-${id}`}
+              tabIndex={active === id ? 0 : -1}
+              onClick={() => onChange(id)}
+              onKeyDown={onKeyDown}
+              className={cn(
+                "h-7 gap-1.5 rounded-kw-md px-3 text-xs font-medium focus-visible:ring-1 focus-visible:ring-offset-0",
+                active === id
+                  ? "bg-kw-bg-card text-kw-text-primary shadow-kw-sm hover:bg-kw-bg-card"
+                  : "text-kw-text-secondary hover:bg-transparent hover:text-kw-text-primary",
+              )}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {t(`listen.record.tabs.${id}`)}
+            </KiwordButton>
+          );
+        })}
       </div>
+      {toolbar !== undefined && toolbar !== null && (
+        <div className="mt-4 shrink-0">{toolbar}</div>
+      )}
       <div
         role="tabpanel"
         id={`record-panel-${active}`}
