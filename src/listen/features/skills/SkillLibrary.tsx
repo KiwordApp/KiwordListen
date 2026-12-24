@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Plus,
   RefreshCw,
   Search,
 } from "lucide-react";
@@ -401,7 +402,9 @@ export function SkillLibrary({
         // as buttons instead of blending into the page background.
         variant === "outline" && "bg-kw-bg-card",
       )}
-      aria-pressed={key === "mine" ? mine : undefined}
+      aria-pressed={
+        key === "browse" ? !mine : key === "mine" ? mine : undefined
+      }
       disabled={disabled}
       onClick={fn}
     >
@@ -454,7 +457,14 @@ export function SkillLibrary({
         )}
       </header>
       <div className="skill-workspace">
-        {error && <p role="alert">{error}</p>}
+        {error && (
+          <p
+            role="alert"
+            className="mb-3.5 rounded-kw-md border border-kw-error/40 bg-kw-error/10 px-3.5 py-2.5 text-sm text-kw-error"
+          >
+            {error}
+          </p>
+        )}
         {problem && !current && (
           <p role="status">
             {label(
@@ -915,22 +925,32 @@ export function SkillLibrary({
         ) : (
           <>
             <nav className="skill-nav" aria-label={label("title")}>
-              {btn("browse", () => {
-                setMine(false);
-                setCategory("");
-              })}
-              {btn("mine", () => {
-                setMine(true);
-                setCategory("");
-              })}
-              {btn("newCustom", () => {
-                select("");
-                setCustomId("");
-                setCustomDescription("");
-                setCustomCategory("other");
-                setCustomBody("");
-                setEditing(true);
-              })}
+              <div className="skill-nav-tabs">
+                {btn("browse", () => {
+                  setMine(false);
+                  setCategory("");
+                })}
+                {btn("mine", () => {
+                  setMine(true);
+                  setCategory("");
+                })}
+              </div>
+              {/* Creating a Skill is an action, not a third view, so it sits at
+                  the far end as the list's one primary control. */}
+              <KiwordButton
+                className="gap-1.5"
+                onClick={() => {
+                  select("");
+                  setCustomId("");
+                  setCustomDescription("");
+                  setCustomCategory("other");
+                  setCustomBody("");
+                  setEditing(true);
+                }}
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                {label("newCustom")}
+              </KiwordButton>
             </nav>
             {mine && data?.customDir && (
               // The user's own Skills are plain files, so the folder can be
@@ -991,18 +1011,24 @@ export function SkillLibrary({
             {!filtered.length &&
               (data?.cache ||
                 (!!data && !refreshing && !error && !problem)) && (
-                <p>
-                  {label(data?.cache ? "empty" : "offline")}{" "}
+                <div className="skill-empty">
+                  <Search className="h-5 w-5" aria-hidden="true" />
+                  <p>{label(data?.cache ? "empty" : "offline")}</p>
                   {query && btn("clear", () => setQuery(""))}
-                </p>
+                </div>
               )}
             {[...new Set(filtered.map(groupKey))]
               .sort((a, b) => groupRank(a) - groupRank(b))
               .map((group) => (
                 <div key={group} className="pt-5">
-                  <h3 className="mb-3 text-sm font-semibold">
-                    {groupHeading(group)}
-                  </h3>
+                  <div className="mb-3 flex items-center gap-2">
+                    <h3 className="text-sm font-semibold">
+                      {groupHeading(group)}
+                    </h3>
+                    <span className="skill-group-count">
+                      {filtered.filter((s) => groupKey(s) === group).length}
+                    </span>
+                  </div>
                   <div className="skill-list">
                     {filtered
                       .filter((s) => groupKey(s) === group)

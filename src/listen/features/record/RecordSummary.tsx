@@ -7,6 +7,7 @@
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Sparkles } from "lucide-react";
 import { commands } from "@/bindings";
 import type { SummarySection } from "@/bindings";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
@@ -199,9 +200,14 @@ export const RecordSummary = memo(function RecordSummary({
   // Waiting for the live load, or loaded but empty: show the hint.
   if (sections === null || sections.length === 0) {
     return (
-      <p className="py-16 text-center text-sm text-kw-text-secondary">
-        {t("listen.record.summaryEmpty")}
-      </p>
+      <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
+        <span className="flex h-12 w-12 items-center justify-center rounded-kw-full bg-kw-bg-card text-kw-text-secondary shadow-kw-sm">
+          <Sparkles className="h-5 w-5" aria-hidden="true" />
+        </span>
+        <p className="max-w-xs text-sm text-kw-text-secondary">
+          {t("listen.record.summaryEmpty")}
+        </p>
+      </div>
     );
   }
   return (
