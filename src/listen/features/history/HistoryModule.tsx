@@ -943,6 +943,12 @@ function DetailSegments({
   playhead,
   playerRef,
   deleteModalOpen,
+  assignModalOpen,
+  highlightsOnly,
+  selecting,
+  selected,
+  onToggleSelect,
+  onAssignLines,
 }: {
   detail: MeetingDetail;
   speakers: MeetingSpeaker[];
@@ -957,17 +963,23 @@ function DetailSegments({
   /** The recording-delete dialog is owned by the detail view; while it is open
    *  the review hotkeys stand down. */
   deleteModalOpen: boolean;
+  /** Same for the assign dialog, which is also owned by the detail view. */
+  assignModalOpen: boolean;
+  /** The transcript filters live in the tab row (the detail view's `actions`),
+   *  so their state is owned there and read here while rendering the lines. */
+  highlightsOnly: boolean;
+  selecting: boolean;
+  selected: Set<number>;
+  onToggleSelect: (id: number) => void;
+  /** Open the assign dialog for one line (the per-line assign button). */
+  onAssignLines: (ids: number[]) => void;
 }) {
   const { t } = useTranslation();
   const lineRefs = useRef(new Map<number, HTMLElement>());
   const listRef = useRef<HTMLDivElement>(null);
   const programmaticScrollAt = useRef(0);
-  const [highlightsOnly, setHighlightsOnly] = useState(false);
   const [followPlayhead, setFollowPlayhead] = useState(true);
   const [renameTarget, setRenameTarget] = useState<MeetingSpeaker | null>(null);
-  const [assignIds, setAssignIds] = useState<number[] | null>(null);
-  const [selecting, setSelecting] = useState(false);
-  const [selected, setSelected] = useState<Set<number>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   // Speaker currently being checked by ear: while set, only that cluster's
   // lines stay in focus and a stepper walks through them sentence by sentence.
@@ -982,27 +994,11 @@ function DetailSegments({
 
   // A line the clustering left unresolved carries no cluster to name; it can
   // still be pinned to a person. This is the backend's own test, so a line that
-  // a name was once written onto without a cluster stays assignable. These are
-  // the lines batch assignment works on, since they often all come from the
-  // same speaker.
+  // a name was once written onto without a cluster stays assignable.
   const isAssignable = useCallback(
     (seg: MeetingDetail["segments"][number]) => seg.cluster_key === null,
     [],
   );
-  const assignableIds = useMemo(
-    () => detail.segments.filter(isAssignable).map((seg) => seg.id),
-    [detail.segments, isAssignable],
-  );
-
-  const toggle = (id: number) =>
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  const allSelected =
-    assignableIds.length > 0 && selected.size === assignableIds.length;
 
   // The lines under review, in transcript order: what the stepper walks.
   const reviewSegments = useMemo(
@@ -1125,7 +1121,7 @@ function DetailSegments({
   // or the user is typing in a field.
   const handleReviewKey = (event: KeyboardEvent) => {
     if (reviewSpeaker === null) return;
-    if (renameTarget !== null || assignIds !== null || deleteModalOpen) return;
+    if (renameTarget !== null || assignModalOpen || deleteModalOpen) return;
     const target = event.target as HTMLElement | null;
     if (
       target &&
@@ -1284,70 +1280,6 @@ function DetailSegments({
             </KiwordButton>
           </div>
         )}
-        {detail.segments.length > 0 && (
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <KiwordButton
-              variant={highlightsOnly ? "default" : "outline"}
-              size="sm"
-              aria-pressed={highlightsOnly}
-              onClick={() => setHighlightsOnly((prev) => !prev)}
-              className="mr-auto"
-            >
-              <Bookmark className="mr-1 h-4 w-4" aria-hidden="true" />
-              {t("listen.history.highlight.only")}
-            </KiwordButton>
-            {assignableIds.length > 0 &&
-              (selecting ? (
-                <>
-                  <span className="text-xs text-kw-text-secondary">
-                    {t("listen.history.speakers.selectedCount", {
-                      count: selected.size,
-                    })}
-                  </span>
-                  <KiwordButton
-                    variant="ghost"
-                    size="sm"
-                    onClick={() =>
-                      setSelected(
-                        allSelected ? new Set() : new Set(assignableIds),
-                      )
-                    }
-                  >
-                    {t(
-                      allSelected
-                        ? "listen.history.speakers.selectNone"
-                        : "listen.history.speakers.selectAll",
-                    )}
-                  </KiwordButton>
-                  <KiwordButton
-                    size="sm"
-                    disabled={selected.size === 0}
-                    onClick={() => setAssignIds([...selected])}
-                  >
-                    {t("listen.history.speakers.assignSelected")}
-                  </KiwordButton>
-                  <KiwordButton
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setSelecting(false);
-                      setSelected(new Set());
-                    }}
-                  >
-                    {t("listen.history.speakers.selectCancel")}
-                  </KiwordButton>
-                </>
-              ) : (
-                <KiwordButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setSelecting(true)}
-                >
-                  {t("listen.history.speakers.selectStart")}
-                </KiwordButton>
-              ))}
-          </div>
-        )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {error && (
@@ -1404,13 +1336,13 @@ function DetailSegments({
                         : undefined
                     }
                     tabIndex={picking ? 0 : undefined}
-                    onClick={picking ? () => toggle(seg.id) : undefined}
+                    onClick={picking ? () => onToggleSelect(seg.id) : undefined}
                     onKeyDown={
                       picking
                         ? (e) => {
                             if (e.key === " " || e.key === "Enter") {
                               e.preventDefault();
-                              toggle(seg.id);
+                              onToggleSelect(seg.id);
                             }
                           }
                         : undefined
@@ -1459,7 +1391,7 @@ function DetailSegments({
                       ) : canAssign ? (
                         <KiwordButton
                           variant="ghost"
-                          onClick={() => setAssignIds([seg.id])}
+                          onClick={() => onAssignLines([seg.id])}
                           aria-label={t("listen.history.speakers.assign")}
                           className="h-auto gap-1 rounded-kw-full bg-kw-bg-hover px-2 py-0.5 text-xs font-medium text-kw-text-primary"
                         >
@@ -1554,17 +1486,6 @@ function DetailSegments({
           onClose={() => setRenameTarget(null)}
         />
       )}
-      {assignIds !== null && (
-        <SpeakerAssignDialog
-          meetingId={detail.id}
-          segmentIds={assignIds}
-          onClose={() => {
-            setAssignIds(null);
-            setSelected(new Set());
-            setSelecting(false);
-          }}
-        />
-      )}
     </div>
   );
 }
@@ -1596,6 +1517,98 @@ function RecordDetailView({
   const [playhead, setPlayhead] = useState<number | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  // The transcript filters dock in the tab row (next to the tabs) instead of
+  // costing a row above the lines, so their state lives here and the transcript
+  // panel reads it as props.
+  const [highlightsOnly, setHighlightsOnly] = useState(false);
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<number>>(() => new Set());
+  const [assignIds, setAssignIds] = useState<number[] | null>(null);
+
+  // Lines the clustering left unresolved (no voice cluster to name): what batch
+  // assignment works on.
+  const assignableIds = useMemo(
+    () =>
+      detail.segments
+        .filter((seg) => seg.cluster_key === null)
+        .map((seg) => seg.id),
+    [detail.segments],
+  );
+  const allSelected =
+    assignableIds.length > 0 && selected.size === assignableIds.length;
+
+  const toggleSelect = (id: number) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  // On the transcript tab only: these filters narrow the transcript list, so
+  // above the note or the summary they would be misleading.
+  const transcriptActions =
+    activeTab === "transcript" && detail.segments.length > 0 ? (
+      <>
+        <KiwordButton
+          variant={highlightsOnly ? "default" : "outline"}
+          size="sm"
+          aria-pressed={highlightsOnly}
+          onClick={() => setHighlightsOnly((prev) => !prev)}
+        >
+          <Bookmark className="mr-1 h-4 w-4" aria-hidden="true" />
+          {t("listen.history.highlight.only")}
+        </KiwordButton>
+        {assignableIds.length > 0 &&
+          (selecting ? (
+            <>
+              <span className="text-xs text-kw-text-secondary">
+                {t("listen.history.speakers.selectedCount", {
+                  count: selected.size,
+                })}
+              </span>
+              <KiwordButton
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  setSelected(allSelected ? new Set() : new Set(assignableIds))
+                }
+              >
+                {t(
+                  allSelected
+                    ? "listen.history.speakers.selectNone"
+                    : "listen.history.speakers.selectAll",
+                )}
+              </KiwordButton>
+              <KiwordButton
+                size="sm"
+                disabled={selected.size === 0}
+                onClick={() => setAssignIds([...selected])}
+              >
+                {t("listen.history.speakers.assignSelected")}
+              </KiwordButton>
+              <KiwordButton
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setSelecting(false);
+                  setSelected(new Set());
+                }}
+              >
+                {t("listen.history.speakers.selectCancel")}
+              </KiwordButton>
+            </>
+          ) : (
+            <KiwordButton
+              variant="ghost"
+              size="sm"
+              onClick={() => setSelecting(true)}
+            >
+              {t("listen.history.speakers.selectStart")}
+            </KiwordButton>
+          ))}
+      </>
+    ) : undefined;
 
   const audioSrc = detail.audio
     ? convertFileSrc(detail.audio.path, "asset")
@@ -1649,6 +1662,7 @@ function RecordDetailView({
         active={activeTab}
         onChange={onTabChange}
         fillHeight
+        actions={transcriptActions}
         panels={{
           transcript: (
             <DetailSegments
@@ -1659,6 +1673,12 @@ function RecordDetailView({
               playhead={playhead}
               playerRef={playerRef}
               deleteModalOpen={deleteOpen}
+              assignModalOpen={assignIds !== null}
+              highlightsOnly={highlightsOnly}
+              selecting={selecting}
+              selected={selected}
+              onToggleSelect={toggleSelect}
+              onAssignLines={setAssignIds}
             />
           ),
           myNote: (
@@ -1681,6 +1701,17 @@ function RecordDetailView({
           ),
         }}
       />
+      {assignIds !== null && (
+        <SpeakerAssignDialog
+          meetingId={detail.id}
+          segmentIds={assignIds}
+          onClose={() => {
+            setAssignIds(null);
+            setSelected(new Set());
+            setSelecting(false);
+          }}
+        />
+      )}
       <Modal
         isOpen={deleteOpen}
         label={t("listen.history.deleteRecordingConfirmTitle")}
