@@ -8,6 +8,7 @@ pub mod agent_bar;
 pub mod attachments;
 pub(crate) mod audio_recorder;
 pub mod caption_lines;
+pub mod claude_bar;
 pub mod claude_connect;
 pub mod commands;
 pub mod contacts;
