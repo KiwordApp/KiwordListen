@@ -77,7 +77,7 @@ export function HomeModule({
   }
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1">
         <HistoryModule
           openMeetingId={revealMeetingId ?? openMeetingId}
@@ -96,16 +96,14 @@ export function HomeModule({
           spaces={spaces}
         />
       </div>
-      {/* The agent command bar is docked to the bottom and floats over the
-          content, so it never takes a block out of the content area (the list
-          and the detail each reserve room for it with their own bottom
-          padding). It shows on the list and on an open meeting detail alike,
-          so an agent command can be sent while reading a meeting. The
-          dictation view returns above this point and has no bar. */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-6 pb-6">
-        <div className="pointer-events-auto">
-          <AgentCommandBar onOpenSkills={onOpenSkills} />
-        </div>
+      {/* The agent command bar is docked below the content, in flow, so it
+          takes exactly the height it needs and the content stops above it
+          instead of being covered. It serves the list and an open meeting
+          detail alike, so an agent command can be sent while reading a
+          meeting. The dictation view returns above this point and has no
+          bar. */}
+      <div className="shrink-0 px-6 pb-6">
+        <AgentCommandBar onOpenSkills={onOpenSkills} />
       </div>
     </div>
   );

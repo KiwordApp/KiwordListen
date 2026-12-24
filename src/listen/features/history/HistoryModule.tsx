@@ -2288,12 +2288,11 @@ export function HistoryModule({
 
       {/* The detail view manages its own scroll (the transcript's line list is
           the only scroll area), so this wrapper only scrolls the list view.
-          Both views keep extra bottom room so their last row and the detail
-          column clear the Home command bar, which floats over the bottom of
-          the list and the detail alike. */}
+          The Home command bar docks below this area in flow, so neither view
+          needs extra bottom room to clear it. */}
       <div
         className={cn(
-          "flex-1 min-h-0 p-6 pb-52",
+          "flex-1 min-h-0 p-6",
           detail ? "flex flex-col overflow-hidden" : "overflow-y-auto",
         )}
       >
