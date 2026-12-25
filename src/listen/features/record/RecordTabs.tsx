@@ -36,8 +36,7 @@ interface RecordTabsProps {
   panels: Record<RecordTabId, ReactNode>;
   /**
    * A bar shown between the tab row and the active panel (the history detail
-   * docks its audio player here, just under the tabs). Kept mounted across tab
-   * switches, so playback survives a switch.
+   * docks its audio player here, just under the tabs).
    */
   toolbar?: ReactNode;
   /**

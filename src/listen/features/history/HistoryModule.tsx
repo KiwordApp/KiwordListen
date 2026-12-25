@@ -1054,6 +1054,16 @@ function DetailSegments({
     el.scrollIntoView({ block: "center", behavior: "smooth" });
   }, []);
 
+  // Entering selection mode lands on the first line that can actually be
+  // picked. The unresolved lines are few and scattered down the transcript, so
+  // without this the mode looks empty while every line on screen is one the
+  // clustering already named.
+  useEffect(() => {
+    if (!selecting) return;
+    const first = visibleSegments.find((seg) => seg.cluster_key === null);
+    if (first) scrollLineIntoView(first.id);
+  }, [selecting, visibleSegments, scrollLineIntoView]);
+
   // Hand control back to the user the moment they scroll the list themselves,
   // so playback stops yanking the list back to the playhead.
   useEffect(() => {
@@ -1367,10 +1377,14 @@ function DetailSegments({
                       seg.highlighted &&
                         "bg-kw-warning/10 ring-1 ring-inset ring-kw-warning/60",
                       picking && "cursor-pointer",
-                      picking && isSelected && "ring-2 ring-kw-primary-500",
+                      // Inset so two checked lines in a row keep a sliver of
+                      // card between their rings instead of merging into one.
+                      picking &&
+                        isSelected &&
+                        "ring-2 ring-inset ring-kw-primary-500",
                       !picking &&
                         (activeId === seg.id || reviewedSegId === seg.id) &&
-                        "ring-2 ring-kw-primary-500",
+                        "ring-2 ring-inset ring-kw-primary-500",
                       selecting && !canAssign && "opacity-50",
                       // Outside the reviewed speaker: dim so the focus stays on
                       // the lines being checked (hidden entirely when "only").
@@ -1505,10 +1519,11 @@ function DetailSegments({
   );
 }
 
-// Detail view over the shared record tabs. The audio bar is owned here, above
-// the tabs, so playback controls stay reachable whichever panel is open and the
-// playhead survives a tab switch. Panels receive the already-loaded `detail`
-// fields as initial data, so opening a meeting still issues exactly one
+// Detail view over the shared record tabs. Playback is owned here (the player
+// handle and playhead live in this component) and its bar is docked under the
+// tab row, shown only while the Transcript tab is active — the other panels
+// have no audio to sync. Panels receive the already-loaded `detail` fields as
+// initial data, so opening a meeting still issues exactly one
 // `getListenMeeting`; only the active tab's panel is mounted. Keyed by meeting
 // id at the call site so switching meetings resets to Transcript.
 function RecordDetailView({
@@ -1526,8 +1541,8 @@ function RecordDetailView({
   // Owned here so the Speakers card and the transcript lines read the same list
   // and a rename from either refreshes both through one event.
   const speakers = useMeetingSpeakers(detail.id, onChanged);
-  // Playback lives here, not in the transcript panel, so the bar keeps its
-  // position and its playhead across tab switches.
+  // The player handle and playhead live here, above the panels, so the audio
+  // bar docks under the tab row and only the Transcript tab mounts it.
   const playerRef = useRef<ListenAudioPlayerHandle>(null);
   const [playhead, setPlayhead] = useState<number | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -1539,6 +1554,12 @@ function RecordDetailView({
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
   const [assignIds, setAssignIds] = useState<number[] | null>(null);
+
+  // Leaving the Transcript tab unmounts the player, so playback stops; drop the
+  // playhead too, or returning would light a line that is not playing.
+  useEffect(() => {
+    if (activeTab !== "transcript") setPlayhead(null);
+  }, [activeTab]);
 
   // Lines the clustering left unresolved (no voice cluster to name): what batch
   // assignment works on.
@@ -1660,7 +1681,7 @@ function RecordDetailView({
         onChange={onTabChange}
         fillHeight
         toolbar={
-          audioSrc || bookmarksButton ? (
+          activeTab === "transcript" && (audioSrc || bookmarksButton) ? (
             <div className="flex items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
               {audioSrc && (
                 <ListenAudioPlayer
@@ -2346,8 +2367,8 @@ export function HistoryModule({
 
       {/* The detail view manages its own scroll (the transcript's line list is
           the only scroll area), so this wrapper only scrolls the list view.
-          The Home command bar docks below this area in flow, so neither view
-          needs extra bottom room to clear it. */}
+          The floating Home command bar overlays this area; the content keeps
+          the full height and the bar can be collapsed to read behind it. */}
       <div
         className={cn(
           "flex-1 min-h-0 p-6",

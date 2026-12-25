@@ -30,7 +30,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { ChevronDown, Copy, Send } from "lucide-react";
+import { ChevronDown, ChevronUp, Copy, Send } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import type {
@@ -179,8 +179,16 @@ type LastResult =
   | { kind: "copyFailed" };
 
 export function AgentCommandBar({
+  collapsed = false,
+  onToggleCollapsed,
   onOpenSkills,
 }: {
+  /** Whether the bar is collapsed to a pill. The shell owns this so it can
+   *  also reclaim the bar's room in the content below. */
+  collapsed?: boolean;
+  /** Toggles the collapsed state. Without it the bar stays expanded and shows
+   *  no collapse control. */
+  onToggleCollapsed?: () => void;
   /** Opens the Skills plaza, where the user installs and manages skills. */
   onOpenSkills?: () => void;
 }) {
@@ -643,6 +651,23 @@ export function AgentCommandBar({
     return text;
   }
 
+  // Collapsed, the bar shrinks to a pill at the corner so the content below
+  // gets its full height back; the pill reopens it (the shell owns the state).
+  if (collapsed) {
+    return (
+      <KiwordButton
+        variant="default"
+        className="gap-2 shadow-kw-lg"
+        aria-label={label("expand")}
+        title={label("expand")}
+        onClick={onToggleCollapsed}
+      >
+        {label("title")}
+        <ChevronUp size={15} aria-hidden="true" />
+      </KiwordButton>
+    );
+  }
+
   return (
     <KiwordCard
       className="relative p-4"
@@ -733,6 +758,20 @@ export function AgentCommandBar({
             onClick={onOpenSkills}
           >
             {label("allSkills")}
+          </KiwordButton>
+        )}
+        {/* Collapses the bar to the corner pill, giving the list its full
+            height back. Only shown when the shell can toggle the state. */}
+        {onToggleCollapsed && (
+          <KiwordButton
+            variant="ghost"
+            size="icon"
+            className="shrink-0"
+            aria-label={label("collapse")}
+            title={label("collapse")}
+            onClick={onToggleCollapsed}
+          >
+            <ChevronDown size={16} aria-hidden="true" />
           </KiwordButton>
         )}
       </div>

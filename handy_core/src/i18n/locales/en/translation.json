@@ -1125,6 +1125,8 @@
     },
     "agentBar": {
       "title": "Send to an agent",
+      "collapse": "Collapse",
+      "expand": "Expand",
       "agentLabel": "Agent",
       "agentCodex": "Codex",
       "agentClaudeCode": "Claude Code",

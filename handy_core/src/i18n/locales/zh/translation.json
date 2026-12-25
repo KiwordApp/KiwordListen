@@ -1125,6 +1125,8 @@
     },
     "agentBar": {
       "title": "发送给 Agent",
+      "collapse": "收起",
+      "expand": "展开",
       "agentLabel": "Agent",
       "agentCodex": "Codex",
       "agentClaudeCode": "Claude Code",
