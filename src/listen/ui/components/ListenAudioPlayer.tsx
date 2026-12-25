@@ -12,7 +12,11 @@ export interface ListenAudioPlayerHandle {
 }
 
 export interface ListenAudioPlayerProps {
-  /** A URL the media element can load (an asset-protocol URL from the backend). */
+  /**
+   * Asset-protocol URL of the recording. When the protocol's derived MIME type
+   * is one the media element rejects (FLAC), the player re-wraps the bytes into
+   * a playable blob before loading it.
+   */
   src: string;
   /** Playhead position in seconds, as playback advances. */
   onTimeUpdate?: (seconds: number) => void;
@@ -30,6 +34,16 @@ function formatClock(seconds: number): string {
   return h > 0 ? `${h}:${m}:${s}` : `${m}:${s}`;
 }
 
+// Tauri's asset protocol derives the MIME from the file header, which reports
+// FLAC as "audio/x-flac". Chromium only decodes the canonical "audio/flac", so
+// it silently refuses the stream. Returning the canonical type here asks the
+// caller to re-wrap the bytes into a playable Blob; other formats stay as-is
+// because the element can load them directly.
+function canonicalMime(url: string): string | null {
+  const path = url.split(/[?#]/)[0].toLowerCase();
+  return path.endsWith(".flac") ? "audio/flac" : null;
+}
+
 // Listen's transcript player: a native `<audio>` element driven by a play/pause
 // button and an inline scrubber, with an imperative `seek`/`play`/`pause` so a
 // transcript line can drive the playhead. Position and duration are reported to
@@ -43,6 +57,33 @@ export const ListenAudioPlayer = React.forwardRef<
   const [playing, setPlaying] = React.useState(false);
   const [current, setCurrent] = React.useState(0);
   const [duration, setDuration] = React.useState(0);
+  const [objectUrl, setObjectUrl] = React.useState<string | null>(null);
+
+  // When the source needs a corrected MIME, re-wrap its bytes into a Blob with
+  // the canonical type and hand the element a blob: URL instead. Without this
+  // the element has no decoder for "audio/x-flac" and stays silent.
+  const mime = canonicalMime(src);
+  React.useEffect(() => {
+    if (!mime) return;
+    let cancelled = false;
+    let url: string | null = null;
+    fetch(src)
+      .then((response) => response.blob())
+      .then((blob) => {
+        if (cancelled) return;
+        url = URL.createObjectURL(blob.slice(0, blob.size, mime));
+        setObjectUrl(url);
+      })
+      .catch(() => {
+        // Fall back to the original URL so a fetch failure is not masked.
+        if (!cancelled) setObjectUrl(null);
+      });
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [src, mime]);
+  const playableSrc = mime ? objectUrl : src;
 
   // Latest callbacks live in refs so the media listeners bind once and never
   // capture a stale handler when the parent re-renders.
@@ -148,7 +189,12 @@ export const ListenAudioPlayer = React.forwardRef<
       <span className="shrink-0 tabular-nums text-xs text-kw-text-secondary">
         {formatClock(duration)}
       </span>
-      <audio ref={audioRef} src={src} preload="metadata" className="hidden" />
+      <audio
+        ref={audioRef}
+        src={playableSrc ?? undefined}
+        preload="metadata"
+        className="hidden"
+      />
     </div>
   );
 });

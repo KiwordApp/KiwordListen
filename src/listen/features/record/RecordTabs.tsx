@@ -35,6 +35,11 @@ interface RecordTabsProps {
   /** Panels keyed by tab id; only the active one is mounted. */
   panels: Record<RecordTabId, ReactNode>;
   /**
+   * A bar shown between the tab row and the active panel (the history detail
+   * docks its audio player here, just under the tabs).
+   */
+  toolbar?: ReactNode;
+  /**
    * Fill the parent's height and let the active panel own the scroll, instead
    * of growing with its content. The history detail uses this so the tab bar
    * and the transcript header stay fixed while only the lines scroll.
@@ -46,6 +51,7 @@ export function RecordTabs({
   active,
   onChange,
   panels,
+  toolbar,
   fillHeight = false,
 }: RecordTabsProps) {
   const { t } = useTranslation();
@@ -114,6 +120,9 @@ export function RecordTabs({
           );
         })}
       </div>
+      {toolbar !== undefined && toolbar !== null && (
+        <div className="mt-4 shrink-0">{toolbar}</div>
+      )}
       <div
         role="tabpanel"
         id={`record-panel-${active}`}

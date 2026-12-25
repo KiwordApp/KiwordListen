@@ -50,26 +50,15 @@ export function HomeModule({
   // The finished session to reveal in the list after a session completes, so
   // its transcript opens instead of dropping the user back on the list.
   const [revealMeetingId, setRevealMeetingId] = useState<number | null>(null);
-  // Whether the list has a meeting detail open. The bottom-docked command bar
-  // hides then, where it would cover the transcript; the list reports this
-  // through the same channel the shell uses to hide its navigation.
-  const [detailOpen, setDetailOpen] = useState(false);
+  // Whether the floating command bar is collapsed to a pill. Kept here so the
+  // bar's toggle lives with the bar it controls.
+  const [barCollapsed, setBarCollapsed] = useState(false);
 
   useEffect(() => {
     if (pendingImportPath !== null) setView("dictation");
   }, [pendingImportPath]);
 
   const closeDictation = useCallback(() => setView("list"), []);
-
-  // Keep a stable identity: the list re-runs its layout effect whenever this
-  // callback changes, so an inline arrow would fire it on every render.
-  const handleImmersiveChange = useCallback(
-    (immersive: boolean) => {
-      setDetailOpen(immersive);
-      onImmersiveChange?.(immersive);
-    },
-    [onImmersiveChange],
-  );
 
   if (view === "dictation") {
     return (
@@ -91,8 +80,8 @@ export function HomeModule({
   }
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col">
-      <div className="min-h-0 flex-1">
+    <div className="relative h-full min-h-0">
+      <div className="h-full min-h-0">
         <HistoryModule
           openMeetingId={revealMeetingId ?? openMeetingId}
           onMeetingOpened={() => {
@@ -100,7 +89,7 @@ export function HomeModule({
             onMeetingOpened?.();
           }}
           onOpenSkills={onOpenSkills}
-          onImmersiveChange={handleImmersiveChange}
+          onImmersiveChange={onImmersiveChange}
           onNewDictation={() => {
             setRevealMeetingId(null);
             setView("dictation");
@@ -110,18 +99,26 @@ export function HomeModule({
           spaces={spaces}
         />
       </div>
-      {/* The agent command bar is docked to the bottom and floats over the
-          list, so it never takes a block out of the content area (the list
-          reserves room for it with its own bottom padding). It stays on the
-          first-level list view only — the dictation view returns above this
-          point, and an open meeting detail hides it. */}
-      {!detailOpen && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-6 pb-6">
-          <div className="pointer-events-auto">
-            <AgentCommandBar onOpenSkills={onOpenSkills} />
-          </div>
+      {/* The agent command bar floats over the content instead of docking
+          below it, so the list and an open meeting detail both keep the full
+          height. It serves both alike, and collapses to a corner pill to free
+          the space entirely. The dictation view returns above this point and
+          has no bar. */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex px-6 pb-6">
+        {/* Only the bar itself is interactive, so a click beside it (or below)
+            still reaches the content underneath. */}
+        <div
+          className={
+            "pointer-events-auto " + (barCollapsed ? "ml-auto" : "w-full")
+          }
+        >
+          <AgentCommandBar
+            collapsed={barCollapsed}
+            onToggleCollapsed={() => setBarCollapsed((value) => !value)}
+            onOpenSkills={onOpenSkills}
+          />
         </div>
-      )}
+      </div>
     </div>
   );
 }

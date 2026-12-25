@@ -9,8 +9,9 @@
 // rename dialog right where a line is read, instead of scrolling back to the card.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { AudioLines, Check, Merge, Pencil } from "lucide-react";
+import { AudioLines, Check, ChevronDown, Merge, Pencil } from "lucide-react";
 import { commands, events } from "@/bindings";
 import type { ContactEntry, MeetingSpeaker, SpeakerCandidate } from "@/bindings";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
@@ -466,11 +467,15 @@ export function MeetingSpeakers({
   speakers,
   onReview,
   reviewingKey = null,
+  actions,
 }: {
   meetingId: number;
   speakers: MeetingSpeaker[];
   onReview?: (speaker: MeetingSpeaker) => void;
   reviewingKey?: string | null;
+  /** Controls about the speakers, shown at the right of the header (the history
+   *  detail puts its line-selection controls here). */
+  actions?: ReactNode;
 }) {
   const { t } = useTranslation();
   const [renameTarget, setRenameTarget] = useState<MeetingSpeaker | null>(null);
@@ -479,6 +484,10 @@ export function MeetingSpeakers({
     into: string;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Collapsed by default: the names alone are enough to recognise who spoke,
+  // and the naming/merging tools are one click away when they are needed, so
+  // the transcript above gets the height back.
+  const [expanded, setExpanded] = useState(false);
 
   const confirm = async (speaker: MeetingSpeaker) => {
     const res = await commands.listenConfirmMeetingSpeaker(
@@ -522,94 +531,126 @@ export function MeetingSpeakers({
   return (
     <div>
       <KiwordCard className="p-4">
-        <h3 className="text-sm font-medium text-kw-text-primary">
-          {t("listen.history.speakers.title")}
-        </h3>
-        <p className="mt-1 text-xs text-kw-text-secondary">
-          {t("listen.history.speakers.hint")}
-        </p>
-        {error && (
-          <p role="alert" className="mt-2 text-xs text-kw-error">
-            {error}
-          </p>
-        )}
-        <ul className="mt-3 flex flex-wrap gap-2">
-          {speakers.map((speaker) => (
-            <li
-              key={speaker.cluster_key}
+        <div className="flex w-full items-center gap-2">
+          {/* The header toggles the body: it always shows who spoke, and reveals
+              the hint and the per-speaker tools only when opened. */}
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            aria-expanded={expanded}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          >
+            <ChevronDown
               className={cn(
-                "flex items-center gap-1 rounded-kw-full bg-kw-bg-hover py-1 pl-3 pr-1 text-sm text-kw-text-primary",
-                reviewingKey === speaker.cluster_key &&
-                  "ring-1 ring-kw-primary-500",
+                "h-4 w-4 shrink-0 text-kw-text-secondary transition-transform",
+                !expanded && "-rotate-90",
               )}
-            >
-              <span
-                className={
-                  speaker.speaker_id === null
-                    ? "text-kw-text-secondary"
-                    : "font-medium"
-                }
-              >
-                {speaker.display_name}
-              </span>
-              {speaker.name_source === "uia" && (
-                <>
+              aria-hidden="true"
+            />
+            <span className="shrink-0 text-sm font-medium text-kw-text-primary">
+              {t("listen.history.speakers.title")}
+            </span>
+            <span className="min-w-0 flex-1 truncate text-xs text-kw-text-secondary">
+              {speakers.map((speaker) => speaker.display_name).join(" · ")}
+            </span>
+          </button>
+          {/* Controls that act on the speakers stay on the header (outside the
+              toggle), so they remain reachable while the body is collapsed. */}
+          {actions && (
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+              {actions}
+            </div>
+          )}
+        </div>
+        {expanded && (
+          <>
+            <p className="mt-2 text-xs text-kw-text-secondary">
+              {t("listen.history.speakers.hint")}
+            </p>
+            {error && (
+              <p role="alert" className="mt-2 text-xs text-kw-error">
+                {error}
+              </p>
+            )}
+            <ul className="mt-3 flex flex-wrap gap-2">
+              {speakers.map((speaker) => (
+                <li
+                  key={speaker.cluster_key}
+                  className={cn(
+                    "flex items-center gap-1 rounded-kw-full bg-kw-bg-hover py-1 pl-3 pr-1 text-sm text-kw-text-primary",
+                    reviewingKey === speaker.cluster_key &&
+                      "ring-1 ring-kw-primary-500",
+                  )}
+                >
                   <span
-                    className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-500"
-                    title={t("listen.history.speakers.autoHint")}
+                    className={
+                      speaker.speaker_id === null
+                        ? "text-kw-text-secondary"
+                        : "font-medium"
+                    }
                   >
-                    {t("listen.history.speakers.auto")}
+                    {speaker.display_name}
                   </span>
+                  {speaker.name_source === "uia" && (
+                    <>
+                      <span
+                        className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-500"
+                        title={t("listen.history.speakers.autoHint")}
+                      >
+                        {t("listen.history.speakers.auto")}
+                      </span>
+                      <KiwordButton
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 w-6 px-0"
+                        aria-label={t("listen.history.speakers.confirm")}
+                        onClick={() => void confirm(speaker)}
+                      >
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      </KiwordButton>
+                    </>
+                  )}
+                  {onReview && (
+                    <KiwordButton
+                      variant="ghost"
+                      size="sm"
+                      className={cn(
+                        "h-6 w-6 px-0",
+                        reviewingKey === speaker.cluster_key &&
+                          "text-kw-primary-500",
+                      )}
+                      aria-label={t("listen.history.speakers.review")}
+                      aria-pressed={reviewingKey === speaker.cluster_key}
+                      onClick={() => onReview(speaker)}
+                    >
+                      <AudioLines className="h-3.5 w-3.5" aria-hidden="true" />
+                    </KiwordButton>
+                  )}
                   <KiwordButton
                     variant="ghost"
                     size="sm"
                     className="h-6 w-6 px-0"
-                    aria-label={t("listen.history.speakers.confirm")}
-                    onClick={() => void confirm(speaker)}
+                    aria-label={t("listen.history.speakers.rename")}
+                    onClick={() => setRenameTarget(speaker)}
                   >
-                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                   </KiwordButton>
-                </>
-              )}
-              {onReview && (
-                <KiwordButton
-                  variant="ghost"
-                  size="sm"
-                  className={cn(
-                    "h-6 w-6 px-0",
-                    reviewingKey === speaker.cluster_key &&
-                      "text-kw-primary-500",
+                  {speakers.length > 1 && (
+                    <KiwordButton
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 w-6 px-0"
+                      aria-label={t("listen.history.speakers.merge")}
+                      onClick={() => startMerge(speaker)}
+                    >
+                      <Merge className="h-3.5 w-3.5" aria-hidden="true" />
+                    </KiwordButton>
                   )}
-                  aria-label={t("listen.history.speakers.review")}
-                  aria-pressed={reviewingKey === speaker.cluster_key}
-                  onClick={() => onReview(speaker)}
-                >
-                  <AudioLines className="h-3.5 w-3.5" aria-hidden="true" />
-                </KiwordButton>
-              )}
-              <KiwordButton
-                variant="ghost"
-                size="sm"
-                className="h-6 w-6 px-0"
-                aria-label={t("listen.history.speakers.rename")}
-                onClick={() => setRenameTarget(speaker)}
-              >
-                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              </KiwordButton>
-              {speakers.length > 1 && (
-                <KiwordButton
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 w-6 px-0"
-                  aria-label={t("listen.history.speakers.merge")}
-                  onClick={() => startMerge(speaker)}
-                >
-                  <Merge className="h-3.5 w-3.5" aria-hidden="true" />
-                </KiwordButton>
-              )}
-            </li>
-          ))}
-        </ul>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </KiwordCard>
 
       {renameTarget && (

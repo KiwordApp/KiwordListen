@@ -407,6 +407,23 @@ unsafe fn scan_tile_roster(
     Ok(roster)
 }
 
+/// The sole remote participant of a roster, when the layout exposes exactly
+/// one and its microphone is open.
+///
+/// A compact Teams layout (a 1:1 call, or the single tile Teams shows beside
+/// shared content) carries no speaking badge, so the announce and badge
+/// channels stay silent and every remote line falls back to `Speaker N`. With
+/// only one remote possible, an open microphone on it is the only candidate
+/// for remote speech. Two or more remotes carry no such evidence — the tile
+/// order says nothing about who is talking.
+fn sole_open_remote(roster: &[(String, bool, bool)]) -> Option<&str> {
+    let mut remotes = roster.iter().filter(|(_, _, is_self)| !*is_self);
+    match (remotes.next(), remotes.next()) {
+        (Some((name, true, _)), None) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 /// Poll the gallery tiles once and emit `SpeakerEvent`s for mic-state
 /// transitions since the previous poll. Returns how many participant tiles
 /// the scan saw (0 also covers scan failures) — the worker uses that as the
@@ -424,6 +441,19 @@ fn emit_roster_transitions(
             if active { highlights.insert(name.to_owned(), is_self); }
         })
     };
+    // A compact layout (a 1:1 call, or the single tile Teams shows beside
+    // shared content) carries no speaking badge, so the announce and badge
+    // channels stay silent and every remote line would fall back to
+    // `Speaker N`. With exactly one remote visible, its open microphone is
+    // the only possible source of far-end speech, so treat that tile as the
+    // active speaker: the session names its lines live and the auto-namer
+    // scores the same evidence. Two or more remotes give the tile order no
+    // such meaning, and no visible remote gives no evidence at all.
+    if let Ok(roster) = &roster {
+        if let Some(name) = sole_open_remote(roster) {
+            highlights.insert(name.to_owned(), false);
+        }
+    }
     let now_ms = t0.elapsed().as_millis() as u64;
     for (name, is_self, active) in previous_highlights.iter()
         .filter(|(name, _)| !highlights.contains_key(*name))
@@ -1053,6 +1083,26 @@ mod tests {
         // The generic context-menu suffix alone must not admit a non-self
         // element as a participant.
         assert_eq!(parse_tile_speaker("Share, Has context menu"), None);
+    }
+
+    #[test]
+    fn sole_open_remote_only_names_a_lone_unmuted_participant() {
+        let me = ("Kevin Cheng".to_string(), true, true);
+        let remote = |name: &str, open: bool| (name.to_string(), open, false);
+        // Exactly one remote, unmuted: the only possible far-end talker.
+        assert_eq!(
+            sole_open_remote(&[me.clone(), remote("David", true)]),
+            Some("David")
+        );
+        // The lone remote is muted: no evidence names it.
+        assert_eq!(sole_open_remote(&[me.clone(), remote("David", false)]), None);
+        // Two remotes: the tile order says nothing about who talks.
+        assert_eq!(
+            sole_open_remote(&[me.clone(), remote("David", true), remote("Lucy", true)]),
+            None
+        );
+        // Only the local user: no remote to name.
+        assert_eq!(sole_open_remote(&[me]), None);
     }
 
     // --- roster_transitions ---
