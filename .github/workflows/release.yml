@@ -6,10 +6,12 @@ name: Release
 #     If empty, patch-bump the highest stable tag (or tauri.conf.json without one).
 #   prerelease: mark the draft as a pre-release. Defaults to false, required true for RCs.
 #   bundles: nsis (default) or nsis,msi.
+#   publish: publish the draft as latest once the signed build succeeds. Defaults
+#     to false so a maintainer can install and start the draft first.
 # Tag the selected commit and build the signed installers from that same SHA.
-# A maintainer installs and starts the draft before publishing it.
-# The draft is intentional: nothing reaches the in-app updater until a maintainer
-# publishes it from the Releases page. The workflow never pushes to a branch;
+# The draft is intentional: nothing reaches the in-app updater until the release
+# is published, either by a maintainer from the Releases page or by the final
+# publish job when `publish` is true. The workflow never pushes to a branch;
 # it only pushes the release tag.
 
 on:
@@ -37,6 +39,11 @@ on:
         options:
           - "nsis"
           - "nsis,msi"
+      publish:
+        description: "Publish the draft release (latest for stable, pre-release for RCs) once the signed build succeeds."
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -144,3 +151,33 @@ jobs:
       # Releases always build from scratch — never restore the Rust cache.
       no-cache: true
     secrets: inherit
+
+  publish:
+    needs: [prepare, create-release, build]
+    if: ${{ inputs.publish }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify uploaded release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          echo "$assets"
+          echo "$assets" | grep -q 'latest\.json' || { echo "::error::latest.json was not uploaded for $TAG"; exit 1; }
+          echo "$assets" | grep -q '\.exe$' || { echo "::error::No Windows installer was uploaded for $TAG"; exit 1; }
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "$PRERELEASE" == "true" ]]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          else
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          fi
