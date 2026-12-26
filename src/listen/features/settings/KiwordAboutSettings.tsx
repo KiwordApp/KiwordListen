@@ -7,7 +7,6 @@ import { SettingContainer } from "@/components/ui/SettingContainer";
 import { AppDataDirectory } from "@/components/settings/AppDataDirectory";
 import { AppLanguageSelector } from "@/components/settings/AppLanguageSelector";
 import { ShowWhatsNewOnUpdate } from "@/components/settings/ShowWhatsNewOnUpdate";
-import { ThemeSelector } from "@/components/settings/ThemeSelector";
 import { LogDirectory } from "@/components/settings/debug";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 
@@ -36,7 +35,6 @@ export function KiwordAboutSettings() {
     <div className="mx-auto w-full max-w-3xl space-y-6">
       <SettingsGroup title={t("settings.about.title")}>
         <AppLanguageSelector descriptionMode="tooltip" grouped={true} />
-        <ThemeSelector descriptionMode="tooltip" grouped={true} />
         <SettingContainer
           title={t("listen.settings.about.version.title")}
           description={t("listen.settings.about.version.description")}

@@ -17,6 +17,10 @@ import {
 import { HistoryModule } from "@listen/features/history/HistoryModule";
 import type { SpaceFilter } from "@listen/features/history/HistoryModule";
 import { MeetingModule } from "@listen/features/meeting/MeetingModule";
+import {
+  AppWindowControls,
+  useFramelessWindow,
+} from "@listen/ui/components/AppWindowChrome";
 
 type HomeView = "list" | "dictation";
 
@@ -60,6 +64,9 @@ export function HomeModule({
   // resize/collapse/maximize state is remembered across launches.
   const drawer = useAgentDrawerLayout();
   const drawerCollapsed = drawer.mode === "collapsed";
+  // On the frameless Windows window the controls overlay the top-right corner
+  // of the shared title bar, so Home's title-bar region reserves that width.
+  const frameless = useFramelessWindow();
 
   useEffect(() => {
     if (pendingImportPath !== null) setView("dictation");
@@ -112,7 +119,12 @@ export function HomeModule({
         sideMaximized={drawer.mode === "maximized"}
         sideHeader={
           drawerCollapsed ? (
-            <div className="flex shrink-0 items-center border-s border-kw-border px-1.5">
+            <div
+              className={cn(
+                "flex shrink-0 items-center border-s border-kw-border ps-1.5",
+                frameless ? "pe-[132px]" : "pe-1.5",
+              )}
+            >
               <AgentDrawerHeader mode="collapsed" layout={drawer} />
             </div>
           ) : (
@@ -120,6 +132,7 @@ export function HomeModule({
               className={cn(
                 "relative flex shrink-0 items-center border-s border-kw-border transition-[width] duration-200 ease-out",
                 drawer.dragging && "transition-none",
+                frameless && "pe-[132px]",
               )}
               style={{ width: drawer.width }}
             >
@@ -151,6 +164,7 @@ export function HomeModule({
           </div>
         }
       />
+      <AppWindowControls className="fixed right-0 top-0 z-[80] h-14" />
     </div>
   );
 }

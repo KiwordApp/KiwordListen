@@ -36,12 +36,14 @@ import {
   Folder,
   FolderInput,
   GraduationCap,
+  ListChecks,
   Loader2,
   Mail,
   Mic,
   Pencil,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -51,8 +53,11 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { commands, events } from "@/bindings";
 import type {
   MeetingDetail,
+  MeetingSearchResult,
   MeetingSpeaker,
   MeetingSummary,
+  SearchHit,
+  SearchHitKind,
   SessionState,
   Space,
   StoredSegment,
@@ -143,6 +148,17 @@ function buildMetaLine(detail: MeetingDetail, t: TFunction): string {
   ].join(" · ");
 }
 
+// One-line preview shown under the detail title: the AI summary's opening
+// section when present, otherwise the first transcript line, collapsed to a
+// single line so the header stays predictable before a summary exists.
+function detailPreviewLine(detail: MeetingDetail): string | null {
+  const section = detail.enhanced_summary?.find((s) => s.content.trim());
+  const raw =
+    section?.content ?? detail.segments.find((s) => s.text.trim())?.text;
+  if (!raw) return null;
+  return raw.replace(/\s+/g, " ").trim();
+}
+
 // The sections a document can be built from: the AI summary, the transcript,
 // the private note, and the action items. The first three also export on their
 // own from their tab; the todo list only rides along with the whole meeting.
@@ -185,6 +201,74 @@ function sectionForTab(tab: RecordTabId): ExportSectionId {
     case "todoList":
       return "todo";
   }
+}
+
+// Where a search hit should land inside the detail view: the exact transcript
+// line / action item, or the query terms to scroll to inside an editor.
+interface DetailFocus {
+  segmentId?: number;
+  taskId?: number;
+  query?: string;
+}
+
+// The translated name of a search-hit kind, reusing the record tab labels so a
+// hit badge and the tab it opens always read the same.
+function hitKindLabelKey(kind: SearchHitKind): string {
+  switch (kind) {
+    case "transcript":
+      return "listen.record.tabs.transcript";
+    case "summary":
+      return "listen.record.tabs.aiSummary";
+    case "note":
+      return "listen.record.tabs.myNote";
+    case "todo":
+      return "listen.record.tabs.todoList";
+  }
+}
+
+function HitKindIcon({
+  kind,
+  className,
+}: {
+  kind: SearchHitKind;
+  className?: string;
+}) {
+  const Icon =
+    kind === "summary"
+      ? Sparkles
+      : kind === "note"
+        ? Pencil
+        : kind === "todo"
+          ? ListChecks
+          : Mic;
+  return <Icon className={className} aria-hidden="true" />;
+}
+
+// Wrap every occurrence of a query term inside `text` so a hit reads at a
+// glance; non-matching text stays untouched.
+function HighlightMatches({ text, terms }: { text: string; terms: string[] }) {
+  const escaped = [...new Set(terms)]
+    .filter((term) => term.length > 0)
+    .sort((a, b) => b.length - a.length)
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (escaped.length === 0) return <>{text}</>;
+  const parts = text.split(new RegExp(`(${escaped.join("|")})`, "gi"));
+  return (
+    <>
+      {parts.map((part, index) =>
+        index % 2 === 1 ? (
+          <mark
+            key={index}
+            className="rounded-kw-sm bg-kw-warning/30 px-0.5 text-kw-text-primary"
+          >
+            {part}
+          </mark>
+        ) : (
+          <span key={index}>{part}</span>
+        ),
+      )}
+    </>
+  );
 }
 
 // The AI summary as markdown: an H2 heading, then an H3 per section. Empty
@@ -700,13 +784,18 @@ function GroupHeader({ children }: { children: ReactNode }) {
 
 // One session row. A live still-recording session has no duration or segment
 // count yet and no export/delete actions; everything else is shared, so the
-// pinned live row and the historical rows cannot drift apart.
+// pinned live row and the historical rows cannot drift apart. In search
+// results `hits` lists the matching places inside the meeting; each one jumps
+// straight to that content.
 function MeetingRow({
   meeting: m,
   live,
   exportingId,
   spaces,
+  hits,
+  queryTerms,
   onOpen,
+  onOpenHit,
   onExport,
   onCopyEmail,
   onMove,
@@ -716,7 +805,10 @@ function MeetingRow({
   live: boolean;
   exportingId: number | null;
   spaces: Space[];
+  hits?: SearchHit[];
+  queryTerms?: string[];
   onOpen: () => void;
+  onOpenHit?: (hit: SearchHit) => void;
   onExport?: (format: ExportFormat) => void;
   onCopyEmail?: () => void;
   onMove?: (spaceId: number | null) => void;
@@ -724,56 +816,83 @@ function MeetingRow({
 }) {
   const { t } = useTranslation();
   return (
-    <div className="group flex items-center gap-1 rounded-kw-lg px-2 py-1.5 transition-colors hover:bg-kw-bg-hover focus-within:bg-kw-bg-hover">
-      <KiwordButton
-        variant="ghost"
-        onClick={onOpen}
-        className="h-auto min-w-0 flex-1 items-center justify-start gap-3 rounded-kw-lg px-1 py-1 text-left hover:bg-transparent"
-      >
-        <ModeIcon mode={m.mode} />
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="truncate text-sm font-medium text-kw-text-primary">
-            {m.title}
+    <div className="group rounded-kw-lg px-2 py-1.5 transition-colors hover:bg-kw-bg-hover focus-within:bg-kw-bg-hover">
+      <div className="flex items-center gap-1">
+        <KiwordButton
+          variant="ghost"
+          onClick={onOpen}
+          className="h-auto min-w-0 flex-1 items-center justify-start gap-3 rounded-kw-lg px-1 py-1 text-left hover:bg-transparent"
+        >
+          <ModeIcon mode={m.mode} />
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="truncate text-sm font-medium text-kw-text-primary">
+              <HighlightMatches text={m.title} terms={queryTerms ?? []} />
+            </span>
+            <span className="text-xs text-kw-text-secondary">
+              {t(modeLabelKey(m.mode))}
+              {" · "}
+              {live
+                ? t("listen.history.inProgress")
+                : `${formatDuration(m.started_at, m.ended_at)} · ${t(
+                    "listen.history.segmentsCount",
+                    { count: m.segment_count },
+                  )}`}
+            </span>
           </span>
-          <span className="text-xs text-kw-text-secondary">
-            {t(modeLabelKey(m.mode))}
-            {" · "}
-            {live
-              ? t("listen.history.inProgress")
-              : `${formatDuration(m.started_at, m.ended_at)} · ${t(
-                  "listen.history.segmentsCount",
-                  { count: m.segment_count },
-                )}`}
+          <span className="shrink-0 text-xs tabular-nums text-kw-text-secondary">
+            {formatTime(m.started_at)}
           </span>
-        </span>
-        <span className="shrink-0 text-xs tabular-nums text-kw-text-secondary">
-          {formatTime(m.started_at)}
-        </span>
-      </KiwordButton>
-      {!live && (
-        // Kept in the tab order while hidden, so a keyboard user reveals them
-        // by focusing rather than hovering.
-        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-          <MoveSpaceMenu
-            spaces={spaces}
-            currentFolderId={m.folder_id}
-            onMove={(spaceId) => onMove?.(spaceId)}
-          />
-          <ExportMenu
-            busy={exportingId === m.id}
-            onExportMarkdown={() => onExport?.("markdown")}
-            onExportHtml={() => onExport?.("html")}
-            onCopyEmail={() => onCopyEmail?.()}
-          />
-          <KiwordButton
-            variant="ghost"
-            size="icon"
-            onClick={() => onDelete?.()}
-            aria-label={t("listen.history.delete")}
-            className="shrink-0"
-          >
-            <Trash2 className="h-4 w-4" aria-hidden="true" />
-          </KiwordButton>
+        </KiwordButton>
+        {!live && (
+          // Kept in the tab order while hidden, so a keyboard user reveals them
+          // by focusing rather than hovering.
+          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+            <MoveSpaceMenu
+              spaces={spaces}
+              currentFolderId={m.folder_id}
+              onMove={(spaceId) => onMove?.(spaceId)}
+            />
+            <ExportMenu
+              busy={exportingId === m.id}
+              onExportMarkdown={() => onExport?.("markdown")}
+              onExportHtml={() => onExport?.("html")}
+              onCopyEmail={() => onCopyEmail?.()}
+            />
+            <KiwordButton
+              variant="ghost"
+              size="icon"
+              onClick={() => onDelete?.()}
+              aria-label={t("listen.history.delete")}
+              className="shrink-0"
+            >
+              <Trash2 className="h-4 w-4" aria-hidden="true" />
+            </KiwordButton>
+          </div>
+        )}
+      </div>
+      {hits && hits.length > 0 && (
+        <div className="mt-1 flex flex-col gap-0.5 border-t border-kw-border pl-12 pt-1">
+          {hits.map((hit, index) => (
+            <button
+              key={`${hit.kind}-${hit.segment_id ?? hit.task_id ?? index}`}
+              type="button"
+              onClick={() => onOpenHit?.(hit)}
+              className="flex w-full items-start gap-2 rounded-kw-md px-2 py-1.5 text-left transition-colors hover:bg-kw-bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kw-primary-500"
+            >
+              <span className="mt-0.5 flex shrink-0 items-center gap-1 rounded-kw-full bg-kw-bg-hover px-2 py-0.5 text-[11px] font-medium text-kw-text-secondary">
+                <HitKindIcon kind={hit.kind} className="h-3 w-3" />
+                {t(hitKindLabelKey(hit.kind))}
+              </span>
+              <span className="min-w-0 flex-1 text-xs leading-relaxed text-kw-text-secondary">
+                {hit.section_title && (
+                  <span className="font-medium text-kw-text-primary">
+                    {hit.section_title} ·{" "}
+                  </span>
+                )}
+                <HighlightMatches text={hit.snippet} terms={queryTerms ?? []} />
+              </span>
+            </button>
+          ))}
         </div>
       )}
     </div>
@@ -795,6 +914,9 @@ function MeetingList({
   onCopyEmail,
   onMove,
   onDelete,
+  hitsByMeeting,
+  queryTerms,
+  onOpenHit,
 }: {
   liveMeetings: MeetingSummary[];
   meetings: MeetingSummary[] | null;
@@ -810,6 +932,11 @@ function MeetingList({
   onCopyEmail: (meeting: MeetingSummary) => void;
   onMove: (meeting: MeetingSummary, spaceId: number | null) => void;
   onDelete: (meeting: MeetingSummary) => void;
+  /** Matching places per meeting shown while a search query is active. */
+  hitsByMeeting?: Map<number, SearchHit[]>;
+  /** Query terms highlighted inside result titles and snippets. */
+  queryTerms?: string[];
+  onOpenHit?: (meetingId: number, hit: SearchHit) => void;
 }) {
   const { t, i18n } = useTranslation();
   if (meetings === null) return null;
@@ -902,7 +1029,10 @@ function MeetingList({
                     live={false}
                     exportingId={exportingId}
                     spaces={spaces}
+                    hits={hitsByMeeting?.get(m.id)}
+                    queryTerms={queryTerms}
                     onOpen={() => onOpen(m.id)}
+                    onOpenHit={(hit) => onOpenHit?.(m.id, hit)}
                     onExport={(format) => onExport(m, format)}
                     onCopyEmail={() => onCopyEmail(m)}
                     onMove={(spaceId) => onMove(m, spaceId)}
@@ -959,6 +1089,7 @@ function DetailSegments({
   onToggleSelect,
   onAssignLines,
   speakerActions,
+  focusSegmentId,
 }: {
   detail: MeetingDetail;
   speakers: MeetingSpeaker[];
@@ -986,12 +1117,15 @@ function DetailSegments({
   /** The batch-selection controls, owned by the detail view, shown on the
    *  Speakers card because naming a line and picking lines are the same job. */
   speakerActions?: ReactNode;
+  /** Transcript line opened from a search hit: scrolled to and ringed briefly. */
+  focusSegmentId?: number;
 }) {
   const { t } = useTranslation();
   const lineRefs = useRef(new Map<number, HTMLElement>());
   const listRef = useRef<HTMLDivElement>(null);
   const programmaticScrollAt = useRef(0);
   const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [flashSegmentId, setFlashSegmentId] = useState<number | null>(null);
   const [renameTarget, setRenameTarget] = useState<MeetingSpeaker | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Speaker currently being checked by ear: while set, only that cluster's
@@ -1066,6 +1200,19 @@ function DetailSegments({
     programmaticScrollAt.current = performance.now();
     el.scrollIntoView({ block: "center", behavior: "smooth" });
   }, []);
+
+  // A search hit opens the transcript at one line: bring it into view and
+  // ring it briefly so the eye lands on the matched sentence.
+  useEffect(() => {
+    if (focusSegmentId == null) {
+      setFlashSegmentId(null);
+      return;
+    }
+    scrollLineIntoView(focusSegmentId);
+    setFlashSegmentId(focusSegmentId);
+    const timer = window.setTimeout(() => setFlashSegmentId(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [focusSegmentId, scrollLineIntoView]);
 
   // Entering selection mode lands on the first line that can actually be
   // picked. The unresolved lines are few and scattered down the transcript, so
@@ -1396,7 +1543,9 @@ function DetailSegments({
                         isSelected &&
                         "ring-2 ring-inset ring-kw-primary-500",
                       !picking &&
-                        (activeId === seg.id || reviewedSegId === seg.id) &&
+                        (activeId === seg.id ||
+                          reviewedSegId === seg.id ||
+                          flashSegmentId === seg.id) &&
                         "ring-2 ring-inset ring-kw-primary-500",
                       selecting && !canAssign && "opacity-50",
                       // Outside the reviewed speaker: dim so the focus stays on
@@ -1412,7 +1561,7 @@ function DetailSegments({
                         <span className="flex items-center gap-1 text-xs font-medium text-kw-text-primary">
                           {isSelected ? (
                             <CheckCircle2
-                              className="h-4 w-4 text-kw-primary-500"
+                              className="h-4 w-4 text-kw-primary-600 dark:text-kw-primary-400"
                               aria-hidden="true"
                             />
                           ) : (
@@ -1544,11 +1693,14 @@ function RecordDetailView({
   onChanged,
   activeTab,
   onTabChange,
+  focus,
 }: {
   detail: MeetingDetail;
   onChanged: () => void;
   activeTab: RecordTabId;
   onTabChange: (tab: RecordTabId) => void;
+  /** The place a search hit asked to land on, if any. */
+  focus?: DetailFocus | null;
 }) {
   const { t } = useTranslation();
   // Owned here so the Speakers card and the transcript lines read the same list
@@ -1740,24 +1892,28 @@ function RecordDetailView({
               onToggleSelect={toggleSelect}
               onAssignLines={setAssignIds}
               speakerActions={selectControls}
+              focusSegmentId={focus?.segmentId}
             />
           ),
           myNote: (
             <RecordNote
               meetingId={detail.id}
               initialMarkdown={detail.user_scratchpad}
+              focusQuery={focus?.query}
             />
           ),
           aiSummary: (
             <RecordSummary
               meetingId={detail.id}
               initialSections={detail.enhanced_summary}
+              focusQuery={focus?.query}
             />
           ),
           todoList: (
             <RecordActionItems
               meetingId={detail.id}
               initialItems={detail.action_items}
+              focusTaskId={focus?.taskId}
             />
           ),
         }}
@@ -1850,15 +2006,23 @@ export function HistoryModule({
 }) {
   const { t, i18n } = useTranslation();
   const [meetings, setMeetings] = useState<MeetingSummary[] | null>(null);
-  // The complete list behind the search filter (see `refresh`), kept even while
-  // a query narrows `meetings`.
+  // The complete list behind the calendar and the live-session pin, kept even
+  // while a query narrows what is on screen.
   const [allMeetings, setAllMeetings] = useState<MeetingSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  // Search results while the query is non-empty (null otherwise): each meeting
+  // with the matching transcript lines / summary sections / note / todos.
+  const [searchResults, setSearchResults] = useState<
+    MeetingSearchResult[] | null
+  >(null);
   // Active date filter from the calendar popover (a `localDayKey`), or `null`
   // when the list is not filtered by day.
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
+  // Where a search hit asked the detail view to land (line / action item /
+  // editor text); null when the meeting was opened from a plain list row.
+  const [detailFocus, setDetailFocus] = useState<DetailFocus | null>(null);
   // Inline rename draft of the detail header's title; `null` means read-only.
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   // Active tab inside the detail view. Lifted here so the single header export
@@ -1885,9 +2049,18 @@ export function HistoryModule({
   const refresh = useCallback(async (search: string) => {
     const currentRequest = ++requestId.current;
     const trimmed = search.trim();
-    const res = trimmed
-      ? await commands.searchListenMeetings(trimmed)
-      : await commands.listListenMeetings();
+    if (trimmed) {
+      const res = await commands.searchListenMeetings(trimmed);
+      if (currentRequest !== requestId.current) return;
+      if (res.status === "error") {
+        setError(res.error);
+        return;
+      }
+      setError(null);
+      setSearchResults(res.data);
+      return;
+    }
+    const res = await commands.listListenMeetings();
     if (currentRequest !== requestId.current) return;
     if (res.status === "error") {
       setError(res.error);
@@ -1897,7 +2070,8 @@ export function HistoryModule({
     setMeetings(res.data);
     // An unfiltered list doubles as the calendar's meeting-day source, so it
     // stays the whole set even while a query narrows what is on screen.
-    if (!trimmed) setAllMeetings(res.data);
+    setAllMeetings(res.data);
+    setSearchResults(null);
   }, []);
 
   // Track the live session so "in progress" reflects an actually running
@@ -1967,18 +2141,43 @@ export function HistoryModule({
     [finishedMeetings, matchesSpace],
   );
 
-  // What the list shows: the active source (query results while searching,
-  // otherwise the full list) narrowed to the selected Space, intersected with
-  // the selected local day, minus any session that never finished.
+  // The full list narrowed to the selected Space and local day, minus any
+  // session that never finished (the search results below are narrowed the
+  // same way while a query is active).
   const visibleMeetings = useMemo(() => {
     if (meetings === null) return null;
-    const base = (query.trim().length > 0 ? meetings : finishedMeetings).filter(
-      (m) => m.ended_at !== null && matchesSpace(m),
-    );
+    const base = finishedMeetings.filter((m) => matchesSpace(m));
     return selectedDay === null
       ? base
       : base.filter((m) => localDayKey(m.started_at) === selectedDay);
-  }, [meetings, finishedMeetings, query, selectedDay, matchesSpace]);
+  }, [meetings, finishedMeetings, selectedDay, matchesSpace]);
+
+  const searching = query.trim().length > 0;
+  const queryTerms = useMemo(
+    () => query.trim().split(/\s+/).filter(Boolean),
+    [query],
+  );
+  const visibleSearchResults = useMemo(() => {
+    if (searchResults === null) return null;
+    return searchResults.filter(
+      (result) =>
+        result.meeting.ended_at !== null &&
+        matchesSpace(result.meeting) &&
+        (selectedDay === null ||
+          localDayKey(result.meeting.started_at) === selectedDay),
+    );
+  }, [searchResults, selectedDay, matchesSpace]);
+  const searchHitsByMeeting = useMemo(() => {
+    if (!searching || visibleSearchResults === null) return undefined;
+    return new Map(
+      visibleSearchResults.map((result) => [result.meeting.id, result.hits]),
+    );
+  }, [searching, visibleSearchResults]);
+  // While searching, the list renders the result meetings (with their hits);
+  // otherwise it renders the full list.
+  const shownMeetings = searching
+    ? (visibleSearchResults?.map((result) => result.meeting) ?? null)
+    : visibleMeetings;
 
   // The single session that is recording right now, pinned above every day
   // group and search filter so it can always be reopened. Only `recording` and
@@ -2010,14 +2209,17 @@ export function HistoryModule({
     setTitleDraft(null);
   }, [detail?.id]);
 
-  // Re-run on every query change; FTS over a local SQLite DB is fast enough
-  // for as-you-type search. Runs in an effect so re-renders triggered by the
-  // IPC response (or unrelated state) never fire another refresh.
+  // Re-run on every query change; local SQLite search is fast enough for
+  // as-you-type search. Runs in an effect so re-renders triggered by the IPC
+  // response (or unrelated state) never fire another refresh.
   useEffect(() => {
     void refresh(query);
   }, [refresh, query]);
 
-  const openDetail = async (meetingId: number) => {
+  // Open one meeting detail, optionally landing on the content a search hit
+  // matched: the matching tab plus the exact line / action item / editor text
+  // to bring into view.
+  const openDetail = async (meetingId: number, hit?: SearchHit) => {
     const res = await commands.getListenMeeting(meetingId);
     if (res.status === "error") {
       setError(res.error);
@@ -2029,7 +2231,31 @@ export function HistoryModule({
       return;
     }
     setError(null);
-    setDetailTab("transcript");
+    setDetailTab(
+      hit?.kind === "summary"
+        ? "aiSummary"
+        : hit?.kind === "note"
+          ? "myNote"
+          : hit?.kind === "todo"
+            ? "todoList"
+            : "transcript",
+    );
+    setDetailFocus(
+      hit
+        ? {
+            segmentId:
+              hit.kind === "transcript"
+                ? (hit.segment_id ?? undefined)
+                : undefined,
+            taskId:
+              hit.kind === "todo" ? (hit.task_id ?? undefined) : undefined,
+            query:
+              hit.kind === "summary" || hit.kind === "note"
+                ? query.trim()
+                : undefined,
+          }
+        : null,
+    );
     setDetail(res.data);
   };
 
@@ -2242,14 +2468,20 @@ export function HistoryModule({
           t("listen.app.nav.home"))
         : t("listen.app.nav.home");
 
+  const previewLine = detail ? detailPreviewLine(detail) : null;
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* One title bar spans History and the optional side pane (the Home
           agent drawer), so the pane adds no separate header row and its
           content starts right below the bar. The bar keeps a fixed height so
           it does not shrink when History is hidden behind a maximized pane. */}
-      <div className="flex h-14 shrink-0 items-stretch border-b border-kw-border bg-kw-bg-card">
+      <div
+        data-tauri-drag-region
+        className="flex h-14 shrink-0 items-stretch border-b border-kw-border bg-kw-bg-card"
+      >
         <header
+          data-tauri-drag-region
           className={cn(
             "flex min-w-0 flex-1 items-center gap-3 px-6",
             sideMaximized && "hidden",
@@ -2260,79 +2492,15 @@ export function HistoryModule({
               <KiwordButton
                 variant="ghost"
                 size="sm"
-                onClick={() => setDetail(null)}
+                onClick={() => {
+                  setDetail(null);
+                  setDetailFocus(null);
+                }}
                 aria-label={t("listen.history.back")}
               >
                 <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                 {t("listen.history.back")}
               </KiwordButton>
-              <ModeIcon mode={detail.mode} />
-              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                {titleDraft === null ? (
-                  <div className="flex min-w-0 items-center gap-1">
-                    <h2 className="truncate font-kw-display text-lg font-semibold text-kw-text-primary">
-                      {detail.title}
-                    </h2>
-                    <KiwordButton
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7 shrink-0"
-                      onClick={() => setTitleDraft(detail.title)}
-                      aria-label={t("listen.history.renameTitle")}
-                      title={t("listen.history.renameTitle")}
-                    >
-                      <Pencil className="h-4 w-4" aria-hidden="true" />
-                    </KiwordButton>
-                  </div>
-                ) : (
-                  <div className="flex min-w-0 items-center gap-1">
-                    <input
-                      autoFocus
-                      value={titleDraft}
-                      onChange={(e) => setTitleDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          void saveTitle();
-                        } else if (e.key === "Escape") {
-                          e.preventDefault();
-                          setTitleDraft(null);
-                        }
-                      }}
-                      placeholder={t("listen.history.renamePlaceholder")}
-                      aria-label={t("listen.history.renameTitle")}
-                      className="h-8 min-w-0 flex-1 rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
-                    />
-                    <KiwordButton
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7 shrink-0"
-                      onClick={() => void saveTitle()}
-                      aria-label={t("listen.history.renameSave")}
-                      title={t("listen.history.renameSave")}
-                    >
-                      <Check className="h-4 w-4" aria-hidden="true" />
-                    </KiwordButton>
-                    <KiwordButton
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7 shrink-0"
-                      onClick={() => setTitleDraft(null)}
-                      aria-label={t("listen.history.cancel")}
-                      title={t("listen.history.cancel")}
-                    >
-                      <X className="h-4 w-4" aria-hidden="true" />
-                    </KiwordButton>
-                  </div>
-                )}
-                <p className="truncate text-xs text-kw-text-secondary">
-                  {t(modeLabelKey(detail.mode))}
-                  {" · "}
-                  {formatDateTime(detail.started_at)}
-                  {" · "}
-                  {formatDuration(detail.started_at, detail.ended_at)}
-                </p>
-              </div>
               <div className="ml-auto flex items-center gap-2">
                 {onOpenSkills && (
                   <SkillPicker recording={detail} onOpenSkills={onOpenSkills} />
@@ -2386,7 +2554,7 @@ export function HistoryModule({
                     variant="ghost"
                     onClick={() => setSelectedDay(null)}
                     aria-label={t("listen.history.calendar.clear")}
-                    className="shrink-0 gap-1.5 text-xs text-kw-primary-600"
+                    className="shrink-0 gap-1.5 text-xs text-kw-text-secondary hover:text-kw-text-primary"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />
                     {selectedDayLabel}
@@ -2399,11 +2567,12 @@ export function HistoryModule({
                 />
                 {onNewDictation && (
                   <KiwordButton
+                    size="icon"
                     onClick={onNewDictation}
-                    className="shrink-0 gap-2"
+                    aria-label={t("listen.history.newDictation")}
+                    className="shrink-0"
                   >
                     <Plus className="h-4 w-4" aria-hidden="true" />
-                    {t("listen.history.newDictation")}
                   </KiwordButton>
                 )}
               </div>
@@ -2416,7 +2585,9 @@ export function HistoryModule({
       <div className="flex min-h-0 flex-1">
         {/* The detail view manages its own scroll (the transcript's line list
             is the only scroll area), so this wrapper only scrolls the list
-            view. */}
+            view. The floating Home command bar overlays this area; the
+            content keeps the full height and the bar can be collapsed to read
+            behind it. */}
         <div
           className={cn(
             "min-w-0 flex-1 p-6",
@@ -2435,27 +2606,98 @@ export function HistoryModule({
           {notice && (
             <p
               role="status"
-              className="mx-auto mb-4 max-w-3xl rounded-kw-md bg-kw-primary-50 p-3 text-sm text-kw-text-primary"
+              className="mx-auto mb-4 max-w-3xl rounded-kw-md border border-kw-primary-500/25 bg-kw-primary-500/10 p-3 text-sm text-kw-text-primary"
             >
               {notice}
             </p>
           )}
           {detail ? (
             <div className="mx-auto flex w-full max-w-3xl flex-1 min-h-0 flex-col">
+              {/* Detail hero: meta line, large editable title, and a one-line
+                preview, so the page has a clear typographic anchor before the
+                tabbed content starts. */}
+              <div className="shrink-0 pb-5">
+                <p className="text-xs font-medium text-kw-text-secondary">
+                  {buildMetaLine(detail, t)}
+                </p>
+                {titleDraft === null ? (
+                  <div className="mt-2 flex min-w-0 items-center gap-1.5">
+                    <h1 className="min-w-0 line-clamp-2 break-words font-kw-display text-[26px] font-semibold leading-tight tracking-tight text-kw-text-primary sm:text-[28px]">
+                      {detail.title}
+                    </h1>
+                    <KiwordButton
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 shrink-0"
+                      onClick={() => setTitleDraft(detail.title)}
+                      aria-label={t("listen.history.renameTitle")}
+                      title={t("listen.history.renameTitle")}
+                    >
+                      <Pencil className="h-4 w-4" aria-hidden="true" />
+                    </KiwordButton>
+                  </div>
+                ) : (
+                  <div className="mt-2 flex min-w-0 items-center gap-1.5">
+                    <input
+                      autoFocus
+                      value={titleDraft}
+                      onChange={(e) => setTitleDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void saveTitle();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setTitleDraft(null);
+                        }
+                      }}
+                      placeholder={t("listen.history.renamePlaceholder")}
+                      aria-label={t("listen.history.renameTitle")}
+                      className="h-10 min-w-0 flex-1 rounded-kw-md border border-kw-border bg-kw-bg-page px-3 font-kw-display text-xl font-semibold text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
+                    />
+                    <KiwordButton
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 shrink-0"
+                      onClick={() => void saveTitle()}
+                      aria-label={t("listen.history.renameSave")}
+                      title={t("listen.history.renameSave")}
+                    >
+                      <Check className="h-4 w-4" aria-hidden="true" />
+                    </KiwordButton>
+                    <KiwordButton
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 shrink-0"
+                      onClick={() => setTitleDraft(null)}
+                      aria-label={t("listen.history.cancel")}
+                      title={t("listen.history.cancel")}
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </KiwordButton>
+                  </div>
+                )}
+                {previewLine && (
+                  <p className="mt-2 line-clamp-1 text-sm leading-relaxed text-kw-text-secondary">
+                    {previewLine}
+                  </p>
+                )}
+              </div>
               <RecordDetailView
                 key={detail.id}
                 detail={detail}
                 onChanged={() => void openDetail(detail.id)}
                 activeTab={detailTab}
                 onTabChange={setDetailTab}
+                focus={detailFocus}
               />
             </div>
           ) : (
             <MeetingList
               liveMeetings={liveMeetings}
-              meetings={visibleMeetings}
+              meetings={shownMeetings}
               spaces={spaces}
-              hasQuery={query.trim().length > 0}
+              hasQuery={searching}
               hasSelectedDay={selectedDay !== null}
               exportingId={exportingId}
               onSelectDay={setSelectedDay}
@@ -2468,6 +2710,9 @@ export function HistoryModule({
               onCopyEmail={(m) => void copyMeetingEmail(m.id)}
               onMove={(m, spaceId) => void moveMeeting(m, spaceId)}
               onDelete={setDeleteTarget}
+              hitsByMeeting={searchHitsByMeeting}
+              queryTerms={queryTerms}
+              onOpenHit={(meetingId, hit) => void openDetail(meetingId, hit)}
             />
           )}
         </div>

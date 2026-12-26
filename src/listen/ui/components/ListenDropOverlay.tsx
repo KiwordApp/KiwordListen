@@ -40,7 +40,7 @@ export function ListenDropOverlay({ onFiles }: ListenDropOverlayProps) {
     <div className="pointer-events-none fixed inset-0 z-50 bg-kw-bg-page/85 p-3">
       <div className="flex h-full w-full flex-col items-center justify-center gap-2 rounded-kw-lg border-2 border-dashed border-kw-primary-600 text-center">
         <FileAudio
-          className="h-11 w-11 text-kw-primary-600"
+          className="h-11 w-11 text-kw-primary-600 dark:text-kw-primary-400"
           aria-hidden="true"
         />
         <p className="font-kw-body text-base font-semibold text-kw-text-primary">

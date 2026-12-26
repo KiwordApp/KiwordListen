@@ -1026,7 +1026,12 @@
       "collapseSidebar": "Collapse sidebar",
       "expandSidebar": "Expand sidebar",
       "resizeSidebar": "Resize sidebar",
-      "resizeSidebarHint": "Drag to resize · Double-click to collapse"
+      "resizeSidebarHint": "Drag to resize · Double-click to collapse",
+      "window": {
+        "minimize": "最小化",
+        "maximize": "最大化",
+        "restore": "元に戻す"
+      }
     },
     "history": {
       "searchPlaceholder": "セッションを検索…",

@@ -1186,7 +1186,12 @@
       "collapseSidebar": "Collapse sidebar",
       "expandSidebar": "Expand sidebar",
       "resizeSidebar": "Resize sidebar",
-      "resizeSidebarHint": "Drag to resize · Double-click to collapse"
+      "resizeSidebarHint": "Drag to resize · Double-click to collapse",
+      "window": {
+        "minimize": "Minimize",
+        "maximize": "Maximize",
+        "restore": "Restore"
+      }
     },
     "meeting": {
       "modeLabel": "Capture mode",

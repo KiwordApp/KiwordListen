@@ -12,6 +12,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 import { useTranslation } from "react-i18next";
+import { AppWindowControls } from "../../ui/components/AppWindowChrome";
 import { KiwordButton } from "../../ui/components/KiwordButton";
 import { Modal } from "../../ui/components/Modal";
 import { cn } from "../../ui/utils/cn";
@@ -415,7 +416,10 @@ export function SkillLibrary({
   );
   return (
     <section className="skill-module flex h-full min-h-0 flex-col">
-      <header className="flex shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card px-6 py-4">
+      <header
+        data-tauri-drag-region
+        className="flex h-14 shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card pl-6"
+      >
         {(current || editing || settings) && btn("back", goBack)}
         <h2 className="font-kw-display text-lg font-semibold text-kw-text-primary">
           {label("title")}
@@ -455,6 +459,9 @@ export function SkillLibrary({
               )}
           </div>
         )}
+        <AppWindowControls
+          className={!current && !settings ? undefined : "ms-auto"}
+        />
       </header>
       <div className="skill-workspace">
         {error && (

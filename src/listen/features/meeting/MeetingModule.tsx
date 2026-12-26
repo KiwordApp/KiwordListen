@@ -4,7 +4,13 @@
 // source of truth; local state is limited to the fetched process list, the
 // selected source, the in-flight action, and a transient error line.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -27,6 +33,7 @@ import type {
   SessionMode,
   SessionState,
 } from "@/bindings";
+import { AppWindowControls } from "@listen/ui/components/AppWindowChrome";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 import { Modal } from "@listen/ui/components/Modal";
@@ -47,7 +54,8 @@ import type { RecordTabId } from "@listen/features/record/RecordTabs";
 // Actions mapping 1:1 onto the lifecycle commands; `pending` gates every
 // control so a double click cannot fire a second command while the first
 // is still in flight (each success releases the gate via a state event).
-type PendingAction = "start" | "import" | "pause" | "resume" | "stop" | "cancel";
+type PendingAction =
+  "start" | "import" | "pause" | "resume" | "stop" | "cancel";
 
 // The file picker offers every format the backend decoder accepts. A dropped
 // file of any type is still tried, so the filter only shapes the dialog.
@@ -347,7 +355,9 @@ export function MeetingModule({
     const unlisten = events.listenSpeakersChangedEvent.listen((event) => {
       if (event.payload.meeting_id !== meetingIdRef.current) return;
       void (async () => {
-        const detail = await commands.getListenMeeting(event.payload.meeting_id);
+        const detail = await commands.getListenMeeting(
+          event.payload.meeting_id,
+        );
         if (detail.status !== "ok" || detail.data === null) return;
         const names = new Map(
           detail.data.segments.map((seg) => [
@@ -652,7 +662,9 @@ export function MeetingModule({
     setChangingOverlay(true);
     try {
       await invoke("set_listen_status_overlay_visible", { visible });
-      setSession(current => current && { ...current, overlay_visible: visible });
+      setSession(
+        (current) => current && { ...current, overlay_visible: visible },
+      );
     } catch (error) {
       setError(String(error));
     } finally {
@@ -668,7 +680,10 @@ export function MeetingModule({
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card px-6 py-4">
+      <header
+        data-tauri-drag-region
+        className="flex h-14 shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card pl-6"
+      >
         {onBack && (
           <KiwordButton
             variant="ghost"
@@ -698,6 +713,11 @@ export function MeetingModule({
             )}
           </KiwordButton>
         )}
+        <AppWindowControls
+          className={
+            activeState || state === "finalizing" ? undefined : "ms-auto"
+          }
+        />
       </header>
 
       <div className="flex flex-1 flex-col items-center overflow-y-auto p-6">
@@ -891,7 +911,7 @@ export function MeetingModule({
               // instead of dead controls while the last lines land.
               <div className="mt-6 flex items-center gap-3" aria-live="polite">
                 <Loader2
-                  className="h-4 w-4 shrink-0 animate-spin text-kw-primary-500"
+                  className="h-4 w-4 shrink-0 animate-spin text-kw-primary-500 dark:text-kw-primary-400"
                   aria-hidden="true"
                 />
                 <p className="text-sm text-kw-text-secondary">
@@ -899,75 +919,75 @@ export function MeetingModule({
                 </p>
               </div>
             ) : (
-            <div className="mt-6 flex items-center gap-2">
-              {/* An import is not live capture, so pausing it is meaningless
+              <div className="mt-6 flex items-center gap-2">
+                {/* An import is not live capture, so pausing it is meaningless
                   (and would strand the decoder); offer stop/discard only. */}
-              {activeMode === "import" ? null : state === "recording" ? (
-                <KiwordButton
-                  variant="secondary"
-                  onClick={onPause}
-                  disabled={busy}
-                  aria-busy={pending === "pause"}
-                >
-                  {pending === "pause" ? (
-                    <Loader2
-                      className="h-4 w-4 animate-spin"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <Pause className="h-4 w-4" aria-hidden="true" />
-                  )}
-                  {t("listen.meeting.pause")}
-                </KiwordButton>
-              ) : (
-                <KiwordButton
-                  variant="secondary"
-                  onClick={onResume}
-                  disabled={busy}
-                  aria-busy={pending === "resume"}
-                >
-                  {pending === "resume" ? (
-                    <Loader2
-                      className="h-4 w-4 animate-spin"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <Play className="h-4 w-4" aria-hidden="true" />
-                  )}
-                  {t("listen.meeting.resume")}
-                </KiwordButton>
-              )}
-              <KiwordButton
-                onClick={onStop}
-                disabled={busy}
-                aria-busy={pending === "stop"}
-              >
-                {pending === "stop" ? (
-                  <Loader2
-                    className="h-4 w-4 animate-spin"
-                    aria-hidden="true"
-                  />
+                {activeMode === "import" ? null : state === "recording" ? (
+                  <KiwordButton
+                    variant="secondary"
+                    onClick={onPause}
+                    disabled={busy}
+                    aria-busy={pending === "pause"}
+                  >
+                    {pending === "pause" ? (
+                      <Loader2
+                        className="h-4 w-4 animate-spin"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Pause className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    {t("listen.meeting.pause")}
+                  </KiwordButton>
                 ) : (
-                  <Square className="h-4 w-4" aria-hidden="true" />
+                  <KiwordButton
+                    variant="secondary"
+                    onClick={onResume}
+                    disabled={busy}
+                    aria-busy={pending === "resume"}
+                  >
+                    {pending === "resume" ? (
+                      <Loader2
+                        className="h-4 w-4 animate-spin"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Play className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    {t("listen.meeting.resume")}
+                  </KiwordButton>
                 )}
-                {t("listen.meeting.stop")}
-              </KiwordButton>
-              <KiwordButton
-                variant="ghost"
-                className="ml-auto text-kw-text-secondary"
-                onClick={() => setConfirmDiscard(true)}
-                disabled={busy}
-              >
-                {t("listen.meeting.discard")}
-              </KiwordButton>
-            </div>
+                <KiwordButton
+                  onClick={onStop}
+                  disabled={busy}
+                  aria-busy={pending === "stop"}
+                >
+                  {pending === "stop" ? (
+                    <Loader2
+                      className="h-4 w-4 animate-spin"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Square className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  {t("listen.meeting.stop")}
+                </KiwordButton>
+                <KiwordButton
+                  variant="ghost"
+                  className="ml-auto text-kw-text-secondary"
+                  onClick={() => setConfirmDiscard(true)}
+                  disabled={busy}
+                >
+                  {t("listen.meeting.discard")}
+                </KiwordButton>
+              </div>
             )}
           </KiwordCard>
         ) : state === "finalizing" ? (
           <KiwordCard className="w-full max-w-xl p-6">
             <div aria-live="polite" className="flex items-center gap-3">
               <Loader2
-                className="h-5 w-5 shrink-0 animate-spin text-kw-primary-500"
+                className="h-5 w-5 shrink-0 animate-spin text-kw-primary-500 dark:text-kw-primary-400"
                 aria-hidden="true"
               />
               <p className="text-sm text-kw-text-secondary">

@@ -32,8 +32,8 @@ export const KiwordLogo = ({
         />
       </div>
       <span
-        className="text-kw-text-primary"
-        style={{ fontSize: size * 0.4 }}
+        className="whitespace-nowrap text-kw-text-primary"
+        style={{ fontSize: Math.round(size), lineHeight: 1 }}
       >
         {brandName}
       </span>

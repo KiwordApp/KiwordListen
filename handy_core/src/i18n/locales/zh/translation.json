@@ -1186,7 +1186,12 @@
       "collapseSidebar": "收起抽屉",
       "expandSidebar": "展开抽屉",
       "resizeSidebar": "调整抽屉宽度",
-      "resizeSidebarHint": "拖动调整宽度 · 双击收起"
+      "resizeSidebarHint": "拖动调整宽度 · 双击收起",
+      "window": {
+        "minimize": "最小化",
+        "maximize": "最大化",
+        "restore": "还原"
+      }
     },
     "meeting": {
       "modeLabel": "录音模式",

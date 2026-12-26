@@ -135,7 +135,10 @@ export function HistoryCalendar({
       <KiwordButton
         variant="ghost"
         size="icon"
-        className={cn(selectedDay !== null && "text-kw-primary-600")}
+        className={cn(
+          selectedDay !== null &&
+            "text-kw-primary-600 dark:text-kw-primary-400",
+        )}
         onClick={() => setOpen((prev) => !prev)}
         aria-label={t("listen.history.calendar.open")}
         aria-haspopup="dialog"
@@ -231,7 +234,7 @@ export function HistoryCalendar({
           <div className="mt-2 flex justify-end">
             <KiwordButton
               variant="ghost"
-              className="h-auto px-2 py-1 text-xs text-kw-primary-600"
+              className="h-auto px-2 py-1 text-xs text-kw-primary-600 dark:text-kw-primary-400"
               onClick={() => setView(monthOf(null))}
             >
               {t("listen.history.calendar.today")}

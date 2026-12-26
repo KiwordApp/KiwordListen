@@ -32,6 +32,10 @@ pub const UNKNOWN_SPEAKER: &str = "Unknown Speaker";
 /// How many co-attendees the People page detail shows (D5).
 const PERSON_COOCCURRENCE_LIMIT: usize = 10;
 
+/// How many hits of one kind (transcript lines / summary sections / action
+/// items) one meeting returns, so a common word cannot flood the result list.
+const SEARCH_HITS_PER_KIND: usize = 3;
+
 /// The one schema `listen.db` is built from (D2/D10). Development builds do
 /// not migrate: fresh and existing databases take the same path here, there
 /// is no `user_version` and no upgrade script. Every object is created with
@@ -371,6 +375,40 @@ pub struct MeetingSummary {
     /// unfiled default). Carried on the list row so the UI can filter by
     /// Space without a second lookup.
     pub folder_id: Option<i64>,
+}
+
+/// Where one search hit lives inside a meeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchHitKind {
+    Transcript,
+    Summary,
+    Note,
+    Todo,
+}
+
+/// One matching place inside a meeting: a short excerpt for the result list
+/// plus the ids needed to jump to the exact line or item.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct SearchHit {
+    pub kind: SearchHitKind,
+    pub snippet: String,
+    /// Summary section the excerpt came from (AI summary hits only).
+    pub section_title: Option<String>,
+    /// Transcript segment the hit belongs to (transcript hits only).
+    pub segment_id: Option<i64>,
+    /// Action item the hit belongs to (todo hits only).
+    pub task_id: Option<i64>,
+    /// Segment start time in ms (transcript hits only).
+    pub start_ms: Option<i64>,
+}
+
+/// One meeting's search result: its list row plus every matching place, in
+/// transcript / summary / note / todo order.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct MeetingSearchResult {
+    pub meeting: MeetingSummary,
+    pub hits: Vec<SearchHit>,
 }
 
 /// One stored segment as rendered in the detail view: display name resolved
@@ -1051,56 +1089,76 @@ impl StorageManager {
     }
 
     /// Search the transcript and the meeting titles, returned as meeting
-    /// summaries (FR-11, task 2.1). Each whitespace-separated term is
-    /// double-quoted for FTS5 so user input can never inject its syntax; a
-    /// meeting is returned when every term appears in its transcript text
-    /// *or* in its title (case-insensitive), so zero-segment meetings stay
-    /// findable by name.
+    /// summaries (FR-11, task 2.1). Meeting-level view of
+    /// [`Self::search_meeting_hits`].
     pub fn search_meetings(&self, query: &str) -> Result<Vec<MeetingSummary>> {
-        let terms: Vec<&str> = query.split_whitespace().collect();
-        if terms.is_empty() {
+        Ok(self
+            .search_meeting_hits(query)?
+            .into_iter()
+            .map(|result| result.meeting)
+            .collect())
+    }
+
+    /// Full-text search across a meeting's title, transcript, AI summary,
+    /// user note and action items. A meeting matches when every
+    /// whitespace-separated term appears somewhere in it (case-insensitive
+    /// substring), and the returned hits point at the matching transcript
+    /// lines, summary sections, note and action items so the UI can jump
+    /// straight to them. Title-only matches carry no hits.
+    pub fn search_meeting_hits(&self, query: &str) -> Result<Vec<MeetingSearchResult>> {
+        let raw_terms: Vec<&str> = query.split_whitespace().collect();
+        if raw_terms.is_empty() {
             return Ok(Vec::new());
         }
+        let terms: Vec<String> = raw_terms.iter().map(|term| term.to_lowercase()).collect();
+        let patterns: Vec<String> = raw_terms.iter().map(|term| like_pattern(term)).collect();
 
-        let match_expr = terms
-            .iter()
-            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        // One literal `%term%` pattern per term, ANDed: the title must hold
-        // every term. Indices are explicit so the FTS parameter can follow.
-        let title_conditions = (1..=terms.len())
-            .map(|i| format!("LOWER(m.title) LIKE ?{i} ESCAPE '\\'"))
+        // Every term must appear in at least one searchable field of the
+        // meeting. Substring LIKE is the prefilter (instead of FTS5) because it
+        // also matches inside CJK text, where the default FTS tokenizer keeps a
+        // whole run of characters as one token; like_pattern escapes `%`/`_`
+        // so user input stays literal and can never inject query syntax.
+        let term_clauses = (1..=patterns.len())
+            .map(|i| {
+                format!(
+                    "(LOWER(m.title) LIKE ?{i} ESCAPE '\\' \
+                      OR LOWER(COALESCE(m.user_scratchpad, '')) LIKE ?{i} ESCAPE '\\' \
+                      OR LOWER(COALESCE(m.enhanced_summary, '')) LIKE ?{i} ESCAPE '\\' \
+                      OR EXISTS (SELECT 1 FROM segments s \
+                                 WHERE s.meeting_id = m.id \
+                                   AND LOWER(s.text) LIKE ?{i} ESCAPE '\\') \
+                      OR EXISTS (SELECT 1 FROM tasks t \
+                                 WHERE t.meeting_id = m.id \
+                                   AND LOWER(t.text) LIKE ?{i} ESCAPE '\\'))"
+                )
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
-        let match_index = terms.len() + 1;
         let sql = format!(
             "SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
                     (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
                     m.folder_id
              FROM meetings m
-             WHERE {title_conditions}
-             UNION
-             SELECT m.id, m.mode, m.title, m.started_at, m.ended_at,
-                    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
-                    m.folder_id
-             FROM segments_fts f
-             JOIN segments seg ON seg.id = f.rowid
-             JOIN meetings m ON m.id = seg.meeting_id
-             WHERE segments_fts MATCH ?{match_index}
-             GROUP BY m.id
-             ORDER BY started_at DESC"
+             WHERE {term_clauses}
+             ORDER BY m.started_at DESC"
         );
 
-        let patterns: Vec<String> = terms.iter().map(|term| like_pattern(term)).collect();
-        let params = patterns.iter().chain(std::iter::once(&match_expr));
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(&sql)?;
-        let meetings = stmt
-            .query_map(rusqlite::params_from_iter(params), row_to_summary)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(meetings)
+        let meetings: Vec<MeetingSummary> = {
+            let mut stmt = conn.prepare(&sql)?;
+            let params = patterns.iter().map(String::as_str);
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params), row_to_summary)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let mut results = Vec::with_capacity(meetings.len());
+        for meeting in meetings {
+            let hits = meeting_search_hits(&conn, &meeting, &terms)?;
+            results.push(MeetingSearchResult { meeting, hits });
+        }
+        Ok(results)
     }
 
     /// Delete a meeting; its segments are removed by the foreign key
@@ -1696,10 +1754,10 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSummary> {
     })
 }
 
-/// Build the `%term%` pattern `search_meetings` feeds to `LIKE ... ESCAPE '\'`:
+/// Build the `%term%` pattern search feeds to `LIKE ... ESCAPE '\'`:
 /// the wildcards `\`, `%` and `_` are escaped so a term only ever matches its
 /// literal characters. The term is ASCII-lowercased to line up with
-/// `LOWER(m.title)`, which SQLite also folds for ASCII only.
+/// `LOWER(...)`, which SQLite also folds for ASCII only.
 fn like_pattern(term: &str) -> String {
     let mut pattern = String::with_capacity(term.len() + 2);
     pattern.push('%');
@@ -1711,6 +1769,218 @@ fn like_pattern(term: &str) -> String {
     }
     pattern.push('%');
     pattern
+}
+
+/// Byte offset of the first case-insensitive occurrence of `needle` in
+/// `haystack`. The folded copy maps 1:1 onto the original while lowercase keeps
+/// every character's byte width (ASCII, CJK, most scripts); the rare expansion
+/// case (e.g. a ligature or Turkish `İ`) falls back to comparing char windows.
+fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay_lower = haystack.to_lowercase();
+    let needle_lower = needle.to_lowercase();
+    if hay_lower.len() == haystack.len() {
+        return hay_lower.find(&needle_lower);
+    }
+    let needle_chars = needle.chars().count();
+    let chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    for start in 0..chars.len() {
+        let end = start + needle_chars;
+        if end > chars.len() {
+            break;
+        }
+        let end_offset = chars.get(end).map_or(haystack.len(), |(offset, _)| *offset);
+        if haystack[chars[start].0..end_offset].to_lowercase() == needle_lower {
+            return Some(chars[start].0);
+        }
+    }
+    None
+}
+
+/// The earliest byte offset at which any query term occurs in `text`.
+fn first_match(text: &str, terms: &[String]) -> Option<usize> {
+    terms.iter().filter_map(|term| find_ci(text, term)).min()
+}
+
+/// Collapse whitespace runs to one space so markdown line breaks read as a
+/// single-line snippet.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A one-line excerpt around the first matched term: up to 40 characters
+/// before and 80 after it, ellipses on truncated sides.
+fn search_snippet(text: &str, terms: &[String]) -> String {
+    const BEFORE: usize = 40;
+    const AFTER: usize = 80;
+    let chars: Vec<char> = text.chars().collect();
+    let Some(offset) = first_match(text, terms) else {
+        let head: String = chars.iter().take(BEFORE + AFTER).collect();
+        return collapse_whitespace(&head);
+    };
+    let match_start = text[..offset].chars().count();
+    let match_len = terms
+        .iter()
+        .filter(|term| find_ci(text, term) == Some(offset))
+        .map(|term| term.chars().count())
+        .max()
+        .unwrap_or(0);
+    let start = match_start.saturating_sub(BEFORE);
+    let end = (match_start + match_len + AFTER).min(chars.len());
+    let body: String = chars[start..end].iter().collect();
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    snippet.push_str(&collapse_whitespace(&body));
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+/// Collect the individual matching places of one meeting: transcript lines,
+/// summary sections, note and action items. The meeting already passed the
+/// all-terms filter, so a field yields hits whenever any term occurs in it.
+fn meeting_search_hits(
+    conn: &Connection,
+    meeting: &MeetingSummary,
+    terms: &[String],
+) -> Result<Vec<SearchHit>> {
+    let mut hits = Vec::new();
+
+    // Transcript: prefer lines holding more query terms, then show the chosen
+    // ones in speaking order.
+    let segments: Vec<(i64, i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, start_ms, text FROM segments
+             WHERE meeting_id = ?1
+             ORDER BY start_ms ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([meeting.id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let mut matched_segments: Vec<(usize, i64, i64, String)> = segments
+        .into_iter()
+        .filter_map(|(id, start_ms, text)| {
+            let matched =
+                terms.iter().filter(|term| find_ci(&text, term).is_some()).count();
+            (matched > 0).then_some((matched, start_ms, id, text))
+        })
+        .collect();
+    matched_segments
+        .sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    matched_segments.truncate(SEARCH_HITS_PER_KIND);
+    matched_segments.sort_by_key(|(_, start_ms, id, _)| (*start_ms, *id));
+    for (_, start_ms, id, text) in matched_segments {
+        hits.push(SearchHit {
+            kind: SearchHitKind::Transcript,
+            snippet: search_snippet(&text, terms),
+            section_title: None,
+            segment_id: Some(id),
+            task_id: None,
+            start_ms: Some(start_ms),
+        });
+    }
+
+    let (note, summary_raw): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT user_scratchpad, enhanced_summary FROM meetings WHERE id = ?1",
+        [meeting.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+
+    // AI summary: one hit per matching section.
+    let sections = parse_json_column::<SummarySection>(
+        &summary_raw,
+        "enhanced_summary",
+        meeting.id,
+    )
+    .unwrap_or_default();
+    let mut summary_hits = 0;
+    for section in sections {
+        if summary_hits >= SEARCH_HITS_PER_KIND {
+            break;
+        }
+        let title_hit = first_match(&section.title, terms).is_some();
+        let content_hit = first_match(&section.content, terms).is_some();
+        if !title_hit && !content_hit {
+            continue;
+        }
+        let (snippet, section_title) = if content_hit {
+            (
+                search_snippet(&section.content, terms),
+                (!section.title.trim().is_empty()).then(|| section.title.clone()),
+            )
+        } else {
+            (section.title.clone(), None)
+        };
+        hits.push(SearchHit {
+            kind: SearchHitKind::Summary,
+            snippet,
+            section_title,
+            segment_id: None,
+            task_id: None,
+            start_ms: None,
+        });
+        summary_hits += 1;
+    }
+
+    // My Note: a single hit with an excerpt around the match.
+    if let Some(note) = note.as_deref() {
+        if first_match(note, terms).is_some() {
+            hits.push(SearchHit {
+                kind: SearchHitKind::Note,
+                snippet: search_snippet(note, terms),
+                section_title: None,
+                segment_id: None,
+                task_id: None,
+                start_ms: None,
+            });
+        }
+    }
+
+    // Todo list: one hit per matching action item.
+    let tasks: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, text FROM tasks WHERE meeting_id = ?1 ORDER BY position ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([meeting.id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let mut todo_hits = 0;
+    for (id, text) in tasks {
+        if todo_hits >= SEARCH_HITS_PER_KIND {
+            break;
+        }
+        if first_match(&text, terms).is_none() {
+            continue;
+        }
+        hits.push(SearchHit {
+            kind: SearchHitKind::Todo,
+            snippet: search_snippet(&text, terms),
+            section_title: None,
+            task_id: Some(id),
+            segment_id: None,
+            start_ms: None,
+        });
+        todo_hits += 1;
+    }
+
+    Ok(hits)
 }
 
 /// Parse the `enhanced_summary` JSON column into its typed form; `None`/empty
@@ -2889,6 +3159,105 @@ mod tests {
         assert_eq!(only("snake_case"), underscore);
         assert_ne!(only("100%"), plain);
         assert_ne!(only("snake_case"), spaces);
+    }
+
+    /// Full-text search reaches the AI summary, the user note and action items
+    /// in addition to the transcript, and each hit carries the ids the UI needs
+    /// to jump to it.
+    #[test]
+    fn search_hits_cover_transcript_summary_note_and_todo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr
+            .save_meeting(
+                "meeting",
+                "Weekly sync",
+                1000,
+                5000,
+                &[segment("we discussed the nebula launch", 1200)],
+            )
+            .unwrap();
+        mgr.set_meeting_scratchpad(id, Some("remember the quasar follow-up".into()))
+            .unwrap();
+        let summary = vec![section("Decisions", "Ship the pulsar build"), section("Risks", "None")];
+        mgr.set_meeting_summary(id, &[], &summary).unwrap();
+        {
+            let conn = mgr.conn();
+            conn.execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, status, position)
+                 VALUES (?1, 'k0', 'send comet recap', 'open', 0)",
+                [id],
+            )
+            .unwrap();
+        }
+
+        let transcript = mgr.search_meeting_hits("nebula").unwrap();
+        assert_eq!(transcript.len(), 1);
+        assert_eq!(transcript[0].meeting.id, id);
+        assert_eq!(transcript[0].hits.len(), 1);
+        assert_eq!(transcript[0].hits[0].kind, SearchHitKind::Transcript);
+        assert!(transcript[0].hits[0].segment_id.is_some());
+        assert_eq!(transcript[0].hits[0].start_ms, Some(1200));
+        assert!(transcript[0].hits[0].snippet.contains("nebula"));
+
+        let summary_hits = mgr.search_meeting_hits("pulsar").unwrap();
+        assert_eq!(summary_hits[0].hits[0].kind, SearchHitKind::Summary);
+        assert_eq!(summary_hits[0].hits[0].section_title.as_deref(), Some("Decisions"));
+        assert!(summary_hits[0].hits[0].snippet.contains("pulsar"));
+
+        // A section-title match shows the title itself without a duplicate
+        // section label.
+        let title_hits = mgr.search_meeting_hits("risks").unwrap();
+        assert_eq!(title_hits[0].hits[0].kind, SearchHitKind::Summary);
+        assert_eq!(title_hits[0].hits[0].snippet, "Risks");
+        assert_eq!(title_hits[0].hits[0].section_title, None);
+
+        let note_hits = mgr.search_meeting_hits("quasar").unwrap();
+        assert_eq!(note_hits[0].hits[0].kind, SearchHitKind::Note);
+        assert!(note_hits[0].hits[0].snippet.contains("quasar"));
+
+        let todo_hits = mgr.search_meeting_hits("comet").unwrap();
+        assert_eq!(todo_hits[0].hits[0].kind, SearchHitKind::Todo);
+        assert!(todo_hits[0].hits[0].task_id.is_some());
+        assert!(todo_hits[0].hits[0].snippet.contains("comet"));
+    }
+
+    /// Terms are ANDed across every searchable field of one meeting, and a
+    /// title-only match still returns the meeting with no content hits.
+    #[test]
+    fn search_terms_span_fields_and_title_only_matches_have_no_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr
+            .save_meeting("meeting", "Quarterly Budget", 1, 2, &[segment("roadmap notes", 0)])
+            .unwrap();
+
+        let cross_field = mgr.search_meeting_hits("budget roadmap").unwrap();
+        assert_eq!(cross_field.len(), 1);
+        assert_eq!(cross_field[0].meeting.id, id);
+        assert_eq!(cross_field[0].hits.len(), 1);
+        assert_eq!(cross_field[0].hits[0].kind, SearchHitKind::Transcript);
+
+        let title_only = mgr.search_meeting_hits("quarterly").unwrap();
+        assert_eq!(title_only.len(), 1);
+        assert!(title_only[0].hits.is_empty());
+    }
+
+    /// Substring matching works inside CJK text too (the FTS tokenizer would
+    /// keep a whole run of characters as one token).
+    #[test]
+    fn search_matches_cjk_substrings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr
+            .save_meeting("meeting", "周会", 1, 2, &[segment("今天讨论了发布计划", 0)])
+            .unwrap();
+
+        let hits = mgr.search_meeting_hits("发布").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meeting.id, id);
+        assert_eq!(hits[0].hits[0].kind, SearchHitKind::Transcript);
+        assert!(hits[0].hits[0].snippet.contains("发布计划"));
     }
 
     /// Active-row lifecycle (tasks 1.1/2.4): create leaves the row open,

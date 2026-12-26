@@ -249,7 +249,7 @@ export function SkillPicker({
                     </span>
                     {copied === skill.id ? (
                       <Check
-                        className="h-4 w-4 shrink-0 text-kw-primary-500"
+                        className="h-4 w-4 shrink-0 text-kw-primary-600 dark:text-kw-primary-400"
                         aria-hidden="true"
                       />
                     ) : (
@@ -278,7 +278,7 @@ export function SkillPicker({
             <button
               type="button"
               onClick={onOpenSkills}
-              className="w-full rounded-kw-lg px-2 py-2 text-left text-sm text-kw-primary-600 transition-colors hover:bg-kw-bg-hover"
+              className="w-full rounded-kw-lg px-2 py-2 text-left text-sm text-kw-primary-600 transition-colors hover:bg-kw-bg-hover dark:text-kw-primary-400"
             >
               {label("others")}
             </button>

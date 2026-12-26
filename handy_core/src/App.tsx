@@ -19,6 +19,7 @@ import {
   type OnboardingStep as OnboardingPreviewStep,
 } from "./components/onboarding/onboardingStore";
 import { DebugSettings, ModelsSettings } from "./components/settings";
+import { ThemeSelector } from "./components/settings/ThemeSelector";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { SidebarSection, SECTIONS_CONFIG } from "./components/Sidebar";
 import { WhatsNewGate } from "./components/whats-new";
@@ -78,6 +79,7 @@ const renderSettingsContent = (
   if (section === "general") {
     return (
       <div className="mx-auto w-full max-w-3xl space-y-6">
+        <ThemeSelector descriptionMode="tooltip" />
         <SECTIONS_CONFIG.general.component />
         <MeetingDetectionSettings />
         <ListenRecordingsSettings />

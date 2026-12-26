@@ -32,6 +32,8 @@ interface RecordSummaryProps {
    *  panel re-reads the stored summary on mount (tab activation) and on window
    *  focus, so an external MCP write shows up without reopening the meeting. */
   initialSections?: SummarySection[] | null;
+  /** Search terms to scroll to when opened from a search hit. */
+  focusQuery?: string;
 }
 
 // memo: the live session re-renders on every streaming caption event; the
@@ -40,6 +42,7 @@ interface RecordSummaryProps {
 export const RecordSummary = memo(function RecordSummary({
   meetingId,
   initialSections,
+  focusQuery,
 }: RecordSummaryProps) {
   const { t } = useTranslation();
   const [status, setStatus] = useState<"idle" | "saved" | "reloaded" | "error">("idle");
@@ -242,6 +245,7 @@ export const RecordSummary = memo(function RecordSummary({
           meetingId={null}
           onSettled={onSettled}
           onPendingChange={onPendingChange}
+          focusQuery={focusQuery}
         />
       </div>
     </KiwordCard>

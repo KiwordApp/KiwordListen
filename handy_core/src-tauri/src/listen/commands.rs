@@ -13,8 +13,9 @@ use super::processes::{ensure_process_eligible, list_capture_processes, CaptureP
 use super::session::{ListenTranscriptEvent, SessionManager, SessionMode};
 use super::status_overlay::ListenSessionStateEvent;
 use super::storage::{
-    CompanyDetail, CompanySummary, MeetingDetail, MeetingSpeaker, MeetingSummary, MergePreview,
-    PersonDetail, PersonOverview, Space, SpeakerCandidate, StorageManager, SummarySection,
+    CompanyDetail, CompanySummary, MeetingDetail, MeetingSearchResult, MeetingSpeaker,
+    MeetingSummary, MergePreview, PersonDetail, PersonOverview, Space, SpeakerCandidate,
+    StorageManager, SummarySection,
 };
 use crate::settings::SpeakerAttributionMode;
 
@@ -201,13 +202,16 @@ pub fn get_listen_transcript_page(
         })
 }
 
+/// Full-text search over every meeting field (title, transcript, AI summary,
+/// note, action items); each result carries the matching places so the UI can
+/// jump straight to them.
 #[tauri::command]
 #[specta::specta]
 pub fn search_listen_meetings(
     storage: State<'_, Arc<StorageManager>>,
     query: String,
-) -> Result<Vec<MeetingSummary>, String> {
-    storage.search_meetings(&query).map_err(|e| e.to_string())
+) -> Result<Vec<MeetingSearchResult>, String> {
+    storage.search_meeting_hits(&query).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

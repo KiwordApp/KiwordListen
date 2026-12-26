@@ -1113,7 +1113,12 @@ async getListenTranscriptPage(meetingId: number, beforeStartMs: number, limit: n
     else return { status: "error", error: e  as any };
 }
 },
-async searchListenMeetings(query: string) : Promise<Result<MeetingSummary[], string>> {
+/**
+ * Full-text search over every meeting field (title, transcript, AI summary,
+ * note, action items); each result carries the matching places so the UI can
+ * jump straight to them.
+ */
+async searchListenMeetings(query: string) : Promise<Result<MeetingSearchResult[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("search_listen_meetings", { query }) };
 } catch (e) {
@@ -3108,6 +3113,11 @@ export type MeetingDetectedEvent = { provider_id: string; process_id: number; me
  * meeting shape for two consecutive polls, or the process exited).
  */
 export type MeetingEndedEvent = { provider_id: string; process_id: number; meeting_title: string }
+/**
+ * One meeting's search result: its list row plus every matching place, in
+ * transcript / summary / note / todo order.
+ */
+export type MeetingSearchResult = { meeting: MeetingSummary; hits: SearchHit[] }
 export type MeetingSpeaker = { cluster_key: string; side: string; display_index: number; speaker_id: number | null; 
 /**
  * `manual` once a person confirmed or chose the name, `uia` while it is only an
@@ -3348,6 +3358,31 @@ export type ResetReport = { backups: string[] }
  * A retired ONNX model found on disk.
  */
 export type RetiredModel = { id: string; name: string; size_mb: number; replacement_repo: string }
+/**
+ * One matching place inside a meeting: a short excerpt for the result list
+ * plus the ids needed to jump to the exact line or item.
+ */
+export type SearchHit = { kind: SearchHitKind; snippet: string; 
+/**
+ * Summary section the excerpt came from (AI summary hits only).
+ */
+section_title: string | null; 
+/**
+ * Transcript segment the hit belongs to (transcript hits only).
+ */
+segment_id: number | null; 
+/**
+ * Action item the hit belongs to (todo hits only).
+ */
+task_id: number | null; 
+/**
+ * Segment start time in ms (transcript hits only).
+ */
+start_ms: number | null }
+/**
+ * Where one search hit lives inside a meeting.
+ */
+export type SearchHitKind = "transcript" | "summary" | "note" | "todo"
 export type SecretMap = Partial<{ [key in string]: string }>
 export type SecureInputStatus = { 
 /**
