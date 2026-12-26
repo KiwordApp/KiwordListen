@@ -379,7 +379,8 @@ fn enroll_binding(conn: &Connection, meeting: i64, key: &str, person: i64, sourc
         return Ok(());
     }
     if let Some(centroid) = profiles::stored_centroid(conn, meeting, key)? {
-        profiles::enroll(conn, person, &centroid, profiles::Enrollment::from_source(source))?;
+        let duration = profiles::usable_speech_ms(conn, meeting, key)?;
+        profiles::enroll(conn, person, &centroid, profiles::Enrollment::from_source(source), duration)?;
     }
     Ok(())
 }
@@ -507,14 +508,14 @@ mod tests {
 
         // The automatic naming binds with `uia`, which seeds an unconfirmed profile.
         storage.transaction(|tx| Cluster::bind(tx, meeting, "s0", john, "uia", Some(0.9))).unwrap();
-        let seeded = profiles::all_profiles(&storage.conn()).unwrap();
-        assert_eq!((seeded.len(), seeded[0].person_id, seeded[0].sample_count), (1, john, 0));
+        let seeded = profiles::all_prototypes(&storage.conn()).unwrap();
+        assert_eq!((seeded.len(), seeded[0].person_id, seeded[0].weight), (1, john, 0));
 
         // A retro binding never enrolls: it neither creates nor changes a profile.
         let dana = storage.ensure_speaker("Dana").unwrap();
         storage.transaction(|tx| Cluster::bind(tx, meeting, "s0", dana, "retro", None)).unwrap();
-        let after = profiles::all_profiles(&storage.conn()).unwrap();
-        assert_eq!((after.len(), after[0].person_id, after[0].sample_count), (1, john, 0));
+        let after = profiles::all_prototypes(&storage.conn()).unwrap();
+        assert_eq!((after.len(), after[0].person_id, after[0].weight), (1, john, 0));
     }
 
     /// Confirming an automatic name turns the guess into a confirmed sample: the
@@ -536,12 +537,12 @@ mod tests {
             })
             .unwrap();
         storage.transaction(|tx| Cluster::bind(tx, meeting, "s0", john, "uia", Some(0.9))).unwrap();
-        assert_eq!(profiles::all_profiles(&storage.conn()).unwrap()[0].sample_count, 0);
+        assert_eq!(profiles::all_prototypes(&storage.conn()).unwrap()[0].weight, 0);
 
         storage.confirm_meeting_speaker(meeting, "s0").unwrap();
 
-        let confirmed = profiles::all_profiles(&storage.conn()).unwrap();
-        assert_eq!((confirmed[0].person_id, confirmed[0].sample_count), (john, 1));
+        let confirmed = profiles::all_prototypes(&storage.conn()).unwrap();
+        assert_eq!((confirmed[0].person_id, confirmed[0].weight), (john, 1));
         for (a, b) in confirmed[0].centroid.iter().zip(&voice) {
             assert!((a - b).abs() < 1e-6);
         }
@@ -587,7 +588,7 @@ mod tests {
 
         // A user confirms the name, which backfills the earlier cluster by retro.
         storage.confirm_meeting_speaker(guess_meeting, "s0").unwrap();
-        assert_eq!(profiles::all_profiles(&storage.conn()).unwrap()[0].sample_count, 1);
+        assert_eq!(profiles::all_prototypes(&storage.conn()).unwrap()[0].weight, 1);
         let backfilled = storage.meeting_speaker(earlier, "s0").unwrap();
         assert_eq!(
             (backfilled.speaker_id, backfilled.name_source.as_deref()),

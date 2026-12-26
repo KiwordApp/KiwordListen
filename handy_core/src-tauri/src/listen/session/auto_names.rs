@@ -156,7 +156,7 @@ mod tests {
 
         // The person's stored voice profile is the first cluster's voiceprint.
         let john = storage.ensure_speaker("John Chen").unwrap();
-        profiles::enroll(&storage.conn(), john, &[0.6, 0.8], profiles::Enrollment::Confirmed).unwrap();
+        profiles::enroll(&storage.conn(), john, &[0.6, 0.8], profiles::Enrollment::Confirmed, 0).unwrap();
 
         let centroids = [("known", vec![0.6, 0.8]), ("unknown", vec![0.0, -1.0])];
         bind_profile_matches(&storage, None, meeting, |key| {
@@ -233,8 +233,8 @@ mod tests {
         // The naming happens mid-meeting: enrollment reads the just-persisted voiceprint.
         storage.rename_meeting_speaker(meeting, "s0", "John Chen", None, None).unwrap();
         let john = storage.ensure_speaker("John Chen").unwrap();
-        let stored = profiles::all_profiles(&storage.conn()).unwrap();
-        assert_eq!((stored.len(), stored[0].person_id, stored[0].sample_count), (1, john, 1));
+        let stored = profiles::all_prototypes(&storage.conn()).unwrap();
+        assert_eq!((stored.len(), stored[0].person_id, stored[0].weight), (1, john, 1));
         for (a, b) in stored[0].centroid.iter().zip(&voice) {
             assert!((a - b).abs() < 1e-6);
         }
