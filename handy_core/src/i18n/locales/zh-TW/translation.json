@@ -1026,7 +1026,12 @@
       "collapseSidebar": "收合抽屜",
       "expandSidebar": "展開抽屜",
       "resizeSidebar": "調整抽屜寬度",
-      "resizeSidebarHint": "拖動調整寬度 · 雙擊收起"
+      "resizeSidebarHint": "拖動調整寬度 · 雙擊收起",
+      "window": {
+        "minimize": "最小化",
+        "maximize": "最大化",
+        "restore": "還原"
+      }
     },
     "history": {
       "searchPlaceholder": "搜尋會話…",

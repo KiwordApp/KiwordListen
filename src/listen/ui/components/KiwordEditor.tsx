@@ -31,7 +31,7 @@ import {
 } from "@blocknote/react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { commands } from "@/bindings";
 import {
@@ -69,6 +69,8 @@ export interface KiwordEditorProps {
   /** Reports whether the document has changes not yet handed to `onSettled`
    *  (true on the first change, false when the settle write happens). */
   onPendingChange?: (pending: boolean) => void;
+  /** Search terms to scroll to when the panel opens from a search hit. */
+  focusQuery?: string;
 }
 
 // Same allowlist as MarkdownContent.tsx: only schemes the OS opener can
@@ -175,9 +177,11 @@ const KiwordEditor = ({
   placeholder,
   onSettled,
   onPendingChange,
+  focusQuery,
 }: KiwordEditorProps) => {
   const { t, i18n } = useTranslation();
   const colorScheme = useColorScheme();
+  const wrapperRef = useRef<HTMLDivElement>(null);
 
   // The editor (and everything below) is created exactly once; the frozen
   // refs keep the first-render values without re-creating the editor.
@@ -289,8 +293,44 @@ const KiwordEditor = ({
     };
   }, [editor, settle, setPending]);
 
+  // Opening from a search hit: BlockNote renders its blocks asynchronously,
+  // so poll briefly for the first block holding a query term and bring it into
+  // view. Best-effort: no match leaves the panel at the top.
+  useEffect(() => {
+    if (!focusQuery) return;
+    const terms = focusQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    const attempt = (remaining: number) => {
+      if (cancelled) return;
+      const blocks = wrapperRef.current?.querySelectorAll<HTMLElement>(
+        ".bn-block-content",
+      );
+      const target = blocks
+        ? [...blocks].find((block) =>
+            terms.some((term) =>
+              (block.textContent ?? "").toLowerCase().includes(term),
+            ),
+          )
+        : undefined;
+      if (target) {
+        target.scrollIntoView({ block: "center", behavior: "smooth" });
+        return;
+      }
+      if (remaining > 0) {
+        timer = window.setTimeout(() => attempt(remaining - 1), 100);
+      }
+    };
+    attempt(15);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [focusQuery, editor]);
+
   return (
-    <div className="kw-editor">
+    <div className="kw-editor" ref={wrapperRef}>
       <BlockNoteView editor={editor} theme={colorScheme}>
         <FormattingToolbarController formattingToolbar={renderFormattingToolbar} />
       </BlockNoteView>

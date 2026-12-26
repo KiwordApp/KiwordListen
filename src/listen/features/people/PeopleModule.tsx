@@ -7,7 +7,13 @@
 // meeting as ListenSpeakersChangedEvent, so the page reloads on that instead of
 // polling.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -27,6 +33,7 @@ import type {
   PersonOverview,
 } from "@/bindings";
 import { Modal } from "@listen/ui/components/Modal";
+import { AppWindowControls } from "@listen/ui/components/AppWindowChrome";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 
@@ -70,12 +77,12 @@ function Badges({ kind, isSelf }: { kind: string; isSelf: boolean }) {
   return (
     <span className="flex flex-wrap gap-1">
       {kind === "shared" && (
-        <span className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-500">
+        <span className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-600 dark:bg-kw-primary-500/20 dark:text-kw-primary-400">
           {t("listen.speakers.sharedBadge")}
         </span>
       )}
       {isSelf && (
-        <span className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-500">
+        <span className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-600 dark:bg-kw-primary-500/20 dark:text-kw-primary-400">
           {t("listen.speakers.selfBadge")}
         </span>
       )}
@@ -103,7 +110,8 @@ function PeopleList({
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-3">
       {people.map((person) => {
-        const isDuplicate = (nameCounts.get(person.name.toLowerCase()) ?? 0) > 1;
+        const isDuplicate =
+          (nameCounts.get(person.name.toLowerCase()) ?? 0) > 1;
         return (
           <KiwordCard key={person.id} className="flex flex-col gap-1 p-2">
             <KiwordButton
@@ -118,13 +126,17 @@ function PeopleList({
                 <Badges kind={person.kind} isSelf={person.is_self} />
               </span>
               <span className="text-xs text-kw-text-secondary">
-                {t("listen.people.meetingsCount", { count: person.meeting_count })}
+                {t("listen.people.meetingsCount", {
+                  count: person.meeting_count,
+                })}
                 {" · "}
-                {t("listen.people.tasksCount", { count: person.open_task_count })}
+                {t("listen.people.tasksCount", {
+                  count: person.open_task_count,
+                })}
                 {isDuplicate && (
                   <>
                     {" · "}
-                    <span className="text-kw-primary-500">
+                    <span className="text-kw-primary-600 dark:text-kw-primary-400">
                       {disambiguator(person)}
                     </span>
                   </>
@@ -140,7 +152,7 @@ function PeopleList({
                     key={domain}
                     type="button"
                     onClick={() => onOpenCompany(domain)}
-                    className="rounded-kw-full bg-kw-bg-page px-2 py-0.5 text-xs text-kw-text-secondary hover:text-kw-primary-500"
+                    className="rounded-kw-full bg-kw-bg-page px-2 py-0.5 text-xs text-kw-text-secondary hover:text-kw-primary-600 dark:hover:text-kw-primary-400"
                   >
                     {domain}
                   </button>
@@ -183,38 +195,38 @@ function PersonDetailView({
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-4">
       <div className="flex flex-wrap gap-2">
-          <KiwordButton variant="outline" size="sm" onClick={onRename}>
-            <Pencil className="h-4 w-4" aria-hidden="true" />
-            {t("listen.speakers.rename")}
-          </KiwordButton>
-          <KiwordButton
-            variant="outline"
-            size="sm"
-            onClick={onMerge}
-            disabled={mergeTargets.length === 0}
-          >
-            <Merge className="h-4 w-4" aria-hidden="true" />
-            {t("listen.people.merge")}
-          </KiwordButton>
-          <KiwordButton variant="outline" size="sm" onClick={onToggleShared}>
-            {detail.kind === "shared"
-              ? t("listen.speakers.unmarkShared")
-              : t("listen.speakers.markShared")}
-          </KiwordButton>
-          <KiwordButton variant="outline" size="sm" onClick={onToggleSelf}>
-            {detail.is_self
-              ? t("listen.speakers.unmarkSelf")
-              : t("listen.speakers.markSelf")}
-          </KiwordButton>
-          <KiwordButton
-            variant="outline"
-            size="sm"
-            className="ml-auto"
-            onClick={onDelete}
-          >
-            <Trash2 className="h-4 w-4" aria-hidden="true" />
-            {t("listen.speakers.delete")}
-          </KiwordButton>
+        <KiwordButton variant="outline" size="sm" onClick={onRename}>
+          <Pencil className="h-4 w-4" aria-hidden="true" />
+          {t("listen.speakers.rename")}
+        </KiwordButton>
+        <KiwordButton
+          variant="outline"
+          size="sm"
+          onClick={onMerge}
+          disabled={mergeTargets.length === 0}
+        >
+          <Merge className="h-4 w-4" aria-hidden="true" />
+          {t("listen.people.merge")}
+        </KiwordButton>
+        <KiwordButton variant="outline" size="sm" onClick={onToggleShared}>
+          {detail.kind === "shared"
+            ? t("listen.speakers.unmarkShared")
+            : t("listen.speakers.markShared")}
+        </KiwordButton>
+        <KiwordButton variant="outline" size="sm" onClick={onToggleSelf}>
+          {detail.is_self
+            ? t("listen.speakers.unmarkSelf")
+            : t("listen.speakers.markSelf")}
+        </KiwordButton>
+        <KiwordButton
+          variant="outline"
+          size="sm"
+          className="ml-auto"
+          onClick={onDelete}
+        >
+          <Trash2 className="h-4 w-4" aria-hidden="true" />
+          {t("listen.speakers.delete")}
+        </KiwordButton>
       </div>
 
       <KiwordCard className="p-4">
@@ -254,22 +266,27 @@ function PersonDetailView({
                   className="flex items-center gap-1 rounded-kw-full bg-kw-bg-page px-2 py-0.5 text-xs text-kw-text-secondary"
                 >
                   {email.value}
-                    <button
-                      type="button"
-                      onClick={() => onRemoveEmail(email.value)}
-                      aria-label={t("listen.speakers.removeEmail")}
-                      className="rounded-kw-full text-kw-text-secondary hover:text-kw-error"
-                    >
-                      <X className="h-3 w-3" aria-hidden="true" />
-                    </button>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveEmail(email.value)}
+                    aria-label={t("listen.speakers.removeEmail")}
+                    className="rounded-kw-full text-kw-text-secondary hover:text-kw-error"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
                 </span>
               ))}
             </div>
           )}
-          <KiwordButton variant="ghost" size="sm" className="mt-2" onClick={onAddEmail}>
-              <Mail className="h-4 w-4" aria-hidden="true" />
-              {t("listen.speakers.addEmail")}
-            </KiwordButton>
+          <KiwordButton
+            variant="ghost"
+            size="sm"
+            className="mt-2"
+            onClick={onAddEmail}
+          >
+            <Mail className="h-4 w-4" aria-hidden="true" />
+            {t("listen.speakers.addEmail")}
+          </KiwordButton>
         </div>
         {detail.companies.length > 0 && (
           <div className="mt-3">
@@ -280,7 +297,7 @@ function PersonDetailView({
               {detail.companies.map((company) => (
                 <span
                   key={company.domain}
-                  className="rounded-kw-full bg-kw-primary-500/10 px-2 py-0.5 text-xs text-kw-primary-500"
+                  className="rounded-kw-full bg-kw-primary-500/10 px-2 py-0.5 text-xs text-kw-primary-600 dark:bg-kw-primary-500/20 dark:text-kw-primary-400"
                 >
                   {company.name}
                 </span>
@@ -512,7 +529,9 @@ export function PeopleModule({
   const { t } = useTranslation();
   const [people, setPeople] = useState<PersonOverview[] | null>(null);
   const [detail, setDetail] = useState<PersonDetail | null>(null);
-  const [companyDetail, setCompanyDetail] = useState<CompanyDetail | null>(null);
+  const [companyDetail, setCompanyDetail] = useState<CompanyDetail | null>(
+    null,
+  );
   const [companyEdit, setCompanyEdit] = useState<{
     name: string;
     notes: string;
@@ -554,15 +573,18 @@ export function PeopleModule({
     [t],
   );
 
-  const openCompany = useCallback(async (domain: string) => {
-    const res = await commands.getListenCompany(domain);
-    if (res.status === "error") {
-      setError(`${t("listen.company.loadError")} (${res.error})`);
-      return;
-    }
-    setError(null);
-    setCompanyDetail(res.data);
-  }, [t]);
+  const openCompany = useCallback(
+    async (domain: string) => {
+      const res = await commands.getListenCompany(domain);
+      if (res.status === "error") {
+        setError(`${t("listen.company.loadError")} (${res.error})`);
+        return;
+      }
+      setError(null);
+      setCompanyDetail(res.data);
+    },
+    [t],
+  );
 
   // Opening a company from a person replaces the person detail: watching one
   // entity at a time keeps the back button's meaning unambiguous.
@@ -621,22 +643,42 @@ export function PeopleModule({
         setPendingCreate(name);
         return;
       }
-      if (report(await commands.createListenSpeaker(name), "listen.speakers.createError")) {
+      if (
+        report(
+          await commands.createListenSpeaker(name),
+          "listen.speakers.createError",
+        )
+      ) {
         void loadList();
       }
       return;
     }
     if (selectedId === null) return;
     if (current.kind === "rename") {
-      if (report(await commands.renameListenSpeaker(selectedId, current.name.trim()), "listen.speakers.renameError")) {
+      if (
+        report(
+          await commands.renameListenSpeaker(selectedId, current.name.trim()),
+          "listen.speakers.renameError",
+        )
+      ) {
         reload();
       }
     } else if (current.kind === "email") {
-      if (report(await commands.addListenPersonEmail(selectedId, current.email.trim()), "listen.speakers.emailError")) {
+      if (
+        report(
+          await commands.addListenPersonEmail(selectedId, current.email.trim()),
+          "listen.speakers.emailError",
+        )
+      ) {
         reload();
       }
     } else if (current.kind === "delete") {
-      if (report(await commands.deleteListenSpeaker(selectedId), "listen.speakers.markError")) {
+      if (
+        report(
+          await commands.deleteListenSpeaker(selectedId),
+          "listen.speakers.markError",
+        )
+      ) {
         setDetail(null);
         void loadList();
       }
@@ -648,7 +690,12 @@ export function PeopleModule({
     const name = pendingCreate;
     setPendingCreate(null);
     if (name === null) return;
-    if (report(await commands.createListenSpeaker(name), "listen.speakers.createError")) {
+    if (
+      report(
+        await commands.createListenSpeaker(name),
+        "listen.speakers.createError",
+      )
+    ) {
       void loadList();
     }
   };
@@ -763,7 +810,10 @@ export function PeopleModule({
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card px-6 py-4">
+      <header
+        data-tauri-drag-region
+        className="flex h-14 shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card pl-6"
+      >
         {companyDetail ? (
           <>
             <KiwordButton
@@ -837,13 +887,18 @@ export function PeopleModule({
                   {t("listen.company.view")}
                 </KiwordButton>
               )}
-              <KiwordButton onClick={() => setDialog({ kind: "create", name: "" })}>
+              <KiwordButton
+                onClick={() => setDialog({ kind: "create", name: "" })}
+              >
                 <UserPlus className="h-4 w-4" aria-hidden="true" />
                 {t("listen.people.add")}
               </KiwordButton>
             </div>
           </>
         )}
+        <AppWindowControls
+          className={companyDetail || detail ? "ms-auto" : undefined}
+        />
       </header>
 
       <div className="flex-1 overflow-y-auto p-6">
@@ -885,7 +940,11 @@ export function PeopleModule({
           />
         ) : people === null ? null : visible.length === 0 ? (
           <p className="py-16 text-center text-sm text-kw-text-secondary">
-            {t(company === "all" ? "listen.people.empty" : "listen.people.noResults")}
+            {t(
+              company === "all"
+                ? "listen.people.empty"
+                : "listen.people.noResults",
+            )}
           </p>
         ) : (
           <PeopleList
@@ -898,7 +957,11 @@ export function PeopleModule({
 
       <Modal
         isOpen={editing}
-        label={t(dialog?.kind === "rename" ? "listen.speakers.rename" : "listen.people.add")}
+        label={t(
+          dialog?.kind === "rename"
+            ? "listen.speakers.rename"
+            : "listen.people.add",
+        )}
         onClose={() => setDialog(null)}
         className="w-full max-w-md"
       >
@@ -963,27 +1026,35 @@ export function PeopleModule({
             {t("listen.people.duplicateNameTitle")}
           </h3>
           <p className="mt-2 text-sm text-kw-text-secondary">
-            {t("listen.people.duplicateNameBody", { name: pendingCreate ?? "" })}
+            {t("listen.people.duplicateNameBody", {
+              name: pendingCreate ?? "",
+            })}
           </p>
           {/* Show the people already carrying this name with their context so the
               user can decide whether they really mean a separate person. */}
           <ul className="mt-3 flex flex-col gap-1">
             {(people ?? [])
-              .filter((p) => p.name.toLowerCase() === (pendingCreate ?? "").toLowerCase())
+              .filter(
+                (p) =>
+                  p.name.toLowerCase() === (pendingCreate ?? "").toLowerCase(),
+              )
               .map((p) => (
                 <li
                   key={p.id}
                   className="flex items-center gap-2 rounded-kw-md bg-kw-bg-page px-3 py-1.5 text-sm text-kw-text-primary"
                 >
                   <span className="truncate">{p.name}</span>
-                  <span className="ml-auto text-xs text-kw-primary-500">
+                  <span className="ml-auto text-xs text-kw-primary-600 dark:text-kw-primary-400">
                     {disambiguator(p)}
                   </span>
                 </li>
               ))}
           </ul>
           <div className="mt-6 flex justify-end gap-2">
-            <KiwordButton variant="outline" onClick={() => setPendingCreate(null)}>
+            <KiwordButton
+              variant="outline"
+              onClick={() => setPendingCreate(null)}
+            >
               {t("listen.speakers.cancel")}
             </KiwordButton>
             <KiwordButton onClick={() => void confirmCreate()}>
@@ -1028,7 +1099,9 @@ export function PeopleModule({
             </KiwordButton>
             <KiwordButton
               onClick={() => void submit()}
-              disabled={dialog?.kind !== "email" || dialog.email.trim().length === 0}
+              disabled={
+                dialog?.kind !== "email" || dialog.email.trim().length === 0
+              }
             >
               {t("listen.speakers.emailAction")}
             </KiwordButton>
@@ -1063,11 +1136,15 @@ export function PeopleModule({
           >
             {mergeTargets.map((person) => {
               const duplicated = mergeTargets.some(
-                (other) => other.id !== person.id && other.name.toLowerCase() === person.name.toLowerCase(),
+                (other) =>
+                  other.id !== person.id &&
+                  other.name.toLowerCase() === person.name.toLowerCase(),
               );
               return (
                 <option key={person.id} value={String(person.id)}>
-                  {duplicated ? `${person.name} · ${disambiguator(person)}` : person.name}
+                  {duplicated
+                    ? `${person.name} · ${disambiguator(person)}`
+                    : person.name}
                 </option>
               );
             })}
@@ -1107,7 +1184,9 @@ export function PeopleModule({
             {t("listen.speakers.deleteConfirmTitle")}
           </h3>
           <p className="mt-2 text-sm text-kw-text-secondary">
-            {t("listen.speakers.deleteConfirmBody", { name: detail?.name ?? "" })}
+            {t("listen.speakers.deleteConfirmBody", {
+              name: detail?.name ?? "",
+            })}
           </p>
           <div className="mt-6 flex justify-end gap-2">
             <KiwordButton variant="outline" onClick={() => setDialog(null)}>
@@ -1177,7 +1256,10 @@ export function PeopleModule({
             className="mt-1 h-24 w-full rounded-kw-md border border-kw-border bg-kw-bg-page px-3 py-2 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
           />
           <div className="mt-6 flex justify-end gap-2">
-            <KiwordButton variant="outline" onClick={() => setCompanyEdit(null)}>
+            <KiwordButton
+              variant="outline"
+              onClick={() => setCompanyEdit(null)}
+            >
               {t("listen.company.cancel")}
             </KiwordButton>
             <KiwordButton

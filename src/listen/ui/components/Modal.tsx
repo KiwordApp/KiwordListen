@@ -71,7 +71,7 @@ export const Modal: React.FC<ModalProps> = ({
         aria-modal="true"
         aria-label={label}
         tabIndex={-1}
-        className={`relative flex flex-col overflow-hidden rounded-kw-xl bg-kw-bg-page shadow-xl ring-1 ring-kw-border ${className}`}
+        className={`relative flex flex-col overflow-hidden rounded-kw-xl bg-kw-bg-page shadow-kw-2xl ring-1 ring-kw-border ${className}`}
         onClick={(e) => e.stopPropagation()}
       >
         <CloseButton

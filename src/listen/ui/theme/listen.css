@@ -14,6 +14,19 @@
 
 @source "../../";
 
+/* Dark variant: `.dark` class for an explicit choice, or the OS preference
+   when no explicit `.light` override is present (system theme). */
+@custom-variant dark {
+  &:where(.dark, .dark *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not(.light) & {
+      @slot;
+    }
+  }
+}
+
 @theme inline {
   /* Primary - Indigo */
   --color-kw-primary-50: var(--kw-color-primary-50);
@@ -27,7 +40,7 @@
   --color-kw-primary-800: var(--kw-color-primary-800);
   --color-kw-primary-900: var(--kw-color-primary-900);
 
-  /* Secondary - Amber */
+  /* Secondary - Amber (reminder resources only) */
   --color-kw-secondary-50: var(--kw-color-secondary-50);
   --color-kw-secondary-100: var(--kw-color-secondary-100);
   --color-kw-secondary-200: var(--kw-color-secondary-200);
@@ -39,7 +52,7 @@
   --color-kw-secondary-800: var(--kw-color-secondary-800);
   --color-kw-secondary-900: var(--kw-color-secondary-900);
 
-  /* Accent - Warm orange */
+  /* Accent - Warm orange (reminder resources only) */
   --color-kw-accent-50: var(--kw-color-accent-50);
   --color-kw-accent-100: var(--kw-color-accent-100);
   --color-kw-accent-200: var(--kw-color-accent-200);
@@ -80,6 +93,8 @@
   --color-kw-text-secondary: var(--kw-text-secondary);
   --color-kw-text-muted: var(--kw-text-muted);
   --color-kw-border: var(--kw-border);
+  --color-kw-border-subtle: var(--kw-border-subtle);
+  --color-kw-border-strong: var(--kw-border-strong);
 
   /* Radius */
   --radius-kw-sm: var(--kw-radius-sm);

@@ -23,6 +23,8 @@ interface RecordNoteProps {
   /** Preloaded markdown (history view). When absent (undefined), the panel
    *  fetches the stored draft itself once the meeting id is known. */
   initialMarkdown?: string | null;
+  /** Search terms to scroll to when opened from a search hit. */
+  focusQuery?: string;
 }
 
 // memo: the live session re-renders on every streaming caption event; the
@@ -31,6 +33,7 @@ interface RecordNoteProps {
 export const RecordNote = memo(function RecordNote({
   meetingId,
   initialMarkdown,
+  focusQuery,
 }: RecordNoteProps) {
   const { t } = useTranslation();
   const [saveState, setSaveState] = useState<"idle" | "saved" | "error">("idle");
@@ -141,6 +144,7 @@ export const RecordNote = memo(function RecordNote({
             meetingId={meetingId}
             placeholder={t("listen.record.notePlaceholder")}
             onSettled={onSettled}
+            focusQuery={focusQuery}
           />
         )}
       </div>

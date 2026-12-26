@@ -23,14 +23,28 @@ export const THEME_OPTIONS: Theme[] = ["system", "light", "dark"];
 const isTheme = (value: unknown): value is Theme =>
   value === "system" || value === "light" || value === "dark";
 
-/** Apply a theme to the document root and remember it for the next launch. */
+/**
+ * Apply a theme to the document root and remember it for the next launch.
+ *
+ * Mirrors Kiword's mechanism: `data-theme` drives Handy's legacy `--color-*`
+ * tokens, while the `.dark/.light` class drives Tailwind's `dark:` variant.
+ * `system` removes the explicit override and lets CSS `prefers-color-scheme`
+ * decide, so it always follows the OS without a stale JS snapshot (the native
+ * window theme is cleared asynchronously by the backend, so matchMedia here
+ * would otherwise still report the previous explicit theme).
+ */
 export const applyTheme = (theme: Theme): void => {
   const root = document.documentElement;
+
   if (theme === "system") {
+    root.classList.remove("dark", "light");
     delete root.dataset.theme;
   } else {
+    root.classList.toggle("dark", theme === "dark");
+    root.classList.toggle("light", theme === "light");
     root.dataset.theme = theme;
   }
+
   try {
     localStorage.setItem(THEME_STORAGE_KEY, theme);
   } catch {

@@ -20,6 +20,11 @@ import type { MeetingSummary, Space } from "@/bindings";
 // stub the module before ListenApp loads; the import below must stay dynamic so
 // the mock is registered first.
 mock.module("@/components/Sidebar", () => ({ SECTIONS_CONFIG: {} }));
+// The agent chat brand icons resolve their assets through `import.meta.glob`,
+// which `bun test` cannot evaluate; the icon itself is irrelevant here.
+mock.module("@listen/features/agent-chat/AgentBrandIcon", () => ({
+  AgentBrandIcon: () => null,
+}));
 const { ListenApp } = await import("./ListenApp");
 
 // The backend the mocked IPC reads and mutates, plus a command log the tests
@@ -69,13 +74,19 @@ function installBackend(backend: Backend) {
             spaceId: number | null;
           };
           backend.meetings = backend.meetings.map((meeting) =>
-            meeting.id === meetingId ? { ...meeting, folder_id: spaceId } : meeting,
+            meeting.id === meetingId
+              ? { ...meeting, folder_id: spaceId }
+              : meeting,
           );
           return null;
         }
         case "list_listen_meetings":
-        case "search_listen_meetings":
           return backend.meetings.map((meeting) => ({ ...meeting }));
+        case "search_listen_meetings":
+          return backend.meetings.map((meeting) => ({
+            meeting: { ...meeting },
+            hits: [],
+          }));
         case "get_listen_session_state":
           return {
             overlay_visible: false,
@@ -86,6 +97,12 @@ function installBackend(backend: Backend) {
         case "get_available_models":
           return [{ is_downloaded: true }];
         case "list_listen_capture_processes":
+          return [];
+        // The Home agent drawer mounts inside the shell and asks for its
+        // catalog and conversations; none are available in these tests.
+        case "listen_agent_list_catalog":
+        case "listen_agent_refresh_catalog":
+        case "listen_agent_list_sessions":
           return [];
         default:
           return undefined;
@@ -109,7 +126,10 @@ async function mountShell(backend: Backend) {
   return { host, root };
 }
 
-async function teardown(host: HTMLElement, root: ReturnType<typeof createRoot>) {
+async function teardown(
+  host: HTMLElement,
+  root: ReturnType<typeof createRoot>,
+) {
   await act(async () => root.unmount());
   host.remove();
   clearMocks();
@@ -138,7 +158,9 @@ function lastCall(backend: Backend, cmd: string) {
 // dictation preflight. React fires onChange from the click on a checkbox.
 async function setTrack(label: string, checked: boolean) {
   const input = [
-    ...document.body.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    ...document.body.querySelectorAll<HTMLInputElement>(
+      'input[type="checkbox"]',
+    ),
   ].find((element) => element.closest("label")?.textContent?.trim() === label);
   expect(input).toBeDefined();
   if (input!.checked !== checked) {
@@ -154,10 +176,10 @@ async function fillName(value: string) {
   );
   expect(input).not.toBeNull();
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
-      input,
-      value,
-    );
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(input, value);
     Simulate.change(input!, { target: { value } } as never);
   });
 }

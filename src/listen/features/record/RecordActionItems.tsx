@@ -6,7 +6,7 @@
 // appear without reopening the meeting; the user's own edits go through the
 // task commands and are reconciled back on failure.
 
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { CheckCircle2, Circle, ListChecks, Pencil, UserPlus } from "lucide-react";
@@ -15,6 +15,7 @@ import type { ActionItem, ContactEntry, MeetingDetail } from "@/bindings";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 import { Modal } from "@listen/ui/components/Modal";
+import { cn } from "@listen/ui/utils/cn";
 import { matchesQuery } from "@listen/features/history/MeetingSpeakers";
 
 const FIELD_CLASS =
@@ -29,6 +30,8 @@ interface RecordActionItemsProps {
    *  panel re-reads the stored items on mount (tab activation) and on window
    *  focus, so external MCP-generated items appear without reopening. */
   initialItems?: MeetingDetail["action_items"];
+  /** Action item to scroll to and flash when opened from a search hit. */
+  focusTaskId?: number | null;
 }
 
 // memo: the live session re-renders on every streaming caption event; the
@@ -37,6 +40,7 @@ interface RecordActionItemsProps {
 export const RecordActionItems = memo(function RecordActionItems({
   meetingId,
   initialItems,
+  focusTaskId,
 }: RecordActionItemsProps) {
   const { t } = useTranslation();
   // The loaded items: null = not loaded yet (live view, still waiting),
@@ -51,6 +55,26 @@ export const RecordActionItems = memo(function RecordActionItems({
   const [assigningId, setAssigningId] = useState<number | null>(null);
   // A failed edit shows a hint and resyncs from storage.
   const [error, setError] = useState(false);
+  // A row opened from a search hit stays ringed briefly so the eye lands on it.
+  const [flashTaskId, setFlashTaskId] = useState<number | null>(null);
+  const rowRefs = useRef(new Map<number, HTMLLIElement>());
+  const handledFocusRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (focusTaskId == null) {
+      handledFocusRef.current = null;
+      setFlashTaskId(null);
+      return;
+    }
+    if (handledFocusRef.current === focusTaskId) return;
+    const row = rowRefs.current.get(focusTaskId);
+    if (!row) return;
+    handledFocusRef.current = focusTaskId;
+    row.scrollIntoView({ block: "center", behavior: "smooth" });
+    setFlashTaskId(focusTaskId);
+    const timer = window.setTimeout(() => setFlashTaskId(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [focusTaskId, items]);
 
   // Activation refresh: fetch the stored items when the panel mounts with a
   // known id. The live view starts empty and lets this effect fill it once the
@@ -197,7 +221,18 @@ export const RecordActionItems = memo(function RecordActionItems({
         {items.map((item) => {
           const done = item.status === "done";
           return (
-            <li key={item.id} className="group flex items-start gap-2">
+            <li
+              key={item.id}
+              ref={(el) => {
+                if (el) rowRefs.current.set(item.id, el);
+                else rowRefs.current.delete(item.id);
+              }}
+              className={cn(
+                "group flex items-start gap-2 rounded-kw-md",
+                flashTaskId === item.id &&
+                  "-m-1.5 p-1.5 ring-2 ring-inset ring-kw-primary-500",
+              )}
+            >
               <button
                 type="button"
                 onClick={() => void toggleDone(item)}
@@ -246,7 +281,7 @@ export const RecordActionItems = memo(function RecordActionItems({
                       type="button"
                       onClick={() => startEdit(item)}
                       aria-label={t("listen.record.todoEdit")}
-                      className="shrink-0 rounded-kw-sm p-0.5 text-kw-text-secondary opacity-0 transition-opacity hover:text-kw-primary-600 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kw-primary-500 group-hover:opacity-100"
+                      className="shrink-0 rounded-kw-sm p-0.5 text-kw-text-secondary opacity-0 transition-opacity hover:text-kw-primary-600 dark:hover:text-kw-primary-400 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kw-primary-500 group-hover:opacity-100"
                     >
                       <Pencil className="h-3.5 w-3.5" />
                     </button>
@@ -255,7 +290,7 @@ export const RecordActionItems = memo(function RecordActionItems({
                 <button
                   type="button"
                   onClick={() => setAssigningId(item.id)}
-                  className="mt-1 inline-flex items-center gap-1 rounded-kw-sm text-xs text-kw-text-secondary hover:text-kw-primary-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kw-primary-500"
+                  className="mt-1 inline-flex items-center gap-1 rounded-kw-sm text-xs text-kw-text-secondary hover:text-kw-primary-600 dark:hover:text-kw-primary-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kw-primary-500"
                 >
                   <UserPlus className="h-3 w-3" />
                   {item.assignee ?? t("listen.record.todoAssign")}

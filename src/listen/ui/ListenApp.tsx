@@ -38,6 +38,10 @@ import type { SpaceFilter } from "@listen/features/history/HistoryModule";
 import { McpSettingsModule } from "@listen/features/mcp-settings/McpSettingsModule";
 import { PeopleModule } from "@listen/features/people/PeopleModule";
 import { KiwordButton } from "./components/KiwordButton";
+import {
+  AppWindowChrome,
+  AppWindowControls,
+} from "./components/AppWindowChrome";
 import { KiwordDropdownMenu } from "./components/KiwordDropdownMenu";
 import { Modal } from "./components/Modal";
 import { KiwordLogo } from "./components/icons/KiwordLogo";
@@ -133,7 +137,10 @@ function KiwordSettingsNav({
   );
 
   return (
-    <div className="flex select-none items-center gap-1 overflow-x-auto border-b border-kw-border px-4 py-2">
+    <div
+      data-tauri-drag-region
+      className="flex h-full min-w-0 flex-1 select-none items-center gap-1 overflow-x-auto px-4"
+    >
       <h2 className="me-4 shrink-0 font-kw-display text-sm font-semibold text-kw-text-primary">
         {t("listen.app.nav.settings")}
       </h2>
@@ -149,7 +156,7 @@ function KiwordSettingsNav({
             className={cn(
               "shrink-0 justify-start gap-2 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
               activeSection === sectionId &&
-                "bg-kw-bg-hover text-kw-primary-600 font-semibold",
+                "bg-kw-primary-50 font-semibold text-kw-primary-600 dark:bg-kw-primary-500/10 dark:text-kw-primary-400",
             )}
           >
             <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -410,6 +417,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             the logo and toggle sit in the same bar as the page title and the
             agent drawer controls. */}
         <div
+          data-tauri-drag-region
           className={cn(
             "flex h-14 shrink-0 items-center border-b border-kw-border",
             navCollapsed ? "justify-center px-2" : "justify-between px-3",
@@ -455,7 +463,8 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
                 }}
                 className={cn(
                   "w-full justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
-                  current && "bg-kw-bg-hover text-kw-primary-600 font-semibold",
+                  current &&
+                    "bg-kw-primary-50 font-semibold text-kw-primary-600 dark:bg-kw-primary-500/10 dark:text-kw-primary-400",
                   navCollapsed && "hidden",
                 )}
               >
@@ -500,7 +509,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
                 "w-full justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
                 active === "home" &&
                   spaceFilter === "my-notes" &&
-                  "bg-kw-bg-hover text-kw-primary-600 font-semibold",
+                  "bg-kw-primary-50 font-semibold text-kw-primary-600 dark:bg-kw-primary-500/10 dark:text-kw-primary-400",
               )}
             >
               <Folder className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -520,7 +529,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
                     "min-w-0 flex-1 justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
                     active === "home" &&
                       spaceFilter === space.id &&
-                      "bg-kw-bg-hover text-kw-primary-600 font-semibold",
+                      "bg-kw-primary-50 font-semibold text-kw-primary-600 dark:bg-kw-primary-500/10 dark:text-kw-primary-400",
                   )}
                 >
                   <Folder className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -615,14 +624,32 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             spaces={spaces}
           />
         ) : active === "agent-chat" ? (
-          <AgentChatModule onOpenSkills={() => setActive("skills")} />
+          <div className="flex h-full min-h-0 flex-col">
+            {/* Keeps the h-14 title row so the frameless window controls stay in
+                the same place as on the other modules. */}
+            <div
+              data-tauri-drag-region
+              className="flex h-14 shrink-0 items-stretch justify-end border-b border-kw-border bg-kw-bg-card"
+            >
+              <AppWindowControls />
+            </div>
+            <div className="min-h-0 flex-1">
+              <AgentChatModule onOpenSkills={() => setActive("skills")} />
+            </div>
+          </div>
         ) : active === "settings" ? (
           <div className="flex h-full min-h-0 flex-col">
+            <div
+              data-tauri-drag-region
+              className="flex h-14 shrink-0 items-stretch border-b border-kw-border bg-kw-bg-card"
+            >
+              <KiwordSettingsNav
+                activeSection={settingsSection}
+                onSectionChange={setSettingsSection}
+              />
+              <AppWindowControls />
+            </div>
             <McpSettingsModule />
-            <KiwordSettingsNav
-              activeSection={settingsSection}
-              onSectionChange={setSettingsSection}
-            />
             {/* Redirect Handy's legacy --color-* variables to kw tokens for
                 the embedded settings content and its footer; the nav above
                 already speaks kw tokens natively (design §2.3). */}
@@ -738,6 +765,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
       {/* A dropped file imports into a Listen meeting, not Handy's
           transcription history (openspec: add-listen-audio-import). Agent
           Chat handles its own drops as message attachments. */}
+      <AppWindowChrome />
       {active !== "agent-chat" && <ListenDropOverlay onFiles={handleDropped} />}
       <CopyContextMenu />
     </div>

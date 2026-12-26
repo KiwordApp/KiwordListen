@@ -1026,7 +1026,12 @@
       "collapseSidebar": "Collapse sidebar",
       "expandSidebar": "Expand sidebar",
       "resizeSidebar": "Resize sidebar",
-      "resizeSidebarHint": "Drag to resize · Double-click to collapse"
+      "resizeSidebarHint": "Drag to resize · Double-click to collapse",
+      "window": {
+        "minimize": "मिनिमाइज़ करें",
+        "maximize": "बड़ा करें",
+        "restore": "पुनर्स्थापित करें"
+      }
     },
     "history": {
       "searchPlaceholder": "सत्र खोजें…",

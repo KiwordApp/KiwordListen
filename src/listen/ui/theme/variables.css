@@ -30,37 +30,37 @@
 @layer base {
   :root,
   .kiword-theme {
-    /* Primary - Indigo 靛蓝系 (Linear/Raycast 风格) */
+    /* Primary - Indigo (matches Kiword main product) */
     --kw-color-primary-50: #eef2ff;
     --kw-color-primary-100: #e0e7ff;
     --kw-color-primary-200: #c7d2fe;
     --kw-color-primary-300: #a5b4fc;
     --kw-color-primary-400: #818cf8;
-    --kw-color-primary-500: #6366f1; /* 主色：Electric Indigo，科技感 */
+    --kw-color-primary-500: #6366f1; /* Electric Indigo */
     --kw-color-primary-600: #4f46e5;
     --kw-color-primary-700: #4338ca;
     --kw-color-primary-800: #3730a3;
     --kw-color-primary-900: #312e81;
 
-    /* Secondary - 琥珀金 */
+    /* Secondary - Amber (reminder resources only: badges, status, rewards) */
     --kw-color-secondary-50: #fffbeb;
     --kw-color-secondary-100: #fef3c7;
     --kw-color-secondary-200: #fde68a;
     --kw-color-secondary-300: #fcd34d;
     --kw-color-secondary-400: #fbbf24;
-    --kw-color-secondary-500: #f59e0b; /* 主色：琥珀金，温暖质感 */
+    --kw-color-secondary-500: #f59e0b;
     --kw-color-secondary-600: #d97706;
     --kw-color-secondary-700: #b45309;
     --kw-color-secondary-800: #92400e;
     --kw-color-secondary-900: #78350f;
 
-    /* Accent - 暖橙（成就徽章、正向反馈） */
+    /* Accent - Warm orange (reminder resources only) */
     --kw-color-accent-50: #fff7ed;
     --kw-color-accent-100: #ffedd5;
     --kw-color-accent-200: #fed7aa;
     --kw-color-accent-300: #fdba74;
     --kw-color-accent-400: #fb923c;
-    --kw-color-accent-500: #f97316; /* 主色：活力橙 */
+    --kw-color-accent-500: #f97316;
     --kw-color-accent-600: #ea580c;
     --kw-color-accent-700: #c2410c;
     --kw-color-accent-800: #9a3412;
@@ -129,7 +129,7 @@
     --kw-radius-full: 9999px;
   }
 
-  /* ===== 暗色主题（冷锌灰色系，Linear/Raycast 风格） ===== */
+  /* ===== Dark theme (cold zinc, matches Kiword main product) ===== */
 
   :root.dark,
   .dark .kiword-theme,
@@ -137,26 +137,26 @@
   /* Upstream ThemeSelector sets data-theme on <html>; mirror it here so
      both token systems switch together (design §2.3). */
   [data-theme="dark"] .kiword-theme {
-    /* 背景层级：从深到浅的冷灰 */
+    /* Surfaces: cold zinc, stepped from page to card */
     --kw-bg-page: #09090b;
     --kw-icon-light-backing: #eeeef0;
     --kw-icon-dark-backing: transparent;
     --kw-bg-card: #18181b;
     --kw-native-scheme: dark;
     --kw-bg-input: #27272a;
-    /* 文本层级：高对比度三级 */
+    /* Text: high-contrast three levels */
     --kw-text-primary: #fafafa;
     --kw-text-secondary: #a1a1aa;
     --kw-text-muted: #71717a;
-    /* 微边框：玻璃感替代实色边框 */
+    /* Hairline borders; glass feel over solid lines */
     --kw-border: rgba(255, 255, 255, 0.08);
     --kw-border-subtle: rgba(255, 255, 255, 0.06);
     --kw-border-strong: rgba(255, 255, 255, 0.14);
-    /* 交互态 */
+    /* Interaction */
     --kw-bg-hover: rgba(255, 255, 255, 0.06);
   }
 
-  /* OS 暗色模式自动跟随 */
+  /* Follow the OS dark preference automatically */
   @media (prefers-color-scheme: dark) {
     :root:not(.light),
     :root:not(.light) .kiword-theme,
@@ -166,7 +166,7 @@
       --kw-icon-dark-backing: transparent;
       --kw-bg-card: #18181b;
       --kw-native-scheme: dark;
-    --kw-bg-input: #27272a;
+      --kw-bg-input: #27272a;
       --kw-text-primary: #fafafa;
       --kw-text-secondary: #a1a1aa;
       --kw-text-muted: #71717a;
