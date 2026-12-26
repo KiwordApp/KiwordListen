@@ -1123,40 +1123,6 @@
       "clientWorkbuddy": "WorkBuddy",
       "pickerEmpty": "还没有安装任何 Skill，去 Skill 广场安装一个吧。"
     },
-    "agentBar": {
-      "title": "发送给 Agent",
-      "collapse": "收起",
-      "expand": "展开",
-      "agentLabel": "Agent",
-      "agentCodex": "Codex",
-      "agentClaudeCode": "Claude Code",
-      "agentWorkbuddy": "WorkBuddy",
-      "copyOnlyHint": "暂不支持从这里向 {{agent}} 发送，请复制指令后自行粘贴。",
-      "targetLabel": "目标会话",
-      "selectSession": "选择一个会话",
-      "noSessions": "在这台电脑上没有找到 {{agent}} 会话。",
-      "notInstalled": "这台电脑没有安装 {{agent}} CLI。安装后即可从这里发送指令。",
-      "skillsLabel": "Skill",
-      "noSkills": "还没有安装任何 Skill，去 Skill 广场安装一个吧。",
-      "allSkills": "全部 Skill",
-      "noMatch": "没有匹配的 Skill",
-      "inputLabel": "指令",
-      "inputPlaceholder": "输入要发送的指令",
-      "send": "发送",
-      "sending": "发送中…",
-      "copy": "复制",
-      "copied": "已复制，请自行粘贴到 {{agent}}。",
-      "copyFailed": "复制失败，请手动选中指令后复制。",
-      "needTarget": "请先选择目标会话再发送。",
-      "queued": "已入队到 {{target}}。仅表示会话已接收，Agent 可能还未处理。",
-      "unknown": "{{target}} 的状态未知，重试前请先确认该会话。",
-      "notQueued": {
-        "cliUnavailable": "未入队到 {{target}}：无法运行 {{agent}} CLI。请安装或更新 {{agent}} 后重试。",
-        "unsupportedCli": "未入队到 {{target}}：当前 {{agent}} CLI 不支持入队消息。请更新 {{agent}} 后重试。",
-        "invalidInput": "未入队到 {{target}}。请检查目标会话和文本后重试。",
-        "rejected": "{{target}} 拒绝了这条指令。请检查该会话后重试。"
-      }
-    },
     "capture": {
       "tracks": "要录哪些声音？",
       "mic": "麦克风",
@@ -1216,7 +1182,11 @@
         "settings": "设置"
       },
       "comingSoon": "该模块正在建设中。",
-      "navAriaLabel": "导航"
+      "navAriaLabel": "导航",
+      "collapseSidebar": "收起抽屉",
+      "expandSidebar": "展开抽屉",
+      "resizeSidebar": "调整抽屉宽度",
+      "resizeSidebarHint": "拖动调整宽度 · 双击收起"
     },
     "meeting": {
       "modeLabel": "录音模式",
@@ -1633,6 +1603,156 @@
             "details": "Listen 的本地语音转文字基于 transcribe.cpp 与 ggml 构建。感谢 Georgi Gerganov 及各位贡献者的出色工作。"
           }
         }
+      }
+    },
+    "agentChat": {
+      "nav": "Agent 对话",
+      "title": "Agent 对话",
+      "floating": {
+        "label": "AI 对话",
+        "expand": "展开对话",
+        "collapse": "收起对话",
+        "maximize": "最大化对话",
+        "restore": "还原对话大小",
+        "resize": "调整对话抽屉宽度",
+        "resizeHint": "拖动调整宽度 · 双击收起"
+      },
+      "newChat": "新建对话",
+      "untitled": "新对话",
+      "folderPickerFailed": "无法打开文件夹选择器，请重试。",
+      "loading": "加载中…",
+      "loadingCatalog": "正在检测已安装的 Agent…",
+      "catalogError": "无法检测已安装的 Agent，请重试。",
+      "retry": "重试",
+      "refreshAgents": "刷新",
+      "noAgents": {
+        "title": "尚未安装可用的 Agent",
+        "body": "Agent 对话需要本机已安装的编程 Agent。请在下方安装后刷新。",
+        "install": "安装",
+        "login": "登录",
+        "copy": "复制命令",
+        "copied": "已复制"
+      },
+      "reason": {
+        "notInstalled": "未安装",
+        "versionTooOld": "需要 {{minimum}} 或更高版本（当前 {{installed}}）",
+        "versionUnreadable": "无法读取版本号"
+      },
+      "empty": {
+        "title": "选择一个对话或新建对话",
+        "body": "选择文件夹后即可与 Agent 对话。每个对话会固定使用所选的工作文件夹。"
+      },
+      "sessions": {
+        "ariaLabel": "对话列表",
+        "actions": "{{title}} 的操作",
+        "pin": "置顶",
+        "unpin": "取消置顶",
+        "rename": "重命名",
+        "delete": "删除",
+        "running": "运行中",
+        "unread": "未读",
+        "deleteTitle": "删除对话？",
+        "deleteBody": "将永久删除“{{title}}”及其全部消息，正在运行的回合也会被停止。",
+        "deleteConfirm": "删除",
+        "renameTitle": "重命名对话",
+        "renamePlaceholder": "对话标题",
+        "cancel": "取消",
+        "save": "保存",
+        "loadError": "无法加载对话列表。",
+        "titleRequired": "请输入标题。",
+        "actionFailed": "更新对话失败，请重试。"
+      },
+      "header": {
+        "loadingMessages": "正在加载消息…",
+        "openError": "无法加载该对话。"
+      },
+      "composer": {
+        "placeholder": "给 Agent 发消息…",
+        "inputLabel": "消息",
+        "send": "发送",
+        "stop": "停止",
+        "sendFailed": "发送失败，草稿已保留，请重试。",
+        "stopFailed": "停止回合失败，请重试。",
+        "answerFailed": "提交授权结果失败，请重试。",
+        "hint": "Enter 发送 · Shift+Enter 换行",
+        "switchPending": "本回合结束后切换到 {{agent}}。",
+        "switchIdle": "下一条消息将由 {{agent}} 回复。",
+        "attachFailed": "添加资料失败。"
+      },
+      "permission": {
+        "label": "权限",
+        "ask": "请求批准",
+        "askDesc": "执行设置未允许的编辑和命令前先询问",
+        "acceptEdits": "接受编辑",
+        "acceptEditsDesc": "自动批准文件编辑和文件相关命令，其余操作仍会询问",
+        "auto": "代我批准",
+        "autoDesc": "自动审查并批准请求",
+        "fullAccess": "完全访问",
+        "fullAccessDesc": "执行编辑或命令前不再询问"
+      },
+      "skills": {
+        "label": "技能",
+        "noSkills": "{{agent}} 还没有安装任何技能，请到技能中心安装。",
+        "noMatch": "没有匹配的技能",
+        "openSkills": "打开技能中心"
+      },
+      "attachments": {
+        "add": "添加资料",
+        "remove": "移除 {{name}}",
+        "dropTitle": "松开以添加会议资料",
+        "dropDescription": "资料会复制到本地，并作为文件路径提供给 Agent。"
+      },
+      "switcher": {
+        "label": "Agent",
+        "install": "安装：{{command}}",
+        "login": "登录：{{command}}",
+        "modelsLoading": "正在加载模型…",
+        "modelsError": "无法加载模型列表",
+        "noModels": "使用该 Agent 的默认模型",
+        "useAgent": "使用 {{agent}}"
+      },
+      "transcript": {
+        "empty": "发送一条消息开始对话。",
+        "streaming": "正在回复…",
+        "stopped": "已停止",
+        "toolRunning": "运行中",
+        "toolDone": "已完成",
+        "toolFailed": "失败",
+        "toolInput": "输入",
+        "toolOutput": "输出",
+        "permissionPending": "等待你的授权",
+        "permissionAnswered": "授权结果",
+        "permissionUnresolved": "未授权",
+        "permissionWaiting": "正在提交…",
+        "switchBoundary": "已从 {{from}} 切换到 {{to}}",
+        "switchTo": "已切换到 {{to}}",
+        "switchResumed": "已继续此前的会话",
+        "switchFresh": "已开启新会话"
+      },
+      "permissionOptions": {
+        "allowOnce": "允许一次",
+        "allowSession": "本会话内允许",
+        "deny": "拒绝",
+        "denyAlways": "始终拒绝",
+        "cancel": "取消"
+      },
+      "notice": {
+        "conservativePermissions": "该 Agent 以保守权限运行；需要审批的步骤会被跳过。"
+      },
+      "errors": {
+        "agentUnavailable": "未找到 Agent CLI。请安装或检查 PATH 后重试。",
+        "spawnFailed": "无法启动 Agent 进程，请检查安装后重试。",
+        "protocolError": "Agent 返回了异常响应，请重新发送消息。",
+        "processExited": "Agent 在完成前退出了，请重新发送消息。",
+        "turnFailed": "Agent 未能完成本回合，请重试。",
+        "authFailed": "Agent 拒绝了登录凭据，请在 Agent CLI 中登录后重试。",
+        "rateLimited": "Agent 触发频率限制，请稍后重试。",
+        "generic": "Agent 未能完成本回合，请重试。"
+      },
+      "cta": {
+        "title": "{{agent}} 暂不可用",
+        "body": "安装并登录后即可在对话中使用该 Agent。",
+        "close": "关闭"
       }
     }
   }

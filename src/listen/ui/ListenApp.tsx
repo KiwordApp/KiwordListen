@@ -4,14 +4,25 @@ import {
   checkSkillCatalog,
   warmSkillCatalog,
 } from "@listen/features/skills/skillCatalogStore";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   BookUser,
   Folder,
   FolderPlus,
   House,
+  MessageSquareText,
   MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   Settings,
   Trash2,
@@ -21,6 +32,7 @@ import { commands } from "@/bindings";
 import type { Space } from "@/bindings";
 import { SECTIONS_CONFIG, type SidebarSection } from "@/components/Sidebar";
 import { useSettings } from "@/hooks/useSettings";
+import { AgentChatModule } from "@listen/features/agent-chat/AgentChatModule";
 import { HomeModule } from "@listen/features/home/HomeModule";
 import type { SpaceFilter } from "@listen/features/history/HistoryModule";
 import { McpSettingsModule } from "@listen/features/mcp-settings/McpSettingsModule";
@@ -41,7 +53,8 @@ import { cn } from "./utils/cn";
 // Home is the finished-session list with a dictation entry: the list and the
 // dictation view are two levels of the same module (see HomeModule), so
 // dictation is no longer a top-level tab.
-export type ListenModule = "home" | "skills" | "people" | "settings";
+export type ListenModule =
+  "home" | "agent-chat" | "skills" | "people" | "settings";
 
 const NAV_ITEMS: ReadonlyArray<{
   id: ListenModule;
@@ -49,10 +62,38 @@ const NAV_ITEMS: ReadonlyArray<{
   labelKey: string;
 }> = [
   { id: "home", icon: House, labelKey: "listen.app.nav.home" },
+  {
+    id: "agent-chat",
+    icon: MessageSquareText,
+    labelKey: "listen.agentChat.nav",
+  },
   { id: "people", icon: BookUser, labelKey: "listen.app.nav.people" },
   { id: "skills", icon: BookUser, labelKey: "listen.skills.title" },
   { id: "settings", icon: Settings, labelKey: "listen.app.nav.settings" },
 ];
+
+const NAV_WIDTH_STORAGE_KEY = "kiword.listen.nav.width";
+const NAV_COLLAPSED_WIDTH = 56;
+const NAV_DEFAULT_WIDTH = 224;
+const NAV_MIN_WIDTH = 168;
+const NAV_MAX_WIDTH = 360;
+const NAV_KEYBOARD_STEP = 16;
+
+function readStoredNavWidth(): number {
+  try {
+    const raw = localStorage.getItem(NAV_WIDTH_STORAGE_KEY);
+    const value = raw === null ? Number.NaN : Number(raw);
+    if (Number.isFinite(value)) {
+      return Math.min(
+        Math.max(Math.round(value), NAV_MIN_WIDTH),
+        NAV_MAX_WIDTH,
+      );
+    }
+  } catch {
+    // Storage can be unavailable; the default width still works.
+  }
+  return NAV_DEFAULT_WIDTH;
+}
 
 interface ListenAppProps {
   /** Renders one settings section's content; owned by App.tsx because the
@@ -136,6 +177,120 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
   // and the view's own top-left back control returns to the shell. Each module
   // reports its state through `onImmersiveChange`.
   const [immersive, setImmersive] = useState(false);
+  // The user can collapse the main navigation into a narrow rail from the
+  // button at the top of the sidebar; unlike `immersive` this is an explicit
+  // choice kept until toggled back.
+  const [navCollapsed, setNavCollapsed] = useState(false);
+  const toggleNav = useCallback(() => setNavCollapsed((prev) => !prev), []);
+  const navToggleLabel = t(
+    navCollapsed ? "listen.app.expandSidebar" : "listen.app.collapseSidebar",
+  );
+  // The nav is width-resizable from its right-edge divider; the picked width
+  // is remembered across launches. Collapsing keeps that width for reopening.
+  const [navWidth, setNavWidth] = useState(readStoredNavWidth);
+  const [navResizing, setNavResizing] = useState(false);
+  const navDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (navResizing) return;
+    try {
+      localStorage.setItem(NAV_WIDTH_STORAGE_KEY, String(navWidth));
+    } catch {
+      // Remembering the nav width is only a convenience.
+    }
+  }, [navWidth, navResizing]);
+
+  // Keep the resize cursor and suppress text selection while dragging.
+  useEffect(() => {
+    if (!navResizing) return;
+    const { body } = document;
+    const previousCursor = body.style.cursor;
+    const previousSelect = body.style.userSelect;
+    body.style.cursor = "col-resize";
+    body.style.userSelect = "none";
+    return () => {
+      body.style.cursor = previousCursor;
+      body.style.userSelect = previousSelect;
+    };
+  }, [navResizing]);
+
+  const setNavWidthClamped = (next: number) =>
+    setNavWidth(
+      Math.min(Math.max(Math.round(next), NAV_MIN_WIDTH), NAV_MAX_WIDTH),
+    );
+
+  const navResizeHandlers = {
+    onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      navDragRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startWidth: navCollapsed ? NAV_COLLAPSED_WIDTH : navWidth,
+      };
+      setNavResizing(true);
+    },
+    onPointerMove: (event: ReactPointerEvent<HTMLDivElement>) => {
+      const drag = navDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const next = drag.startWidth + (event.clientX - drag.startX);
+      if (navCollapsed && next < NAV_MIN_WIDTH) return;
+      setNavCollapsed(false);
+      setNavWidthClamped(next);
+    },
+    onPointerUp: (event: ReactPointerEvent<HTMLDivElement>) => {
+      const drag = navDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      navDragRef.current = null;
+      setNavResizing(false);
+    },
+    onPointerCancel: (event: ReactPointerEvent<HTMLDivElement>) => {
+      const drag = navDragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      navDragRef.current = null;
+      setNavResizing(false);
+    },
+    onDoubleClick: () => setNavCollapsed((prev) => !prev),
+    onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      switch (event.key) {
+        case "ArrowLeft":
+          event.preventDefault();
+          if (!navCollapsed) setNavWidthClamped(navWidth - NAV_KEYBOARD_STEP);
+          break;
+        case "ArrowRight":
+          event.preventDefault();
+          if (navCollapsed) setNavCollapsed(false);
+          else setNavWidthClamped(navWidth + NAV_KEYBOARD_STEP);
+          break;
+        case "Home":
+          event.preventDefault();
+          setNavCollapsed(false);
+          setNavWidth(NAV_MIN_WIDTH);
+          break;
+        case "End":
+          event.preventDefault();
+          setNavCollapsed(false);
+          setNavWidth(NAV_MAX_WIDTH);
+          break;
+        case "Enter":
+        case " ":
+          event.preventDefault();
+          setNavCollapsed((prev) => !prev);
+          break;
+        case "Escape":
+          event.preventDefault();
+          setNavCollapsed(true);
+          break;
+        default:
+          break;
+      }
+    },
+  };
   const [settingsSection, setSettingsSection] =
     useState<SidebarSection>("general");
   // A meeting the People page asked Home to open (D7); consumed once Home has
@@ -246,140 +401,199 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
       <nav
         aria-label={t("listen.app.navAriaLabel")}
         className={cn(
-          "flex w-56 shrink-0 select-none flex-col gap-1 border-e border-kw-border bg-kw-bg-card p-3",
+          "relative flex shrink-0 select-none flex-col border-e border-kw-border bg-kw-bg-card",
           immersive && "hidden",
         )}
+        style={{ width: navCollapsed ? NAV_COLLAPSED_WIDTH : navWidth }}
       >
-        <div className="px-2 pb-4 pt-2">
-          <KiwordLogo />
-        </div>
-        {NAV_ITEMS.map(({ id, icon: Icon, labelKey }) => {
-          // Home stands for the all-meetings view, so picking a Space moves the
-          // highlight off Home and only one entry reads as current.
-          const current =
-            active === id && !(id === "home" && spaceFilter !== null);
-          return (
-            <KiwordButton
-              key={id}
-              variant="ghost"
-              aria-current={current ? "page" : undefined}
-              onClick={() => {
-                setActive(id);
-                if (id === "home") setSpaceFilter(null);
-              }}
-              className={cn(
-                "w-full justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
-                current && "bg-kw-bg-hover text-kw-primary-600 font-semibold",
-              )}
-            >
-              <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              {t(labelKey)}
-              {id === "skills" && <SkillsNavBadge />}
-            </KiwordButton>
-          );
-        })}
-        {/* Spaces (design §Decisions - UI placement): named collections plus
-            the built-in "My Notes". "My Notes" is the NULL folder, so it has
-            no rename/delete affordances. */}
-        <div className="mt-3 flex flex-col gap-1 border-t border-kw-border pt-3">
-          <div className="flex items-center justify-between px-2">
-            <h2 className="font-kw-body text-xs font-semibold uppercase tracking-wide text-kw-text-secondary">
-              {t("listen.spaces.title")}
-            </h2>
-            <KiwordButton
-              variant="ghost"
-              size="icon"
-              onClick={() => openSpaceNameDialog({ mode: "create" })}
-              aria-label={t("listen.spaces.new")}
-              className="h-6 w-6"
-            >
-              <FolderPlus className="h-4 w-4" aria-hidden="true" />
-            </KiwordButton>
-          </div>
+        {/* Top strip shares the page title bar's height and bottom border, so
+            the logo and toggle sit in the same bar as the page title and the
+            agent drawer controls. */}
+        <div
+          className={cn(
+            "flex h-14 shrink-0 items-center border-b border-kw-border",
+            navCollapsed ? "justify-center px-2" : "justify-between px-3",
+          )}
+        >
+          {!navCollapsed && <KiwordLogo />}
           <KiwordButton
+            type="button"
             variant="ghost"
-            aria-current={
-              active === "home" && spaceFilter === "my-notes"
-                ? "page"
-                : undefined
-            }
-            onClick={() => selectSpace("my-notes")}
-            className={cn(
-              "w-full justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
-              active === "home" &&
-                spaceFilter === "my-notes" &&
-                "bg-kw-bg-hover text-kw-primary-600 font-semibold",
-            )}
+            size="icon"
+            onClick={toggleNav}
+            aria-label={navToggleLabel}
+            aria-expanded={!navCollapsed}
+            title={navToggleLabel}
+            className="h-8 w-8 shrink-0 text-kw-text-secondary"
           >
-            <Folder className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {t("listen.spaces.myNotes")}
+            {navCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+            )}
           </KiwordButton>
-          {spaces.map((space) => (
-            <div key={space.id} className="relative flex items-center">
+        </div>
+        <div
+          className={cn(
+            "flex flex-1 flex-col gap-1 p-3",
+            navCollapsed && "items-center px-2",
+          )}
+        >
+          {NAV_ITEMS.map(({ id, icon: Icon, labelKey }) => {
+            // Home stands for the all-meetings view, so picking a Space moves
+            // the highlight off Home and only one entry reads as current.
+            const current =
+              active === id && !(id === "home" && spaceFilter !== null);
+            return (
               <KiwordButton
+                key={id}
                 variant="ghost"
-                aria-current={
-                  active === "home" && spaceFilter === space.id
-                    ? "page"
-                    : undefined
-                }
-                onClick={() => selectSpace(space.id)}
+                aria-current={current ? "page" : undefined}
+                onClick={() => {
+                  setActive(id);
+                  if (id === "home") setSpaceFilter(null);
+                }}
                 className={cn(
-                  "min-w-0 flex-1 justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
-                  active === "home" &&
-                    spaceFilter === space.id &&
-                    "bg-kw-bg-hover text-kw-primary-600 font-semibold",
+                  "w-full justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
+                  current && "bg-kw-bg-hover text-kw-primary-600 font-semibold",
+                  navCollapsed && "hidden",
                 )}
               >
-                <Folder className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="truncate">{space.name}</span>
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                {t(labelKey)}
+                {id === "skills" && <SkillsNavBadge />}
               </KiwordButton>
+            );
+          })}
+          {/* Spaces (design §Decisions - UI placement): named collections plus
+            the built-in "My Notes". "My Notes" is the NULL folder, so it has
+            no rename/delete affordances. */}
+          <div
+            className={cn(
+              "mt-3 flex flex-col gap-1 border-t border-kw-border pt-3",
+              navCollapsed && "hidden",
+            )}
+          >
+            <div className="flex items-center justify-between px-2">
+              <h2 className="font-kw-body text-xs font-semibold uppercase tracking-wide text-kw-text-secondary">
+                {t("listen.spaces.title")}
+              </h2>
               <KiwordButton
                 variant="ghost"
                 size="icon"
-                onClick={() =>
-                  setMenuSpaceId((prev) =>
-                    prev === space.id ? null : space.id,
-                  )
-                }
-                aria-label={t("listen.spaces.options", { name: space.name })}
-                aria-haspopup="menu"
-                aria-expanded={menuSpaceId === space.id}
-                className="h-6 w-6 shrink-0"
+                onClick={() => openSpaceNameDialog({ mode: "create" })}
+                aria-label={t("listen.spaces.new")}
+                className="h-6 w-6"
               >
-                <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+                <FolderPlus className="h-4 w-4" aria-hidden="true" />
               </KiwordButton>
-              <KiwordDropdownMenu
-                isOpen={menuSpaceId === space.id}
-                onClose={() => setMenuSpaceId(null)}
-                align="bottom-end"
-                groups={[
-                  {
-                    items: [
-                      {
-                        id: "rename",
-                        icon: Pencil,
-                        label: t("listen.spaces.rename"),
-                        onClick: () =>
-                          openSpaceNameDialog({ mode: "rename", space }),
-                      },
-                      {
-                        id: "delete",
-                        icon: Trash2,
-                        label: t("listen.spaces.delete"),
-                        variant: "danger",
-                        onClick: () => {
-                          setSpaceError(null);
-                          setDeleteSpace(space);
-                        },
-                      },
-                    ],
-                  },
-                ]}
-              />
             </div>
-          ))}
+            <KiwordButton
+              variant="ghost"
+              aria-current={
+                active === "home" && spaceFilter === "my-notes"
+                  ? "page"
+                  : undefined
+              }
+              onClick={() => selectSpace("my-notes")}
+              className={cn(
+                "w-full justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
+                active === "home" &&
+                  spaceFilter === "my-notes" &&
+                  "bg-kw-bg-hover text-kw-primary-600 font-semibold",
+              )}
+            >
+              <Folder className="h-4 w-4 shrink-0" aria-hidden="true" />
+              {t("listen.spaces.myNotes")}
+            </KiwordButton>
+            {spaces.map((space) => (
+              <div key={space.id} className="relative flex items-center">
+                <KiwordButton
+                  variant="ghost"
+                  aria-current={
+                    active === "home" && spaceFilter === space.id
+                      ? "page"
+                      : undefined
+                  }
+                  onClick={() => selectSpace(space.id)}
+                  className={cn(
+                    "min-w-0 flex-1 justify-start gap-3 rounded-kw-md px-3 font-kw-body text-kw-text-secondary",
+                    active === "home" &&
+                      spaceFilter === space.id &&
+                      "bg-kw-bg-hover text-kw-primary-600 font-semibold",
+                  )}
+                >
+                  <Folder className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{space.name}</span>
+                </KiwordButton>
+                <KiwordButton
+                  variant="ghost"
+                  size="icon"
+                  onClick={() =>
+                    setMenuSpaceId((prev) =>
+                      prev === space.id ? null : space.id,
+                    )
+                  }
+                  aria-label={t("listen.spaces.options", { name: space.name })}
+                  aria-haspopup="menu"
+                  aria-expanded={menuSpaceId === space.id}
+                  className="h-6 w-6 shrink-0"
+                >
+                  <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+                </KiwordButton>
+                <KiwordDropdownMenu
+                  isOpen={menuSpaceId === space.id}
+                  onClose={() => setMenuSpaceId(null)}
+                  align="bottom-end"
+                  groups={[
+                    {
+                      items: [
+                        {
+                          id: "rename",
+                          icon: Pencil,
+                          label: t("listen.spaces.rename"),
+                          onClick: () =>
+                            openSpaceNameDialog({ mode: "rename", space }),
+                        },
+                        {
+                          id: "delete",
+                          icon: Trash2,
+                          label: t("listen.spaces.delete"),
+                          variant: "danger",
+                          onClick: () => {
+                            setSpaceError(null);
+                            setDeleteSpace(space);
+                          },
+                        },
+                      ],
+                    },
+                  ]}
+                />
+              </div>
+            ))}
+          </div>
         </div>
+        {/* Right-edge divider for the nav: drag to resize, double-click to
+            collapse or expand. The nav has no maximize state. */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("listen.app.resizeSidebar")}
+          aria-valuemin={NAV_COLLAPSED_WIDTH}
+          aria-valuemax={NAV_MAX_WIDTH}
+          aria-valuenow={
+            navCollapsed ? NAV_COLLAPSED_WIDTH : Math.round(navWidth)
+          }
+          tabIndex={0}
+          title={t("listen.app.resizeSidebarHint")}
+          {...navResizeHandlers}
+          className={cn(
+            "absolute inset-y-0 right-0 z-20 w-1.5 translate-x-1/2 cursor-col-resize touch-none outline-none",
+            "after:absolute after:inset-y-0 after:left-1/2 after:w-px after:-translate-x-1/2 after:bg-transparent after:transition-colors",
+            "hover:after:bg-kw-primary-400 focus-visible:after:bg-kw-primary-500",
+            navResizing && "after:bg-kw-primary-500",
+          )}
+        />
       </nav>
       <main className="min-w-0 flex-1 overflow-hidden">
         {active === "home" ? (
@@ -400,6 +614,8 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             spaceFilter={spaceFilter}
             spaces={spaces}
           />
+        ) : active === "agent-chat" ? (
+          <AgentChatModule onOpenSkills={() => setActive("skills")} />
         ) : active === "settings" ? (
           <div className="flex h-full min-h-0 flex-col">
             <McpSettingsModule />
@@ -520,8 +736,9 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
         </div>
       </Modal>
       {/* A dropped file imports into a Listen meeting, not Handy's
-          transcription history (openspec: add-listen-audio-import). */}
-      <ListenDropOverlay onFiles={handleDropped} />
+          transcription history (openspec: add-listen-audio-import). Agent
+          Chat handles its own drops as message attachments. */}
+      {active !== "agent-chat" && <ListenDropOverlay onFiles={handleDropped} />}
       <CopyContextMenu />
     </div>
   );

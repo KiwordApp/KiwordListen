@@ -209,7 +209,12 @@ function buildTranscriptMarkdown(detail: MeetingDetail, t: TFunction): string {
       seg.speaker_name ??
       seg.speaker_label ??
       t("listen.history.unknownSpeaker");
-    lines.push(`**${speaker}** ${formatTimestamp(seg.start_ms)}`, "", seg.text, "");
+    lines.push(
+      `**${speaker}** ${formatTimestamp(seg.start_ms)}`,
+      "",
+      seg.text,
+      "",
+    );
   }
   return lines.join("\n").trimEnd();
 }
@@ -360,7 +365,9 @@ function buildTranscriptHtml(detail: MeetingDetail, t: TFunction): string {
   ];
   for (const seg of detail.segments) {
     const speaker =
-      seg.speaker_name ?? seg.speaker_label ?? t("listen.history.unknownSpeaker");
+      seg.speaker_name ??
+      seg.speaker_label ??
+      t("listen.history.unknownSpeaker");
     parts.push(
       `<p style="${HTML_STYLE.line}">` +
         `<span style="${HTML_STYLE.speaker}">${escapeHtml(speaker)}</span> ` +
@@ -394,7 +401,9 @@ function buildTodoHtml(detail: MeetingDetail, t: TFunction): string {
   ];
   for (const item of items) {
     const done = item.status === "done";
-    const task = done ? `<s>${escapeHtml(item.task)}</s>` : escapeHtml(item.task);
+    const task = done
+      ? `<s>${escapeHtml(item.task)}</s>`
+      : escapeHtml(item.task);
     const assignee = item.assignee
       ? ` <span style="${HTML_STYLE.time}">— ${escapeHtml(item.assignee)}</span>`
       : "";
@@ -987,7 +996,9 @@ function DetailSegments({
   const [error, setError] = useState<string | null>(null);
   // Speaker currently being checked by ear: while set, only that cluster's
   // lines stay in focus and a stepper walks through them sentence by sentence.
-  const [reviewSpeaker, setReviewSpeaker] = useState<MeetingSpeaker | null>(null);
+  const [reviewSpeaker, setReviewSpeaker] = useState<MeetingSpeaker | null>(
+    null,
+  );
   const [reviewIndex, setReviewIndex] = useState(0);
   const [reviewOnly, setReviewOnly] = useState(false);
 
@@ -1026,7 +1037,9 @@ function DetailSegments({
     // "Only this speaker" narrows the list; otherwise the other lines stay
     // but are dimmed, so the review keeps the conversation around it.
     if (reviewSpeaker !== null && reviewOnly) {
-      list = list.filter((seg) => seg.cluster_key === reviewSpeaker.cluster_key);
+      list = list.filter(
+        (seg) => seg.cluster_key === reviewSpeaker.cluster_key,
+      );
     }
     return list;
   }, [detail.segments, highlightsOnly, reviewSpeaker, reviewOnly]);
@@ -1782,7 +1795,10 @@ function RecordDetailView({
             >
               {t("listen.history.cancel")}
             </KiwordButton>
-            <KiwordButton variant="danger" onClick={() => void deleteRecording()}>
+            <KiwordButton
+              variant="danger"
+              onClick={() => void deleteRecording()}
+            >
               {t("listen.history.deleteRecordingConfirmAction")}
             </KiwordButton>
           </div>
@@ -1801,6 +1817,9 @@ export function HistoryModule({
   onOpenLiveDictation,
   spaceFilter = null,
   spaces = [],
+  sideHeader,
+  sideContent,
+  sideMaximized = false,
 }: {
   /** A meeting the People page asked to open (D7); consumed once. */
   openMeetingId?: number | null;
@@ -1821,6 +1840,13 @@ export function HistoryModule({
   spaceFilter?: SpaceFilter;
   /** Every Space, so rows can offer "move to Space". */
   spaces?: Space[];
+  /** An optional side pane (the Home agent drawer) rendered in the shared
+   *  title bar, right of the header. */
+  sideHeader?: ReactNode;
+  /** The side pane's body, rendered beside the History content. */
+  sideContent?: ReactNode;
+  /** Hides the History column so the side pane fills the module. */
+  sideMaximized?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const [meetings, setMeetings] = useState<MeetingSummary[] | null>(null);
@@ -1901,7 +1927,10 @@ export function HistoryModule({
     previousSessionState.current = sessionState;
     const wasLive = previous === "recording" || previous === "paused";
     const isLive = sessionState === "recording" || sessionState === "paused";
-    if ((isLive && !wasLive) || (sessionState === "done" && previous !== "done"))
+    if (
+      (isLive && !wasLive) ||
+      (sessionState === "done" && previous !== "done")
+    )
       void refresh(query);
   }, [sessionState, refresh, query]);
 
@@ -2075,8 +2104,13 @@ export function HistoryModule({
     const meetingId = detail.id;
     setError(null);
     setDetail({ ...detail, title });
-    setMeetings((prev) => prev?.map((m) => (m.id === meetingId ? { ...m, title } : m)) ?? prev);
-    setAllMeetings((prev) => prev.map((m) => (m.id === meetingId ? { ...m, title } : m)));
+    setMeetings(
+      (prev) =>
+        prev?.map((m) => (m.id === meetingId ? { ...m, title } : m)) ?? prev,
+    );
+    setAllMeetings((prev) =>
+      prev.map((m) => (m.id === meetingId ? { ...m, title } : m)),
+    );
     setTitleDraft(null);
     void refresh(query);
   };
@@ -2106,7 +2140,9 @@ export function HistoryModule({
       const extension = html ? "html" : "md";
       const path = await save({
         defaultPath: `${baseName}.${extension}`,
-        filters: [{ name: html ? "HTML" : "Markdown", extensions: [extension] }],
+        filters: [
+          { name: html ? "HTML" : "Markdown", extensions: [extension] },
+        ],
       });
       if (path === null) return;
       const contents = await build(res.data);
@@ -2207,218 +2243,235 @@ export function HistoryModule({
         : t("listen.app.nav.home");
 
   return (
-    <div className="flex h-full flex-col">
-      <header className="flex shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card px-6 py-4">
-        {detail ? (
-          <>
-            <KiwordButton
-              variant="ghost"
-              size="sm"
-              onClick={() => setDetail(null)}
-              aria-label={t("listen.history.back")}
-            >
-              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-              {t("listen.history.back")}
-            </KiwordButton>
-            <ModeIcon mode={detail.mode} />
-            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              {titleDraft === null ? (
-                <div className="flex min-w-0 items-center gap-1">
-                  <h2 className="truncate font-kw-display text-lg font-semibold text-kw-text-primary">
-                    {detail.title}
-                  </h2>
-                  <KiwordButton
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 shrink-0"
-                    onClick={() => setTitleDraft(detail.title)}
-                    aria-label={t("listen.history.renameTitle")}
-                    title={t("listen.history.renameTitle")}
-                  >
-                    <Pencil className="h-4 w-4" aria-hidden="true" />
-                  </KiwordButton>
-                </div>
-              ) : (
-                <div className="flex min-w-0 items-center gap-1">
-                  <input
-                    autoFocus
-                    value={titleDraft}
-                    onChange={(e) => setTitleDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void saveTitle();
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        setTitleDraft(null);
-                      }
-                    }}
-                    placeholder={t("listen.history.renamePlaceholder")}
-                    aria-label={t("listen.history.renameTitle")}
-                    className="h-8 min-w-0 flex-1 rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
-                  />
-                  <KiwordButton
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 shrink-0"
-                    onClick={() => void saveTitle()}
-                    aria-label={t("listen.history.renameSave")}
-                    title={t("listen.history.renameSave")}
-                  >
-                    <Check className="h-4 w-4" aria-hidden="true" />
-                  </KiwordButton>
-                  <KiwordButton
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 shrink-0"
-                    onClick={() => setTitleDraft(null)}
-                    aria-label={t("listen.history.cancel")}
-                    title={t("listen.history.cancel")}
-                  >
-                    <X className="h-4 w-4" aria-hidden="true" />
-                  </KiwordButton>
-                </div>
-              )}
-              <p className="truncate text-xs text-kw-text-secondary">
-                {t(modeLabelKey(detail.mode))}
-                {" · "}
-                {formatDateTime(detail.started_at)}
-                {" · "}
-                {formatDuration(detail.started_at, detail.ended_at)}
-              </p>
-            </div>
-            <div className="ml-auto flex items-center gap-2">
-              {onOpenSkills && (
-                <SkillPicker recording={detail} onOpenSkills={onOpenSkills} />
-              )}
-              <ExportMenu
-                busy={exportingId === detail.id}
-                onExportMarkdown={() =>
-                  void exportSection(
-                    detail.id,
-                    detail.title,
-                    sectionForTab(detailTab),
-                    "markdown",
-                  )
-                }
-                onExportHtml={() =>
-                  void exportSection(
-                    detail.id,
-                    detail.title,
-                    sectionForTab(detailTab),
-                    "html",
-                  )
-                }
-                onCopyEmail={() =>
-                  void copySectionEmail(detail.id, sectionForTab(detailTab))
-                }
-              />
-            </div>
-          </>
-        ) : (
-          <>
-            <h2 className="font-kw-display text-lg font-semibold text-kw-text-primary">
-              {scopeTitle}
-            </h2>
-            <div className="ml-auto flex items-center gap-2">
-              <div className="relative w-72 max-w-full min-w-0">
-                <Search
-                  className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-kw-text-secondary"
-                  aria-hidden="true"
-                />
-                <input
-                  type="search"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder={t("listen.history.searchPlaceholder")}
-                  aria-label={t("listen.history.searchAriaLabel")}
-                  className="h-9 w-full rounded-kw-md border border-kw-border bg-kw-bg-page pl-9 pr-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
+    <div className="flex h-full min-h-0 flex-col">
+      {/* One title bar spans History and the optional side pane (the Home
+          agent drawer), so the pane adds no separate header row and its
+          content starts right below the bar. The bar keeps a fixed height so
+          it does not shrink when History is hidden behind a maximized pane. */}
+      <div className="flex h-14 shrink-0 items-stretch border-b border-kw-border bg-kw-bg-card">
+        <header
+          className={cn(
+            "flex min-w-0 flex-1 items-center gap-3 px-6",
+            sideMaximized && "hidden",
+          )}
+        >
+          {detail ? (
+            <>
+              <KiwordButton
+                variant="ghost"
+                size="sm"
+                onClick={() => setDetail(null)}
+                aria-label={t("listen.history.back")}
+              >
+                <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+                {t("listen.history.back")}
+              </KiwordButton>
+              <ModeIcon mode={detail.mode} />
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                {titleDraft === null ? (
+                  <div className="flex min-w-0 items-center gap-1">
+                    <h2 className="truncate font-kw-display text-lg font-semibold text-kw-text-primary">
+                      {detail.title}
+                    </h2>
+                    <KiwordButton
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 shrink-0"
+                      onClick={() => setTitleDraft(detail.title)}
+                      aria-label={t("listen.history.renameTitle")}
+                      title={t("listen.history.renameTitle")}
+                    >
+                      <Pencil className="h-4 w-4" aria-hidden="true" />
+                    </KiwordButton>
+                  </div>
+                ) : (
+                  <div className="flex min-w-0 items-center gap-1">
+                    <input
+                      autoFocus
+                      value={titleDraft}
+                      onChange={(e) => setTitleDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void saveTitle();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setTitleDraft(null);
+                        }
+                      }}
+                      placeholder={t("listen.history.renamePlaceholder")}
+                      aria-label={t("listen.history.renameTitle")}
+                      className="h-8 min-w-0 flex-1 rounded-kw-md border border-kw-border bg-kw-bg-page px-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
+                    />
+                    <KiwordButton
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 shrink-0"
+                      onClick={() => void saveTitle()}
+                      aria-label={t("listen.history.renameSave")}
+                      title={t("listen.history.renameSave")}
+                    >
+                      <Check className="h-4 w-4" aria-hidden="true" />
+                    </KiwordButton>
+                    <KiwordButton
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 shrink-0"
+                      onClick={() => setTitleDraft(null)}
+                      aria-label={t("listen.history.cancel")}
+                      title={t("listen.history.cancel")}
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </KiwordButton>
+                  </div>
+                )}
+                <p className="truncate text-xs text-kw-text-secondary">
+                  {t(modeLabelKey(detail.mode))}
+                  {" · "}
+                  {formatDateTime(detail.started_at)}
+                  {" · "}
+                  {formatDuration(detail.started_at, detail.ended_at)}
+                </p>
+              </div>
+              <div className="ml-auto flex items-center gap-2">
+                {onOpenSkills && (
+                  <SkillPicker recording={detail} onOpenSkills={onOpenSkills} />
+                )}
+                <ExportMenu
+                  busy={exportingId === detail.id}
+                  onExportMarkdown={() =>
+                    void exportSection(
+                      detail.id,
+                      detail.title,
+                      sectionForTab(detailTab),
+                      "markdown",
+                    )
+                  }
+                  onExportHtml={() =>
+                    void exportSection(
+                      detail.id,
+                      detail.title,
+                      sectionForTab(detailTab),
+                      "html",
+                    )
+                  }
+                  onCopyEmail={() =>
+                    void copySectionEmail(detail.id, sectionForTab(detailTab))
+                  }
                 />
               </div>
-              {selectedDayLabel !== null && (
-                <KiwordButton
-                  variant="ghost"
-                  onClick={() => setSelectedDay(null)}
-                  aria-label={t("listen.history.calendar.clear")}
-                  className="shrink-0 gap-1.5 text-xs text-kw-primary-600"
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                  {selectedDayLabel}
-                </KiwordButton>
-              )}
-              <HistoryCalendar
-                markedDays={markedDays}
-                selectedDay={selectedDay}
-                onSelectDay={setSelectedDay}
-              />
-              {onNewDictation && (
-                <KiwordButton
-                  onClick={onNewDictation}
-                  className="shrink-0 gap-2"
-                >
-                  <Plus className="h-4 w-4" aria-hidden="true" />
-                  {t("listen.history.newDictation")}
-                </KiwordButton>
-              )}
-            </div>
-          </>
-        )}
-      </header>
+            </>
+          ) : (
+            <>
+              <h2 className="font-kw-display text-lg font-semibold text-kw-text-primary">
+                {scopeTitle}
+              </h2>
+              <div className="ml-auto flex items-center gap-2">
+                <div className="relative w-72 max-w-full min-w-0">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-kw-text-secondary"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder={t("listen.history.searchPlaceholder")}
+                    aria-label={t("listen.history.searchAriaLabel")}
+                    className="h-9 w-full rounded-kw-md border border-kw-border bg-kw-bg-page pl-9 pr-3 text-sm text-kw-text-primary placeholder:text-kw-text-secondary focus:outline-none focus:ring-2 focus:ring-kw-primary-500"
+                  />
+                </div>
+                {selectedDayLabel !== null && (
+                  <KiwordButton
+                    variant="ghost"
+                    onClick={() => setSelectedDay(null)}
+                    aria-label={t("listen.history.calendar.clear")}
+                    className="shrink-0 gap-1.5 text-xs text-kw-primary-600"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    {selectedDayLabel}
+                  </KiwordButton>
+                )}
+                <HistoryCalendar
+                  markedDays={markedDays}
+                  selectedDay={selectedDay}
+                  onSelectDay={setSelectedDay}
+                />
+                {onNewDictation && (
+                  <KiwordButton
+                    onClick={onNewDictation}
+                    className="shrink-0 gap-2"
+                  >
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    {t("listen.history.newDictation")}
+                  </KiwordButton>
+                )}
+              </div>
+            </>
+          )}
+        </header>
+        {sideHeader}
+      </div>
 
-      {/* The detail view manages its own scroll (the transcript's line list is
-          the only scroll area), so this wrapper only scrolls the list view.
-          The floating Home command bar overlays this area; the content keeps
-          the full height and the bar can be collapsed to read behind it. */}
-      <div
-        className={cn(
-          "flex-1 min-h-0 p-6",
-          detail ? "flex flex-col overflow-hidden" : "overflow-y-auto",
-        )}
-      >
-        {error && (
-          <p
-            role="alert"
-            className="mx-auto mb-4 max-w-3xl rounded-kw-md bg-kw-error/10 p-3 text-sm text-kw-error"
-          >
-            {t("listen.history.loadError")} ({error})
-          </p>
-        )}
-        {notice && (
-          <p
-            role="status"
-            className="mx-auto mb-4 max-w-3xl rounded-kw-md bg-kw-primary-50 p-3 text-sm text-kw-text-primary"
-          >
-            {notice}
-          </p>
-        )}
-        {detail ? (
-          <div className="mx-auto flex w-full max-w-3xl flex-1 min-h-0 flex-col">
-            <RecordDetailView
-              key={detail.id}
-              detail={detail}
-              onChanged={() => void openDetail(detail.id)}
-              activeTab={detailTab}
-              onTabChange={setDetailTab}
+      <div className="flex min-h-0 flex-1">
+        {/* The detail view manages its own scroll (the transcript's line list
+            is the only scroll area), so this wrapper only scrolls the list
+            view. */}
+        <div
+          className={cn(
+            "min-w-0 flex-1 p-6",
+            detail ? "flex flex-col overflow-hidden" : "overflow-y-auto",
+            sideMaximized && "hidden",
+          )}
+        >
+          {error && (
+            <p
+              role="alert"
+              className="mx-auto mb-4 max-w-3xl rounded-kw-md bg-kw-error/10 p-3 text-sm text-kw-error"
+            >
+              {t("listen.history.loadError")} ({error})
+            </p>
+          )}
+          {notice && (
+            <p
+              role="status"
+              className="mx-auto mb-4 max-w-3xl rounded-kw-md bg-kw-primary-50 p-3 text-sm text-kw-text-primary"
+            >
+              {notice}
+            </p>
+          )}
+          {detail ? (
+            <div className="mx-auto flex w-full max-w-3xl flex-1 min-h-0 flex-col">
+              <RecordDetailView
+                key={detail.id}
+                detail={detail}
+                onChanged={() => void openDetail(detail.id)}
+                activeTab={detailTab}
+                onTabChange={setDetailTab}
+              />
+            </div>
+          ) : (
+            <MeetingList
+              liveMeetings={liveMeetings}
+              meetings={visibleMeetings}
+              spaces={spaces}
+              hasQuery={query.trim().length > 0}
+              hasSelectedDay={selectedDay !== null}
+              exportingId={exportingId}
+              onSelectDay={setSelectedDay}
+              onOpen={(id) => void openDetail(id)}
+              onOpenLive={() => onOpenLiveDictation?.()}
+              onNewDictation={onNewDictation}
+              onExport={(m, format) =>
+                void exportMeeting(m.id, m.title, format)
+              }
+              onCopyEmail={(m) => void copyMeetingEmail(m.id)}
+              onMove={(m, spaceId) => void moveMeeting(m, spaceId)}
+              onDelete={setDeleteTarget}
             />
-          </div>
-        ) : (
-          <MeetingList
-            liveMeetings={liveMeetings}
-            meetings={visibleMeetings}
-            spaces={spaces}
-            hasQuery={query.trim().length > 0}
-            hasSelectedDay={selectedDay !== null}
-            exportingId={exportingId}
-            onSelectDay={setSelectedDay}
-            onOpen={(id) => void openDetail(id)}
-            onOpenLive={() => onOpenLiveDictation?.()}
-            onNewDictation={onNewDictation}
-            onExport={(m, format) => void exportMeeting(m.id, m.title, format)}
-            onCopyEmail={(m) => void copyMeetingEmail(m.id)}
-            onMove={(m, spaceId) => void moveMeeting(m, spaceId)}
-            onDelete={setDeleteTarget}
-          />
-        )}
+          )}
+        </div>
+        {sideContent}
       </div>
 
       <Modal

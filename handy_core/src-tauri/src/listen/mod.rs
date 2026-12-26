@@ -4,6 +4,7 @@
 // capture and transcription bridging live in `adapters`. Per the project
 // rules, Listen never adds business code to upstream `handy_core` sources.
 
+pub mod agent;
 pub mod agent_bar;
 pub mod attachments;
 pub(crate) mod audio_recorder;
@@ -68,6 +69,24 @@ pub fn init(app_handle: &AppHandle) {
             Err(e) => log::warn!("listen retention sweep failed: {e:#}"),
         }
     }
+
+    // Agent chat runtime (add-listen-agent-chat, design D1/D8): one manager
+    // owns every protocol child; turns keep running while the user is on
+    // another page or conversation.
+    let emit_app = app_handle.clone();
+    let emit: agent::manager::EventEmitter =
+        Arc::new(move |event: agent::event::ListenAgentChatEvent| {
+            use tauri_specta::Event;
+            let _ = event.emit(&emit_app);
+        });
+    let agent_chat = Arc::new(agent::manager::AgentChatManager::new(
+        Arc::clone(&storage),
+        Arc::new(agent::adapters::TransportAdapterFactory),
+        emit,
+        agent::manager::AgentChatConfig::default(),
+    ));
+    agent_chat.start_idle_eviction();
+    app_handle.manage(Arc::clone(&agent_chat));
 
     #[cfg(windows)]
     {
