@@ -74,20 +74,25 @@ CREATE TABLE IF NOT EXISTS people (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_people_self ON people(is_self) WHERE is_self = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_people_system ON people(is_system) WHERE is_system = 1;
 
--- voice_profiles: one voiceprint per person and embedding model, learned from
--- the clusters they were named on. Keyed by person and model (not by capture
--- side) so a mic-side enrollment matches a loopback cluster; `centroid` is the
--- unit-normalized f32 little-endian vector, `sample_count` weights the running
--- mean and caps at 50. Shared accounts (`kind = 'shared'`) have no single voice
--- and are never enrolled. On-device only, never audio.
-CREATE TABLE IF NOT EXISTS voice_profiles (
+-- voice_profile_prototypes: a small gallery of voiceprints per person and
+-- embedding model, so one person's voice stays matchable across devices and
+-- occasions whose voiceprints differ. Each row is a unit-normalized f32
+-- little-endian centroid of acoustically similar clusters; `weight` is the
+-- accumulated confirmed quality weight (capped at 50) and 0 marks an
+-- unconfirmed guess seed. A person holds at most 4 prototypes: a new condition
+-- starts its own instead of blurring the others. Shared accounts
+-- (`kind = 'shared'`) have no single voice and are never enrolled. On-device
+-- only, never audio.
+CREATE TABLE IF NOT EXISTS voice_profile_prototypes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
     model_id TEXT NOT NULL,
     centroid BLOB NOT NULL,
-    sample_count INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (person_id, model_id)
+    weight INTEGER NOT NULL CHECK (weight >= 0),
+    updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_voice_profile_prototypes_person
+    ON voice_profile_prototypes(person_id, model_id);
 
 CREATE TABLE IF NOT EXISTS segments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2059,7 +2064,7 @@ mod tests {
             "meeting_participants",
             "segments",
             "segments_fts",
-            "voice_profiles",
+            "voice_profile_prototypes",
             "meeting_speaker_centroids",
             "listen_audio",
             "segment_highlights",
