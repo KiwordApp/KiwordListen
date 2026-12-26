@@ -7,7 +7,13 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { Space } from "@/bindings";
-import { AgentCommandBar } from "@listen/features/home/AgentCommandBar";
+import { cn } from "@listen/ui/utils/cn";
+import {
+  AgentDrawerBody,
+  AgentDrawerHeader,
+  AgentDrawerResizeHandle,
+  useAgentDrawerLayout,
+} from "@listen/features/home/AgentCommandBar";
 import { HistoryModule } from "@listen/features/history/HistoryModule";
 import type { SpaceFilter } from "@listen/features/history/HistoryModule";
 import { MeetingModule } from "@listen/features/meeting/MeetingModule";
@@ -50,9 +56,10 @@ export function HomeModule({
   // The finished session to reveal in the list after a session completes, so
   // its transcript opens instead of dropping the user back on the list.
   const [revealMeetingId, setRevealMeetingId] = useState<number | null>(null);
-  // Whether the floating command bar is collapsed to a pill. Kept here so the
-  // bar's toggle lives with the bar it controls.
-  const [barCollapsed, setBarCollapsed] = useState(false);
+  // The agent drawer shares Home's title bar and sits beside its content; its
+  // resize/collapse/maximize state is remembered across launches.
+  const drawer = useAgentDrawerLayout();
+  const drawerCollapsed = drawer.mode === "collapsed";
 
   useEffect(() => {
     if (pendingImportPath !== null) setView("dictation");
@@ -80,45 +87,70 @@ export function HomeModule({
   }
 
   return (
-    <div className="relative h-full min-h-0">
-      <div className="h-full min-h-0">
-        <HistoryModule
-          openMeetingId={revealMeetingId ?? openMeetingId}
-          onMeetingOpened={() => {
-            setRevealMeetingId(null);
-            onMeetingOpened?.();
-          }}
-          onOpenSkills={onOpenSkills}
-          onImmersiveChange={onImmersiveChange}
-          onNewDictation={() => {
-            setRevealMeetingId(null);
-            setView("dictation");
-          }}
-          onOpenLiveDictation={() => setView("dictation")}
-          spaceFilter={spaceFilter}
-          spaces={spaces}
-        />
-      </div>
-      {/* The agent command bar floats over the content instead of docking
-          below it, so the list and an open meeting detail both keep the full
-          height. It serves both alike, and collapses to a corner pill to free
-          the space entirely. The dictation view returns above this point and
-          has no bar. */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex px-6 pb-6">
-        {/* Only the bar itself is interactive, so a click beside it (or below)
-            still reaches the content underneath. */}
-        <div
-          className={
-            "pointer-events-auto " + (barCollapsed ? "ml-auto" : "w-full")
-          }
-        >
-          <AgentCommandBar
-            collapsed={barCollapsed}
-            onToggleCollapsed={() => setBarCollapsed((value) => !value)}
-            onOpenSkills={onOpenSkills}
-          />
-        </div>
-      </div>
+    <div ref={drawer.containerRef} className="h-full min-h-0">
+      {/* The agent chat drawer docks to the right of the Home list and an open
+          meeting's transcript detail. Its header shares the page title bar
+          with History, so the conversation gets the full height below it; the
+          divider resizes it (drag to the far edge maximizes, double-click
+          collapses). The dictation view returns above this point and has no
+          drawer. */}
+      <HistoryModule
+        openMeetingId={revealMeetingId ?? openMeetingId}
+        onMeetingOpened={() => {
+          setRevealMeetingId(null);
+          onMeetingOpened?.();
+        }}
+        onOpenSkills={onOpenSkills}
+        onImmersiveChange={onImmersiveChange}
+        onNewDictation={() => {
+          setRevealMeetingId(null);
+          setView("dictation");
+        }}
+        onOpenLiveDictation={() => setView("dictation")}
+        spaceFilter={spaceFilter}
+        spaces={spaces}
+        sideMaximized={drawer.mode === "maximized"}
+        sideHeader={
+          drawerCollapsed ? (
+            <div className="flex shrink-0 items-center border-s border-kw-border px-1.5">
+              <AgentDrawerHeader mode="collapsed" layout={drawer} />
+            </div>
+          ) : (
+            <div
+              className={cn(
+                "relative flex shrink-0 items-center border-s border-kw-border transition-[width] duration-200 ease-out",
+                drawer.dragging && "transition-none",
+              )}
+              style={{ width: drawer.width }}
+            >
+              <AgentDrawerHeader mode={drawer.mode} layout={drawer} />
+              <AgentDrawerResizeHandle layout={drawer} />
+            </div>
+          )
+        }
+        sideContent={
+          <div
+            className={cn(
+              "relative flex min-h-0 shrink-0 transition-[width] duration-200 ease-out",
+              drawer.dragging && "transition-none",
+            )}
+            style={{ width: drawer.width }}
+          >
+            <div
+              className={cn(
+                "flex h-full min-h-0 w-full flex-col overflow-hidden border-s border-kw-border bg-kw-bg-card",
+                drawerCollapsed && "border-s-0",
+              )}
+            >
+              <AgentDrawerBody
+                onOpenSkills={onOpenSkills}
+                active={!drawerCollapsed}
+              />
+            </div>
+            {!drawerCollapsed && <AgentDrawerResizeHandle layout={drawer} />}
+          </div>
+        }
+      />
     </div>
   );
 }

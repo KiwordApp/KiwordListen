@@ -910,6 +910,21 @@ pub fn run(cli_args: CliArgs) {
             listen::agent_bar::send_codex_command,
             listen::claude_bar::list_claude_sessions,
             listen::claude_bar::send_claude_command,
+            listen::agent::commands::listen_agent_list_catalog,
+            listen::agent::commands::listen_agent_refresh_catalog,
+            listen::agent::commands::listen_agent_list_models,
+            listen::agent::commands::listen_agent_save_attachments,
+            listen::agent::commands::listen_agent_remove_attachment,
+            listen::agent::commands::listen_agent_list_sessions,
+            listen::agent::commands::listen_agent_create_session,
+            listen::agent::commands::listen_agent_rename_session,
+            listen::agent::commands::listen_agent_set_session_pinned,
+            listen::agent::commands::listen_agent_set_session_unread,
+            listen::agent::commands::listen_agent_delete_session,
+            listen::agent::commands::listen_agent_session_messages,
+            listen::agent::commands::listen_agent_send_message,
+            listen::agent::commands::listen_agent_stop_turn,
+            listen::agent::commands::listen_agent_answer_permission,
             listen::commands::list_listen_capture_processes,
             listen::commands::start_listen_session,
             listen::commands::start_listen_import_session,
@@ -940,6 +955,7 @@ pub fn run(cli_args: CliArgs) {
             listen::commands::ListenSpeakersChangedEvent,
             listen::session::ListenSpeakerAttributionEvent,
             listen::session::ListenMicGateEvent,
+            listen::agent::event::ListenAgentChatEvent,
             listen::loopback_silence::ListenLoopbackSilentEvent,
             crate::adapters::meeting_detection::win_monitor::MeetingDetectedEvent,
             crate::adapters::meeting_detection::win_monitor::MeetingEndedEvent,
@@ -1346,6 +1362,15 @@ pub fn run(cli_args: CliArgs) {
         tauri::RunEvent::ExitRequested { code, api, .. } => {
             if code.is_none() || listen::session::hold_exit_for_finalize(app, *code) {
                 api.prevent_exit();
+            }
+        }
+        // Terminate every agent chat protocol child so no CLI process outlives
+        // the app (design D8). `kill_on_drop` remains the backstop.
+        tauri::RunEvent::Exit => {
+            if let Some(manager) =
+                app.try_state::<std::sync::Arc<listen::agent::manager::AgentChatManager>>()
+            {
+                tauri::async_runtime::block_on(manager.shutdown_all());
             }
         }
         // No transcription teardown on exit: transcribe.cpp runs only in the

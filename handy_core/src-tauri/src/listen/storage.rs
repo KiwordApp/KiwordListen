@@ -296,6 +296,50 @@ CREATE TABLE IF NOT EXISTS segment_highlights (
     segment_id INTEGER PRIMARY KEY REFERENCES segments(id) ON DELETE CASCADE,
     created_at INTEGER NOT NULL
 );
+
+-- agent_sessions: one conversation of the Agent Chat module (add-listen-agent-chat D5).
+-- `cwd` is the folder every turn of the conversation runs in; `last_agent`
+-- is the agent that ran or was picked last; `unread` marks a finished turn
+-- the user has not looked at yet.
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_agent TEXT NOT NULL,
+    unread INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1))
+);
+
+-- agent_session_agents: latest native session handle per conversation and
+-- agent, so switching back can resume the agent's own session (D6).
+CREATE TABLE IF NOT EXISTS agent_session_agents (
+    session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    agent TEXT NOT NULL,
+    transport TEXT NOT NULL,
+    native_id TEXT,
+    resume_cursor TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, agent)
+);
+
+-- agent_messages: ordered messages of a conversation. `blocks_json` holds the
+-- typed block array (text, tool call, permission, error, notice, switch);
+-- `seq` orders messages within a conversation.
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    turn_id TEXT,
+    agent TEXT NOT NULL,
+    role TEXT NOT NULL,
+    blocks_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_session_seq
+    ON agent_messages(session_id, seq);
 "#;
 
 /// One segment to persist with a finished session; speaker attribution is
@@ -1630,7 +1674,7 @@ impl StorageManager {
         })
     }
 
-    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -2024,6 +2068,9 @@ mod tests {
             "meeting_speaker_centroids",
             "listen_audio",
             "segment_highlights",
+            "agent_sessions",
+            "agent_session_agents",
+            "agent_messages",
         ] {
             let n: i64 = conn
                 .query_row(

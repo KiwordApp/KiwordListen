@@ -38,7 +38,8 @@ const WAIT_POLL: Duration = Duration::from_millis(25);
 /// Budget for the message in UTF-16 code units. Windows caps a whole process
 /// command line at 32767, so this leaves headroom for the executable path and
 /// the fixed flags. Oversized input is rejected, never truncated (design D5).
-const MAX_MESSAGE_UNITS: usize = 30_000;
+/// Shared with the agent chat command boundary.
+pub(crate) const MAX_MESSAGE_UNITS: usize = 30_000;
 
 /// One candidate target: the identity the send path binds to, plus what the
 /// user needs to recognize it in the selector.

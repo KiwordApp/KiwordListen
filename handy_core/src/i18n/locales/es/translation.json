@@ -1022,7 +1022,11 @@
         "settings": "Ajustes"
       },
       "comingSoon": "Este módulo está en construcción.",
-      "navAriaLabel": "Navegación"
+      "navAriaLabel": "Navegación",
+      "collapseSidebar": "Collapse sidebar",
+      "expandSidebar": "Expand sidebar",
+      "resizeSidebar": "Resize sidebar",
+      "resizeSidebarHint": "Drag to resize · Double-click to collapse"
     },
     "history": {
       "searchPlaceholder": "Buscar sesiones…",
@@ -1134,6 +1138,156 @@
             "details": "La voz a texto local de Listen está construida sobre transcribe.cpp y ggml. Gracias al increíble trabajo de Georgi Gerganov y sus colaboradores."
           }
         }
+      }
+    },
+    "agentChat": {
+      "nav": "Agent Chat",
+      "title": "Agent Chat",
+      "floating": {
+        "label": "Agent Chat",
+        "expand": "Open chat",
+        "collapse": "Collapse chat",
+        "maximize": "Maximize chat",
+        "restore": "Restore chat size",
+        "resize": "Resize chat drawer",
+        "resizeHint": "Drag to resize · Double-click to collapse"
+      },
+      "newChat": "New chat",
+      "untitled": "New conversation",
+      "folderPickerFailed": "Couldn't open the folder picker. Try again.",
+      "loading": "Loading…",
+      "loadingCatalog": "Checking installed agents…",
+      "catalogError": "Couldn't check installed agents. Try again.",
+      "retry": "Retry",
+      "refreshAgents": "Refresh",
+      "noAgents": {
+        "title": "No agent installed yet",
+        "body": "Agent Chat needs a coding agent installed on this computer. Install one below, then refresh.",
+        "install": "Install",
+        "login": "Sign in",
+        "copy": "Copy command",
+        "copied": "Copied"
+      },
+      "reason": {
+        "notInstalled": "Not installed",
+        "versionTooOld": "Needs {{minimum}} or newer (found {{installed}})",
+        "versionUnreadable": "Version could not be read"
+      },
+      "empty": {
+        "title": "Select a conversation or start a new one",
+        "body": "Choose a folder to start chatting with an agent. Each conversation keeps its own working folder."
+      },
+      "sessions": {
+        "ariaLabel": "Conversations",
+        "actions": "Actions for {{title}}",
+        "pin": "Pin",
+        "unpin": "Unpin",
+        "rename": "Rename",
+        "delete": "Delete",
+        "running": "Running",
+        "unread": "Unread",
+        "deleteTitle": "Delete conversation?",
+        "deleteBody": "This permanently deletes “{{title}}” and its messages. A running turn for it will be stopped.",
+        "deleteConfirm": "Delete",
+        "renameTitle": "Rename conversation",
+        "renamePlaceholder": "Conversation title",
+        "cancel": "Cancel",
+        "save": "Save",
+        "loadError": "Couldn't load conversations.",
+        "titleRequired": "Enter a title.",
+        "actionFailed": "Couldn't update the conversation. Try again."
+      },
+      "header": {
+        "loadingMessages": "Loading messages…",
+        "openError": "Couldn't load this conversation."
+      },
+      "composer": {
+        "placeholder": "Message the agent…",
+        "inputLabel": "Message",
+        "send": "Send",
+        "stop": "Stop",
+        "sendFailed": "Couldn't send the message. Your draft was kept — try again.",
+        "stopFailed": "Couldn't stop the turn. Try again.",
+        "answerFailed": "Couldn't send your answer. Try again.",
+        "hint": "Enter to send · Shift+Enter for a new line",
+        "switchPending": "Switches to {{agent}} after this turn ends.",
+        "switchIdle": "{{agent}} will answer the next message.",
+        "attachFailed": "Could not attach these files."
+      },
+      "permission": {
+        "label": "Permissions",
+        "ask": "Ask for approval",
+        "askDesc": "Asks before edits and commands your settings don't allow",
+        "acceptEdits": "Accept edits",
+        "acceptEditsDesc": "Approves file edits and file commands; asks for the rest",
+        "auto": "Approve for me",
+        "autoDesc": "Reviews approval requests for you",
+        "fullAccess": "Full access",
+        "fullAccessDesc": "Never asks before edits or commands"
+      },
+      "skills": {
+        "label": "Skills",
+        "noSkills": "No installed skills for {{agent}}. Install one in Skills.",
+        "noMatch": "No matching skill",
+        "openSkills": "Open Skills"
+      },
+      "attachments": {
+        "add": "Attach files",
+        "remove": "Remove {{name}}",
+        "dropTitle": "Drop to attach files",
+        "dropDescription": "Meeting materials are copied locally and shared with the agent as file paths."
+      },
+      "switcher": {
+        "label": "Agent",
+        "install": "Install: {{command}}",
+        "login": "Sign in: {{command}}",
+        "modelsLoading": "Loading models…",
+        "modelsError": "Couldn't load models",
+        "noModels": "Uses the agent's default model",
+        "useAgent": "Use {{agent}}"
+      },
+      "transcript": {
+        "empty": "Send a message to get started.",
+        "streaming": "Replying…",
+        "stopped": "Stopped",
+        "toolRunning": "Running",
+        "toolDone": "Done",
+        "toolFailed": "Failed",
+        "toolInput": "Input",
+        "toolOutput": "Output",
+        "permissionPending": "Waiting for your answer",
+        "permissionAnswered": "Answer",
+        "permissionUnresolved": "Not answered",
+        "permissionWaiting": "Answering…",
+        "switchBoundary": "Switched from {{from}} to {{to}}",
+        "switchTo": "Switched to {{to}}",
+        "switchResumed": "continued the earlier session",
+        "switchFresh": "started a fresh session"
+      },
+      "permissionOptions": {
+        "allowOnce": "Allow once",
+        "allowSession": "Allow for session",
+        "deny": "Deny",
+        "denyAlways": "Always deny",
+        "cancel": "Cancel"
+      },
+      "notice": {
+        "conservativePermissions": "This agent runs with conservative permissions; steps that need approval are skipped."
+      },
+      "errors": {
+        "agentUnavailable": "The agent isn't installed or couldn't be found. Install it or check your PATH, then try again.",
+        "spawnFailed": "The agent process couldn't start. Check the installation, then try again.",
+        "protocolError": "The agent sent an unexpected response. Try sending the message again.",
+        "processExited": "The agent stopped before finishing. Try sending the message again.",
+        "turnFailed": "The agent couldn't finish this turn. Try again.",
+        "authFailed": "The agent rejected the sign-in. Sign in with the agent's CLI, then try again.",
+        "rateLimited": "The agent is rate limited. Wait a moment, then try again.",
+        "generic": "The agent couldn't finish this turn. Try again."
+      },
+      "cta": {
+        "title": "{{agent}} isn't ready yet",
+        "body": "Install and sign in to use this agent in the chat.",
+        "close": "Close"
       }
     }
   }

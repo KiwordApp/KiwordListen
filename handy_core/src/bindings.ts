@@ -1813,6 +1813,179 @@ async listClaudeSessions() : Promise<ClaudeSessionList> {
 async sendClaudeCommand(sessionId: string, message: string) : Promise<SendClaudeOutcome> {
     return await TAURI_INVOKE("send_claude_command", { sessionId, message });
 },
+/**
+ * Returns the supported agent catalog with cached availability.
+ */
+async listenAgentListCatalog() : Promise<Result<AgentCatalogItem[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_list_catalog") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Re-runs CLI detection and returns the refreshed catalog.
+ */
+async listenAgentRefreshCatalog() : Promise<Result<AgentCatalogItem[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_refresh_catalog") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Lists the selectable models for one installed agent (empty when the agent
+ * only offers its own default).
+ */
+async listenAgentListModels(agent: string) : Promise<Result<AgentModelOption[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_list_models", { agent }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Copies dropped or picked files into the conversation's local attachment
+ * directory and returns their stored names for the next message.
+ */
+async listenAgentSaveAttachments(sessionId: string, paths: string[]) : Promise<Result<AgentAttachment[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_save_attachments", { sessionId, paths }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Drops one staged attachment that was never sent.
+ */
+async listenAgentRemoveAttachment(sessionId: string, fileName: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_remove_attachment", { sessionId, fileName }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * All conversations, pinned first, then most recently updated.
+ */
+async listenAgentListSessions() : Promise<Result<AgentSession[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_list_sessions") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Creates a conversation bound to an existing working directory. The title
+ * starts empty and is derived from the first user message (design D5).
+ */
+async listenAgentCreateSession(cwd: string, agent: string) : Promise<Result<AgentSession, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_create_session", { cwd, agent }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Renames a conversation; the title is trimmed and bounded.
+ */
+async listenAgentRenameSession(sessionId: string, title: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_rename_session", { sessionId, title }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Pins or unpins a conversation in the session list.
+ */
+async listenAgentSetSessionPinned(sessionId: string, pinned: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_set_session_pinned", { sessionId, pinned }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sets or clears the unread marker of a conversation.
+ */
+async listenAgentSetSessionUnread(sessionId: string, unread: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_set_session_unread", { sessionId, unread }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Deletes a conversation: denies pending permissions, stops its running turn,
+ * then removes its rows, native handles, and local attachment directory.
+ */
+async listenAgentDeleteSession(sessionId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_delete_session", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Messages of a conversation in order. Opening a conversation clears its
+ * unread marker (task 9.1).
+ */
+async listenAgentSessionMessages(sessionId: string) : Promise<Result<StoredAgentMessage[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_session_messages", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Sends one user message; `agent` switches the conversation to that agent
+ * for this turn when provided (design D6), `model` overrides the model,
+ * `permission_mode` selects the turn's permission policy, and `attachments`
+ * names files already saved by [`listen_agent_save_attachments`].
+ */
+async listenAgentSendMessage(sessionId: string, prompt: string, agent: string | null, model: string | null, permissionMode: AgentPermissionMode | null, attachments: string[]) : Promise<Result<SendOutcome, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_send_message", { sessionId, prompt, agent, model, permissionMode, attachments }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Stops the running turn; stopping an idle conversation is a no-op.
+ */
+async listenAgentStopTurn(sessionId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_stop_turn", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Answers a pending permission request of the running turn.
+ */
+async listenAgentAnswerPermission(sessionId: string, permissionId: string, optionId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("listen_agent_answer_permission", { sessionId, permissionId, optionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async listListenCaptureProcesses(kind: CaptureProcessKind) : Promise<Result<CaptureProcess[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_listen_capture_processes", { kind }) };
@@ -1959,6 +2132,7 @@ async changeAutoDetectMeetingsSetting(enabled: boolean) : Promise<Result<null, s
 
 export const events = __makeEvents__<{
 historyUpdatePayload: HistoryUpdatePayload,
+listenAgentChatEvent: ListenAgentChatEvent,
 listenLoopbackSilentEvent: ListenLoopbackSilentEvent,
 listenMicGateEvent: ListenMicGateEvent,
 listenSessionStateEvent: ListenSessionStateEvent,
@@ -1979,6 +2153,7 @@ transcriptionCompleteEvent: TranscriptionCompleteEvent,
 transcriptionJob: TranscriptionJob
 }>({
 historyUpdatePayload: "history-update-payload",
+listenAgentChatEvent: "listen-agent-chat-event",
 listenLoopbackSilentEvent: "listen-loopback-silent-event",
 listenMicGateEvent: "listen-mic-gate-event",
 listenSessionStateEvent: "listen-session-state-event",
@@ -2017,6 +2192,219 @@ export type ActionItem = { id: number; task: string; assignee: string | null; st
  * Completion state of one action item (the `tasks.status` column).
  */
 export type ActionItemStatus = "open" | "done"
+/**
+ * One copied attachment as returned to the UI.
+ */
+export type AgentAttachment = { 
+/**
+ * Stored file name inside the session's attachment directory.
+ */
+fileName: string; 
+/**
+ * Original display name shown to the user.
+ */
+name: string; 
+/**
+ * File size in bytes.
+ */
+size: number }
+/**
+ * Availability snapshot for one catalog entry.
+ */
+export type AgentAvailability = { available: boolean; 
+/**
+ * Version reported by the CLI when a version gate ran.
+ */
+installedVersion: string | null; 
+/**
+ * First-release floor the installed version failed, when too old.
+ */
+minimumVersion: string | null; 
+/**
+ * Why the agent is unavailable; `None` when available.
+ */
+reason: UnavailableReason | null }
+/**
+ * One catalog entry as shown in the picker and consumed by the adapters.
+ */
+export type AgentCatalogEntry = { 
+/**
+ * Stable agent id stored with sessions and messages.
+ */
+id: string; 
+/**
+ * Human-readable agent name.
+ */
+displayName: string; 
+/**
+ * Icon key the UI maps to a local asset.
+ */
+iconKey: string; 
+/**
+ * Protocol transport used to drive the agent.
+ */
+transport: AgentTransport; 
+/**
+ * Process launch spec.
+ */
+launch: AgentLaunchSpec; 
+/**
+ * Ascending release floors; empty means no version gate.
+ */
+minimumVersions: string[]; 
+/**
+ * Command line that installs the CLI.
+ */
+installGuidance: string; 
+/**
+ * Command line that signs the CLI in.
+ */
+loginGuidance: string; 
+/**
+ * Permission modes the agent supports, in menu order; always includes Ask.
+ */
+permissionModes: AgentPermissionMode[] }
+/**
+ * Catalog entry paired with its availability, returned to the picker.
+ */
+export type AgentCatalogItem = { entry: AgentCatalogEntry; availability: AgentAvailability }
+/**
+ * One environment variable a protocol process must be started with.
+ */
+export type AgentEnvVar = { key: string; value: string }
+/**
+ * Normalized event emitted by an adapter for one turn (design D2).
+ */
+export type AgentEvent = 
+/**
+ * The adapter learned the native session id used for later resumes.
+ */
+{ type: "sessionNativeId"; nativeId: string } | 
+/**
+ * A turn started; carries the streaming assistant row created for it so
+ * a reloaded webview can still attach deltas to the right row.
+ */
+{ type: "turnStarted"; messageId: number; messageSeq: number } | 
+/**
+ * Incremental assistant text.
+ */
+{ type: "textDelta"; text: string } | 
+/**
+ * The current assistant text block ended; later deltas start a new block.
+ */
+{ type: "messageCompleted" } | 
+/**
+ * A tool invocation started.
+ */
+{ type: "toolCallStarted"; id: string; name: string; input: string } | 
+/**
+ * A tool invocation finished.
+ */
+{ type: "toolCallCompleted"; id: string; output: string | null; isError: boolean } | 
+/**
+ * The agent asked the user to allow or deny an action.
+ */
+{ type: "permissionRequested"; id: string; title: string; detail: string; options: PermissionOption[] } | 
+/**
+ * A permission request was answered.
+ */
+{ type: "permissionResolved"; id: string; optionId: string } | 
+/**
+ * The turn completed normally, with usage when the protocol reported it.
+ */
+{ type: "turnCompleted"; usage: TurnUsage | null } | 
+/**
+ * The turn failed; `code` is a stable, actionable category.
+ */
+{ type: "turnFailed"; code: string } | 
+/**
+ * The turn was stopped by the user.
+ */
+{ type: "turnStopped" } | 
+/**
+ * The protocol child process exited.
+ */
+{ type: "processExited"; code: number | null } | 
+/**
+ * The transcript should show a code-rendered notice.
+ */
+{ type: "notice"; code: string }
+/**
+ * Launch specification for one agent protocol process.
+ */
+export type AgentLaunchSpec = { 
+/**
+ * Executable name resolved on PATH.
+ */
+command: string; 
+/**
+ * Base arguments passed at process start.
+ */
+args: string[]; 
+/**
+ * Extra environment variables for the child process.
+ */
+env: AgentEnvVar[] }
+/**
+ * One selectable model reported for an installed agent.
+ */
+export type AgentModelOption = { 
+/**
+ * Value passed to the agent's protocol to select this model.
+ */
+id: string; 
+/**
+ * Human-readable model name.
+ */
+label: string; 
+/**
+ * Optional one-line description from the agent's catalog.
+ */
+description: string | null; 
+/**
+ * Whether the agent uses this model by default.
+ */
+isDefault: boolean }
+/**
+ * Permission policy one turn runs under (modeled on Orca's chat modes).
+ */
+export type AgentPermissionMode = 
+/**
+ * Ask before edits and commands the agent's settings don't allow.
+ */
+"ask" | 
+/**
+ * Approve file edits and file commands; ask for the rest.
+ */
+"accept-edits" | 
+/**
+ * Let the agent review approval requests on the user's behalf.
+ */
+"auto" | 
+/**
+ * Never ask; full tool access.
+ */
+"full-access"
+/**
+ * One conversation row as shown in the session list.
+ */
+export type AgentSession = { id: string; title: string; cwd: string; pinned: boolean; createdAt: number; updatedAt: number; lastAgent: string; unread: boolean }
+/**
+ * Protocol transport an agent is driven through (design D3).
+ */
+export type AgentTransport = 
+/**
+ * Claude Code print mode with stream-json frames.
+ */
+"claude-sdk" | 
+/**
+ * Codex JSON-RPC over stdio (`codex app-server`).
+ */
+"codex-app-server" | 
+/**
+ * Agent Client Protocol, NDJSON JSON-RPC over stdio.
+ */
+"acp"
 /**
  * The container-level `serde(default)` (backed by the `Default` impl below)
  * guarantees every field — including ones added in the future — falls back to
@@ -2543,6 +2931,26 @@ export type LanguageStatus =
  */
 { kind: "auto_unavailable"; language: string; reason: AutoUnavailableReason }
 /**
+ * Event pushed to the webview for one normalized agent event (design D1).
+ */
+export type ListenAgentChatEvent = { 
+/**
+ * Conversation the event belongs to.
+ */
+sessionId: string; 
+/**
+ * Turn the event belongs to, when it is scoped to one.
+ */
+turnId: string | null; 
+/**
+ * Per-session monotonic event counter.
+ */
+seq: number; 
+/**
+ * Normalized payload.
+ */
+event: AgentEvent }
+/**
  * Broadcast when the meeting app is audibly playing but every capture path
  * failed: process loopback stayed digitally silent and the device-loopback
  * fallback could not be activated, so the other participants are not being
@@ -2726,6 +3134,46 @@ folder_id: number | null }
  * meetings that will also list the survivor and how many identifiers move.
  */
 export type MergePreview = { from_name: string; into_name: string; meetings: number; identifiers: number }
+/**
+ * Ordered typed block inside one persisted message row (design D5).
+ */
+export type MessageBlock = 
+/**
+ * Plain text: a user prompt or assistant prose.
+ */
+{ type: "text"; text: string } | 
+/**
+ * One tool invocation and, once known, its output.
+ */
+{ type: "toolCall"; id: string; name: string; input: string; output: string | null; isError: boolean; completed: boolean } | 
+/**
+ * A permission request raised by the agent plus the user's answer.
+ */
+{ type: "permission"; id: string; title: string; detail: string; options: PermissionOption[]; resolution: string | null } | 
+/**
+ * An actionable turn failure, rendered from a localized code.
+ */
+{ type: "error"; code: string } | 
+/**
+ * A code-rendered notice about the run (e.g. conservative mode).
+ */
+{ type: "notice"; code: string } | 
+/**
+ * A local file the user attached to a user message.
+ */
+{ type: "attachment"; name: string; path: string } | 
+/**
+ * Agent switch boundary placed before the next user prompt (design D6).
+ */
+{ type: "switch"; fromAgent: string | null; toAgent: string; resumed: boolean }
+/**
+ * Role of one persisted message row.
+ */
+export type MessageRole = "user" | "assistant"
+/**
+ * Lifecycle state of one persisted message row.
+ */
+export type MessageStatus = "streaming" | "complete" | "stopped" | "failed"
 export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }
 /**
@@ -2820,6 +3268,18 @@ export type OverlayStyle = "none" | "minimal" | "live"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
 export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
 export type PermissionAccess = "allowed" | "denied" | "unknown"
+/**
+ * One option a permission request offers the user.
+ */
+export type PermissionOption = { 
+/**
+ * Stable id the adapter maps back to its protocol decision.
+ */
+id: string; 
+/**
+ * Human-readable label for the option.
+ */
+label: string }
 /**
  * Someone who shares meetings with a person (D5), with how many meetings and
  * when they last met. Shared accounts and the local user are never listed.
@@ -2960,6 +3420,17 @@ export type SendCodexOutcome =
  * abnormal termination). A retry may duplicate the message.
  */
 { kind: "unknown" }
+/**
+ * Result of accepting one user message: the persisted rows the frontend
+ * reconciles its optimistic message against, plus the streaming assistant
+ * row created for the turn.
+ */
+export type SendOutcome = { turnId: string; agent: string; userMessage: StoredAgentMessage; assistantMessageId: number; assistantMessageSeq: number; 
+/**
+ * Switch boundary persisted before the user message when the target agent
+ * differed from the last one (design D6).
+ */
+switchMessage: StoredAgentMessage | null }
 export type SessionMode = "meeting" | "lecture" | "dictation" | 
 /**
  * Offline import of a local audio file: the decoded file is fed as a
@@ -3031,6 +3502,10 @@ speaker_id: number | null;
  * True when the name is a shared account (a room device or dial-in line).
  */
 shared: boolean }
+/**
+ * One persisted message with its ordered typed blocks.
+ */
+export type StoredAgentMessage = { id: number; sessionId: string; seq: number; turnId: string | null; agent: string; role: MessageRole; blocks: MessageBlock[]; status: MessageStatus; createdAt: number }
 /**
  * One stored segment as rendered in the detail view: display name resolved
  * through the speakers table. `speaker_label` only carries historical
@@ -3176,7 +3651,27 @@ export type TranscriptionOutcome =
  * Transcribing or pasting failed.
  */
 "failed"
+/**
+ * Token usage reported at turn end when the protocol exposes it.
+ */
+export type TurnUsage = { inputTokens: number | null; outputTokens: number | null }
 export type TypingTool = "auto" | "wtype" | "kwtype" | "dotool" | "ydotool" | "xdotool"
+/**
+ * Why an agent cannot be used on this machine.
+ */
+export type UnavailableReason = 
+/**
+ * The CLI was not found on PATH.
+ */
+"notInstalled" | 
+/**
+ * The CLI exists but reports a version below the catalog floor.
+ */
+"versionTooOld" | 
+/**
+ * The CLI exists but `--version` failed or reported no parseable version.
+ */
+"versionUnreadable"
 /**
  * A skill that could not be updated on every planned target.
  */
