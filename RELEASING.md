@@ -28,6 +28,7 @@ definition. Use the separate `ref` input to choose the code to ship.
 | `ref` | Empty (current `main`) | `main`, an existing `release/vX.Y` branch, or an existing `v*` tag. The workflow resolves it once and uses the same commit SHA for the new tag and build. |
 | `prerelease` | `false` | Set to `true` for a tester build. Every `-rc.N` version requires `true`. Both settings create a draft. |
 | `bundles` | `nsis` | Keep `nsis` for the standard Windows installer and for every `-rc.N` build, because the MSI bundler needs numeric pre-release identifiers. Select `nsis,msi` to build MSI as well for a stable version. |
+| `publish` | `false` | Set to `true` to publish the draft automatically once the signed build succeeds (as latest for a stable release, as a pre-release for an RC). Leave `false` to install and start the draft installer before publishing it. |
 
 With an empty version on `main` or a source tag, the workflow increments the
 patch of the highest stable version tag in the repository. It skips candidate
@@ -46,7 +47,7 @@ tag fails validation. Otherwise a source tag selects code for a **new** version.
    Keep `bundles=nsis` unless you also need an MSI build.
 3. Wait for the signed build to finish. Download the installer from the draft,
    install it and start the application once.
-4. Publish the draft from **Releases** and mark it latest for the newest line.
+4. Publish the draft from **Releases** and mark it latest for the newest line, or set `publish=true` on the dispatch to publish it automatically after the signed build finishes.
 
 ## B. Freeze a release candidate for device testing
 

@@ -31,6 +31,11 @@ jobs:
       - name: Type-check
         working-directory: handy_core
         run: bun run tsc --noEmit
+      - name: Unit tests
+        run: bun test src/listen
+      - name: Build frontend
+        working-directory: handy_core
+        run: bun run build
 
   rust:
     name: rust
