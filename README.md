@@ -2,11 +2,11 @@
 
 <div align="center">
 
-<img src="https://www.kiword.app/assets/logo.webp" alt="Kiword Listen — offline AI meeting transcription with speaker recognition" width="96" />
+<img src="https://www.kiword.app/assets/logo.webp" alt="Kiword Listen — on-device AI meeting transcription with speaker recognition" width="96" />
 
-**Offline AI meeting & lecture transcription with speaker recognition — 100% on-device, zero cloud.**
+**On-device AI meeting & lecture transcription with speaker recognition — private, no cloud storage.**
 
-[Website](https://www.kiword.app/) · [Download](https://www.kiword.app/download) · [Issue Tracker](https://github.com/KiwordApp/KiwordListen/issues) · [Upstream: Handy](https://github.com/cjpais/Handy)
+[Website](https://www.kiword.app/listen/) · [Download](https://github.com/KiwordApp/KiwordListen/releases/latest) · [Issue Tracker](https://github.com/KiwordApp/KiwordListen/issues) · [Upstream: Handy](https://github.com/cjpais/Handy)
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows11&logoColor=white)
 ![License](https://img.shields.io/badge/core%20license-MIT-green)
@@ -19,7 +19,7 @@
 
 > *"The on-device auditory intelligence for your AI agents. 100% private, zero-cloud."*
 
-Kiword Listen is built on top of [Handy](https://github.com/cjpais/Handy), the open-source offline speech-to-text project, and extends it with process-loopback capture, speaker recognition, AI-agent integration, and meeting/lecture workflows.
+Kiword Listen is built on top of [Handy](https://github.com/cjpais/Handy), the open-source on-device speech-to-text project, and extends it with process-loopback capture, speaker recognition, AI-agent integration, and meeting/lecture workflows.
 
 ## Why Kiword Listen?
 
@@ -29,7 +29,7 @@ Kiword Listen is built on top of [Handy](https://github.com/cjpais/Handy), the o
 | Bot joins your call | **No** — pure local capture | Yes, visible to everyone |
 | Virtual audio drivers | **Not required** (native WASAPI loopback) | Often required |
 | Speaker recognition | **On-device** voiceprints | Uploaded to cloud |
-| Works offline | **Yes** | No |
+| Works without an internet connection | **Yes** | No |
 | AI assistant access | **Local MCP server** for Claude | Vendor-locked |
 
 ## Core Features
@@ -64,9 +64,9 @@ Kiword Listen is built on top of [Handy](https://github.com/cjpais/Handy), the o
 - Full-text keyword search with highlighting, powered by **SQLite FTS5**.
 - Delete single sessions or batch-clean cached audio to reclaim disk space.
 
-### Claude Integration via Local MCP Server
+### Agent Chat and Local MCP Integration
 
-Kiword Listen ships a local MCP server (`kiword-listen-mcp-server.exe`, stdio protocol). A **"One-Click Connect to Claude Desktop"** button writes the config into `%APPDATA%\Claude\claude_desktop_config.json` for you.
+Kiword Listen ships a built-in Agent Chat that runs Claude Code, Codex, Gemini CLI, OpenCode, or Qwen Code using the CLI you are already signed in to. For external agents, one-click local MCP setup targets Claude Desktop, Claude Code, Codex, and WorkBuddy; any other MCP client can connect manually. The local MCP server (`kiword-listen-mcp-server.exe`, stdio protocol) exposes 12 local tools and can write summaries and action items back.
 
 Tools exposed to Claude and other AI agents:
 
@@ -93,7 +93,7 @@ Tools exposed to Claude and other AI agents:
 
 ### Skill Management
 
-Extend Kiword Listen with community Skills from the [KiwordListen Skills catalog](https://github.com/KiwordApp/KiwordListen-skills). In the sidebar, open **Skill → Browse** to search by scenario — the catalog is fetched online once, then available offline. **My Skills** lists what Codex has installed and the ZIP archives exported for Claude; Codex verifies files before updating or uninstalling and flags any conflicts at the shown path.
+Extend Kiword Listen with 20 scenario Skills for meetings, learning, and interviews from the [KiwordListen Skills catalog](https://github.com/KiwordApp/KiwordListen-skills). In the sidebar, open **Skill → Browse** to search by scenario — the catalog is fetched online once, then available without an internet connection. Install a skill in one click to Codex, Claude Code, or WorkBuddy, fork it as your own, restore the official version, or export a ZIP for other apps. **My Skills** lists what Codex has installed and the ZIP archives exported for Claude; Codex verifies files before updating or uninstalling and flags any conflicts at the shown path.
 
 From a session's detail view, pick **Use Skill**: Codex installs the Skill and continues; Claude first needs the exported ZIP uploaded and enabled, then the handoff confirmed. Copy the starter prompt and paste it into your agent. If only the Codex CLI is installed, launch `codex` yourself. On first MCP use, verify the tools are available inside your agent.
 
@@ -105,7 +105,7 @@ From a session's detail view, pick **Use Skill**: Codex installs the Skill and c
 
 ## Privacy by Design
 
-- 100% on-device processing: transcription via local Whisper/Parakeet models accelerated by **ONNX Runtime (DirectML)** — NVIDIA, AMD, and Intel GPUs/NPUs supported.
+- 100% on-device processing: speech recognition runs locally with **Vulkan GPU acceleration**, and speaker separation uses on-device CAM++ voiceprints.
 - Audio, transcripts, and voiceprint vectors stay in `%LOCALAPPDATA%\kiword\data\`.
 - Designed for ≤ 20% CPU and ≤ 1.5 GB RAM on mainstream laptops.
 - The app proudly states: *"100% On-Device Processing. No audio leaves this PC."*
@@ -119,13 +119,11 @@ From a session's detail view, pick **Use Skill**: Codex installs the Skill and c
 
 ## Availability
 
-Kiword Listen is a commercial product built on open-source foundations:
+Kiword Listen is free and open source under the MIT license:
 
-- **14-day full-featured free trial**, no credit card required.
-- **Kiword Pro ($99/year)** unlocks process-level capture, Voice ID, Google sync, MCP server, live subtitles, and unlimited meeting/lecture sessions.
-- Early supporters can join the **Founders Club** on [kiword.app](https://www.kiword.app/).
-
-See the [website](https://www.kiword.app/) for details and downloads.
+- **Free, MIT licensed, no account required.** Download the latest Windows 10/11 build from [GitHub Releases](https://github.com/KiwordApp/KiwordListen/releases/latest).
+- **Platform:** Windows 10/11 today; macOS coming soon. See the [Kiword Listen page](https://www.kiword.app/listen/) for features, [setup and MCP guide](https://www.kiword.app/support/kiword-listen), and comparisons.
+- **Optional commercial app:** the Kiword desktop app (AI dictation & translation for school, work, and home) is a separate paid product at [kiword.app](https://www.kiword.app/).
 
 ## Development
 
@@ -149,7 +147,7 @@ For platform-specific build instructions, see [handy_core/BUILD.md](handy_core/B
 
 ## Credits & Attribution
 
-Kiword Listen is built on [Handy](https://github.com/cjpais/Handy) by [cjpais](https://github.com/cjpais) and its contributors — an excellent open-source, offline speech-to-text foundation. The upstream engine in `handy_core/` retains Handy's MIT license (see [handy_core/LICENSE](handy_core/LICENSE)). Per Handy's licensing terms, the Handy name and brand assets are not open source; Kiword Listen is independently branded and is not endorsed by the Handy project.
+Kiword Listen is built on [Handy](https://github.com/cjpais/Handy) by [cjpais](https://github.com/cjpais) and its contributors — an excellent open-source, on-device speech-to-text foundation. The upstream engine in `handy_core/` retains Handy's MIT license (see [handy_core/LICENSE](handy_core/LICENSE)). Per Handy's licensing terms, the Handy name and brand assets are not open source; Kiword Listen is independently branded and is not endorsed by the Handy project.
 
 Standing on the shoulders of:
 
