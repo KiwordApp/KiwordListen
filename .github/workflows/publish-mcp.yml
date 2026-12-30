@@ -1,0 +1,187 @@
+# Publishes the standalone MCP server when a stable GitHub release is
+# published:
+#   1. builds the Windows x64 server binary and publishes
+#      @kiwordapp/listen-mcp-win32-x64 plus the @kiwordapp/listen-mcp launcher
+#      to npm (the launcher carries mcpName for ownership verification),
+#   2. publishes server.json to the Official MCP Registry with GitHub OIDC,
+#   3. reads the registry entry back and prints the winget manifest inputs.
+#
+# Prereleases are skipped so the registry entry and npm `latest` always point
+# at the newest stable app release. Requires the NPM_TOKEN repository secret;
+# registry publishing uses the job's id-token and needs no stored secret.
+
+name: Publish MCP server
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish; it must contain the MCP manifests"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # Both triggers publish the tagged commit; workflow_dispatch replays a
+  # stable tag whose tree already carries the MCP manifests.
+  RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+
+jobs:
+  build-server:
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout released tag
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Verify release version matches the MCP manifests
+        shell: bash
+        run: node scripts/check-mcp-release.mjs --tag "$RELEASE_TAG"
+
+      - name: Build MCP server binary
+        working-directory: server
+        run: cargo build --release --locked
+
+      - name: Upload server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: listen-mcp-server-win32-x64
+          path: server/target/release/kiword-listen-mcp-server.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build-server
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.59
+    steps:
+      - name: Checkout released tag
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "lts/*"
+          registry-url: https://registry.npmjs.org
+
+      - name: Download server binary
+        uses: actions/download-artifact@v4
+        with:
+          name: listen-mcp-server-win32-x64
+          path: packages/listen-mcp-win32-x64/bin
+
+      # A failed registry step can be retried by re-running the workflow; skip
+      # versions already on npm instead of failing with a 403.
+      - name: Publish platform package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./packages/listen-mcp-win32-x64/package.json').version")"
+          if npm view "@kiwordapp/listen-mcp-win32-x64@${VERSION}" version >/dev/null 2>&1; then
+            echo "@kiwordapp/listen-mcp-win32-x64@${VERSION} is already on npm"
+          else
+            npm publish packages/listen-mcp-win32-x64 --access public --provenance
+          fi
+
+      - name: Publish wrapper package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./packages/listen-mcp/package.json').version")"
+          if npm view "@kiwordapp/listen-mcp@${VERSION}" version >/dev/null 2>&1; then
+            echo "@kiwordapp/listen-mcp@${VERSION} is already on npm"
+          else
+            npm publish packages/listen-mcp --access public --provenance
+          fi
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Wait for the npm versions in server.json
+        timeout-minutes: 10
+        run: ./mcp-publisher wait-for-npm --timeout 10m
+
+      - name: Authenticate to the MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      # The read-back step below is the source of truth, so a retry that finds
+      # this version already published still passes.
+      - name: Publish server to the MCP Registry
+        run: ./mcp-publisher publish
+        continue-on-error: true
+
+      - name: Verify the registry entry lists this release
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          NAME="$(node -p "require('./server.json').name")"
+          curl -fsS --get "https://registry.modelcontextprotocol.io/v0.1/servers" \
+            --data-urlencode "search=$NAME" \
+            --data-urlencode "version=latest" > registry.json
+          NAME="$NAME" VERSION="$VERSION" node --input-type=module <<'JS'
+          import { readFileSync } from "node:fs";
+          const payload = JSON.parse(readFileSync("registry.json", "utf8"));
+          const items = (payload.servers ?? []).map((item) => item.server ?? item);
+          const match = items.find(
+            (item) => item.name === process.env.NAME && item.version === process.env.VERSION
+          );
+          if (!match) {
+            console.error(`Registry does not list ${process.env.NAME}@${process.env.VERSION} as latest`);
+            process.exit(1);
+          }
+          console.log(`Registry lists ${match.name}@${match.version} as latest`);
+          JS
+
+      - name: Print winget manifest inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          ASSET_NAME="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name' | grep -E '_x64-setup\.exe$' | head -n 1)"
+          ASSET_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ASSET_NAME"
+          curl --fail --location --silent --output installer.exe "$ASSET_URL"
+          SHA256="$(sha256sum installer.exe | cut -d' ' -f1)"
+          {
+            echo "### winget manifest inputs for Kiword.Listen ${VERSION}"
+            echo
+            echo "- InstallerUrl: \`${ASSET_URL}\`"
+            echo "- InstallerSha256: \`${SHA256}\`"
+            echo
+            echo "Run: \`wingetcreate update Kiword.Listen --version ${VERSION} --urls ${ASSET_URL} --submit\`"
+          } >> "$GITHUB_STEP_SUMMARY"

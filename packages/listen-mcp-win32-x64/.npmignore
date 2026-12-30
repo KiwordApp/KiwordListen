@@ -1,0 +1,2 @@
+# Empty on purpose: .gitignore hides the built binary from git, but npm must
+# include it in the published platform package.

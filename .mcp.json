@@ -1,7 +1,8 @@
 {
   "mcpServers": {
     "kiword-listen": {
-      "command": "kiword-listen-mcp-server.exe"
+      "command": "npx",
+      "args": ["-y", "@kiwordapp/listen-mcp@latest"]
     }
   }
 }
