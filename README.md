@@ -66,12 +66,14 @@ Kiword Listen is built on top of [Handy](https://github.com/cjpais/Handy), the o
 
 ### Agent Chat and Local MCP Integration
 
-Kiword Listen ships a built-in Agent Chat that runs Claude Code, Codex, Gemini CLI, OpenCode, or Qwen Code using the CLI you are already signed in to. For external agents, one-click local MCP setup targets Claude Desktop, Claude Code, Codex, and WorkBuddy; any other MCP client can connect manually. The local MCP server (`kiword-listen-mcp-server.exe`, stdio protocol) exposes 12 local tools and can write summaries and action items back.
+Kiword Listen ships a built-in Agent Chat that runs Claude Code, Codex, Gemini CLI, OpenCode, or Qwen Code using the CLI you are already signed in to. For external agents, one-click local MCP setup targets Claude Desktop, Claude Code, Codex, and WorkBuddy; any other MCP client can connect manually. The local MCP server (`kiword-listen-mcp-server.exe`, stdio protocol) exposes 14 local tools and can write summaries and action items back.
 
 Tools exposed to Claude and other AI agents:
 
 | Tool | Description |
 | --- | --- |
+| `get_app_status` | Report whether Kiword Listen and `listen.db` are installed and ready, plus the winget command and download links. |
+| `install_listen` | Start installing the desktop app: detached `winget install --id Kiword.Listen -e` on Windows when available, otherwise open the download page. |
 | `get_live_transcript` | Pull the last N minutes of cleaned transcript during a live meeting for real-time advice. |
 | `get_active_participants` | List the people heard in the meeting in progress, each with its resolved person ID. |
 | `list_meetings` | List meetings newest first, filtered by date range, status, mode, folder or participant. |
@@ -84,6 +86,36 @@ Tools exposed to Claude and other AI agents:
 | `get_transcript_segment` | Read a meeting's transcript segments by ID, optionally filtered by speaker, time window or keyword. |
 | `write_meeting_summary` | Write (whole-replace) the AI-enhanced summary of a meeting as titled sections. |
 | `write_meeting_action_items` | Write a meeting's action items, identifying each assignee or requester by person ID, name or speaker. |
+
+**Install from npm / Official MCP Registry:** run `npx -y @kiwordapp/listen-mcp@latest`, or add the server to any MCP client; it connects and helps install the desktop app when it is missing (`get_app_status` and `install_listen`):
+
+```json
+{
+  "mcpServers": {
+    "kiword-listen": {
+      "command": "npx",
+      "args": ["-y", "@kiwordapp/listen-mcp@latest"]
+    }
+  }
+}
+```
+
+`@latest` resolves the newest published version the next time the MCP process starts. The server is listed in the Official MCP Registry as `io.github.KiwordApp/kiword-listen`.
+
+**Connect from the app:** open **Settings → MCP** in the app and use the one-click setup for Claude Desktop, Claude Code, Codex, or WorkBuddy. For any other stdio MCP client, point it at the MCP server binary shipped next to the app executable (default install folder `%LOCALAPPDATA%\Listen\`):
+
+```json
+{
+  "mcpServers": {
+    "kiword-listen": {
+      "command": "C:\\Users\\<you>\\AppData\\Local\\Listen\\kiword-listen-mcp-server.exe",
+      "args": ["--db", "C:\\Users\\<you>\\AppData\\Roaming\\app.kiword.listen\\listen.db"]
+    }
+  }
+}
+```
+
+No API key, no account, no network: the server reads the local `listen.db` directly.
 
 ### Google Workspace Sync
 
@@ -121,7 +153,13 @@ From a session's detail view, pick **Use Skill**: Codex installs the Skill and c
 
 Kiword Listen is free and open source under the MIT license:
 
-- **Free, MIT licensed, no account required.** Download the latest Windows 10/11 build from [GitHub Releases](https://github.com/KiwordApp/KiwordListen/releases/latest).
+- **Free, MIT licensed, no account required.** Install with one command on Windows 10/11:
+
+  ```powershell
+  winget install --id Kiword.Listen -e
+  ```
+
+  Or download the latest build from [GitHub Releases](https://github.com/KiwordApp/KiwordListen/releases/latest), or visit [kiword.app/listen](https://www.kiword.app/listen). Source: [github.com/KiwordApp/KiwordListen](https://github.com/KiwordApp/KiwordListen).
 - **Platform:** Windows 10/11 today; macOS coming soon. See the [Kiword Listen page](https://www.kiword.app/listen/) for features, [setup and MCP guide](https://www.kiword.app/support/kiword-listen), and comparisons.
 - **Optional commercial app:** the Kiword desktop app (AI dictation & translation for school, work, and home) is a separate paid product at [kiword.app](https://www.kiword.app/).
 

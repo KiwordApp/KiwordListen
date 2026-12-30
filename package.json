@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "cd handy_core && bun run dev",
     "tauri": "cd handy_core && bun run tauri",
-    "mcp:sync": "cd handy_core && bun run mcp:sync"
+    "mcp:sync": "cd handy_core && bun run mcp:sync",
+    "mcp:check": "node scripts/check-mcp-release.mjs"
   }
 }

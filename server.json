@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.KiwordApp/kiword-listen",
+  "title": "Kiword Listen",
+  "description": "Local meeting transcripts, summaries and action items for AI agents.",
+  "version": "0.1.9",
+  "websiteUrl": "https://www.kiword.app/listen",
+  "repository": {
+    "url": "https://github.com/KiwordApp/KiwordListen",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@kiwordapp/listen-mcp",
+      "version": "0.1.9",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

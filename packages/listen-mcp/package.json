@@ -1,0 +1,24 @@
+{
+  "name": "@kiwordapp/listen-mcp",
+  "version": "0.1.9",
+  "description": "Local MCP server for Kiword Listen meeting transcripts",
+  "license": "MIT",
+  "homepage": "https://www.kiword.app/listen",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KiwordApp/KiwordListen.git"
+  },
+  "mcpName": "io.github.KiwordApp/kiword-listen",
+  "bin": {
+    "kiword-listen-mcp": "bin/cli.js"
+  },
+  "files": [
+    "bin"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@kiwordapp/listen-mcp-win32-x64": "0.1.9"
+  }
+}
