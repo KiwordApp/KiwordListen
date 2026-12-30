@@ -211,6 +211,9 @@ Create the labels `needs-device-test`, `risk:high`, `backport` and `hotfix`
 The standalone MCP server is published to npm and the Official MCP Registry
 whenever a **stable** GitHub release is published. Prereleases are skipped so
 the registry entry and npm `latest` always point at the newest stable app.
+A release published with `GITHUB_TOKEN` emits no event other workflows can
+hear, so the Release workflow dispatches **Publish MCP server** explicitly;
+publishing a draft by hand triggers it through `release: published`.
 
 MCP artifacts use the stable app release version; there is no independent MCP
 version. **Before tagging a stable release**, set that `X.Y.Z` in

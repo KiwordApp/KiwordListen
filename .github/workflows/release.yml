@@ -157,6 +157,9 @@ jobs:
     if: ${{ inputs.publish }}
     permissions:
       contents: write
+      # Needed to dispatch Publish MCP server: releases published with
+      # GITHUB_TOKEN do not emit a release event that other workflows can hear.
+      actions: write
     runs-on: ubuntu-latest
     steps:
       - name: Verify uploaded release assets
@@ -181,3 +184,11 @@ jobs:
           else
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           fi
+      # A release published with GITHUB_TOKEN fires no release event, so
+      # dispatch Publish MCP server explicitly for stable releases.
+      - name: Publish MCP server
+        if: ${{ needs.prepare.outputs.prerelease != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh workflow run publish-mcp.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
