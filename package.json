@@ -1,6 +1,7 @@
 {
   "name": "kiword-listen",
   "private": true,
+  "license": "MIT",
   "workspaces": {
     "packages": [
       "handy_core"
