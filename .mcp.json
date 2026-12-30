@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "kiword-listen": {
+      "command": "kiword-listen-mcp-server.exe"
+    }
+  }
+}
