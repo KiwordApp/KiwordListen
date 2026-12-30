@@ -157,4 +157,4 @@ Standing on the shoulders of:
 
 ## License
 
-The upstream core (`handy_core/`) is MIT-licensed — see [handy_core/LICENSE](handy_core/LICENSE). Kiword Listen product terms and licensing are described on [kiword.app](https://www.kiword.app/).
+Kiword Listen is released under the MIT License — see [LICENSE](LICENSE). The upstream core in `handy_core/` retains Handy's MIT license — see [handy_core/LICENSE](handy_core/LICENSE).
