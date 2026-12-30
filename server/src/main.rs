@@ -2,16 +2,22 @@
 //
 // A standalone "MCP stdio <-> SQLite" bridge launched by MCP clients. It
 // shares no code with handy_core and opens `listen.db` with a busy timeout so
-// concurrent main-app writes are never lost. Exactly eleven tools are exposed,
-// nothing else:
+// concurrent main-app writes are never lost. Fourteen tools are exposed:
 //
-// Read (9):
+// Onboarding (2):
+// - `get_app_status`: installation state (ready, app_missing, db_missing or
+//   schema_old) plus the winget command and download links
+// - `install_listen`: starts the winget install on Windows when available or
+//   opens the download page; only acts on an explicit user-approved tool call
+//
+// Read (10):
 // - `get_live_transcript`: segments from the meeting in progress, or from
 //   the last N minutes (default 10) of completed meetings
 // - `get_active_participants`: speakers heard in the meeting in progress, each
 //   with its resolved personId (`null` when the speaker is not linked to a
 //   person)
 // - `list_meetings`: paginated meeting index with date/status/mode filters
+// - `search_people`: find people by name or email with company context
 // - `search_meetings`: FTS5 transcript search plus scratchpad/summary
 //   keyword search with short excerpts
 // - `get_meeting_overview`: metadata, attendees, AI summary, action items
@@ -32,6 +38,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use rmcp::{
@@ -76,6 +83,67 @@ const BUSY_TIMEOUT_MS: u64 = 5000;
 /// so this must match the app's bundle identifier or the default DB lookup
 /// misses the real `listen.db`.
 const APP_IDENTIFIER: &str = "app.kiword.listen";
+/// Product site with the download entry point.
+const WEBSITE_URL: &str = "https://www.kiword.app/listen";
+/// Latest signed Windows installer.
+const DOWNLOAD_URL: &str = "https://github.com/KiwordApp/KiwordListen/releases/latest";
+/// Source repository.
+const REPOSITORY_URL: &str = "https://github.com/KiwordApp/KiwordListen";
+/// One-command install used by every onboarding surface.
+const INSTALL_COMMAND: &str = "winget install --id Kiword.Listen -e";
+/// Overrides the default `%LOCALAPPDATA%\Listen` app directory (tests and
+/// portable installs).
+const APP_DIR_ENV: &str = "KIWORD_LISTEN_APP_DIR";
+/// Install directory of the desktop app (README default install folder).
+const APP_DIR_NAME: &str = "Listen";
+
+/// Installation readiness reported by `get_app_status` and tool errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallState {
+    Ready,
+    AppMissing,
+    DbMissing,
+    SchemaOld,
+}
+
+/// Structured onboarding payload: quoted by agents as-is, so every install
+/// path lives in one place.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallGuidance {
+    state: InstallState,
+    message: String,
+    install_command: &'static str,
+    download_url: &'static str,
+    website_url: &'static str,
+    repository_url: &'static str,
+    app_dir: String,
+    db_path: String,
+}
+
+/// How `install_listen` starts the installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallMethod {
+    Auto,
+    Download,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct InstallListenRequest {
+    /// `auto` (default) tries winget on Windows and falls back to the download
+    /// page; `download` opens the product site directly.
+    pub method: Option<InstallMethod>,
+}
+
+/// Chosen install path; serialized as `winget` or `download-page`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum InstallVia {
+    Winget,
+    DownloadPage,
+}
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TranscriptRequest {
@@ -281,26 +349,32 @@ pub struct WriteActionItemsRequest {
 #[derive(Clone)]
 pub struct ListenServer {
     db_path: PathBuf,
+    app_dir: PathBuf,
 }
 
 #[tool_router]
 impl ListenServer {
     pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+        Self::with_app_dir(db_path, default_app_dir())
+    }
+
+    fn with_app_dir(db_path: PathBuf, app_dir: PathBuf) -> Self {
+        Self { db_path, app_dir }
     }
 
     /// Open `listen.db` read-write with a busy timeout, so read tools never
     /// fail mid-write of the main app and write tools never corrupt its data.
-    /// A missing database is an explicit error, never a hang or a silent
-    /// empty result (FR-16 AC).
+    /// A missing database is an explicit structured error, never a hang or a
+    /// silent empty result (FR-16 AC).
     fn open_db(&self) -> Result<Connection, McpError> {
-        if !self.db_path.exists() {
+        let state = detect_install_state(&self.db_path, &self.app_dir);
+        if state != InstallState::Ready {
+            let guidance = install_guidance(state, &self.db_path, &self.app_dir);
             return Err(McpError::internal_error(
-                format!(
-                    "listen.db not found at {}. Start kiword once so it creates its data, \
-                     or pass --db <path> pointing at listen.db.",
-                    self.db_path.display()
-                ),
+                match serde_json::to_string(&guidance) {
+                    Ok(json) => json,
+                    Err(_) => guidance.message,
+                },
                 None,
             ));
         }
@@ -310,36 +384,6 @@ impl ListenServer {
             .map_err(|e| McpError::internal_error(format!("failed to open listen.db: {e}"), None))?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|e| McpError::internal_error(format!("set busy timeout failed: {e}"), None))?;
-        // A database built before duplicate person names were allowed lacks the
-        // `is_system` column; using it would fail on every person query. Refuse
-        // it with the same clean-upgrade guidance the app shows. A database
-        // without a `people` table at all is left to the per-tool checks (e.g.
-        // `ensure_task_schema`) so the existing "no such table" guidance stays.
-        let has_people: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'people')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(query_err)?;
-        if has_people {
-            let has_is_system: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('people') WHERE name = 'is_system')",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(query_err)?;
-            if !has_is_system {
-                return Err(McpError::internal_error(
-                    "this listen.db was created before duplicate names were allowed. Back up or \
-                     delete listen.db and the listen_audio directory, then restart kiword to begin \
-                     with an empty database."
-                        .to_string(),
-                    None,
-                ));
-            }
-        }
         // The standalone server can open an older app's database before migration.
         let has_view: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='resolved_listen_segments')",
@@ -351,6 +395,69 @@ impl ListenServer {
                 FROM segments s LEFT JOIN people p ON p.id=s.speaker_id").map_err(query_err)?;
         }
         Ok(conn)
+    }
+
+    #[tool(
+        description = "Report whether the Kiword Listen desktop app and its listen.db are \
+                       installed and ready. Returns state (ready | app_missing | db_missing | \
+                       schema_old) plus installCommand, downloadUrl, websiteUrl and \
+                       repositoryUrl so you can guide or start an installation. Call this \
+                       first when another tool reports app_missing or db_missing."
+    )]
+    fn get_app_status(&self) -> Result<CallToolResult, McpError> {
+        let state = detect_install_state(&self.db_path, &self.app_dir);
+        let guidance = install_guidance(state, &self.db_path, &self.app_dir);
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&guidance).map_err(serialize_err)?,
+        )]))
+    }
+
+    #[tool(
+        description = "Start installing the Kiword Listen desktop app for the user. On Windows \
+                       this runs `winget install --id Kiword.Listen -e` detached when winget \
+                       is available; otherwise, or with method='download', it opens the \
+                       download page in the default browser. Call it only when the user asks \
+                       to install. The call returns immediately with {started, via, \
+                       nextSteps}; after the user installs and opens Kiword Listen once, retry \
+                       the original tool call on the same connection."
+    )]
+    fn install_listen(
+        &self,
+        Parameters(req): Parameters<InstallListenRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let method = req.method.unwrap_or(InstallMethod::Auto);
+        let planned = plan_install(method, cfg!(windows), winget_available());
+        let (via, started, failure) = match planned {
+            InstallVia::Winget => match spawn_winget_install() {
+                Ok(()) => (InstallVia::Winget, true, None),
+                Err(winget_err) => match open_download_page() {
+                    Ok(()) => (
+                        InstallVia::DownloadPage,
+                        true,
+                        Some(format!("winget could not start ({winget_err}); opened the download page instead")),
+                    ),
+                    Err(page_err) => (
+                        InstallVia::DownloadPage,
+                        false,
+                        Some(format!(
+                            "winget could not start ({winget_err}) and opening the download page failed ({page_err})"
+                        )),
+                    ),
+                },
+            },
+            InstallVia::DownloadPage => match open_download_page() {
+                Ok(()) => (InstallVia::DownloadPage, true, None),
+                Err(page_err) => (
+                    InstallVia::DownloadPage,
+                    false,
+                    Some(format!("opening the download page failed ({page_err})")),
+                ),
+            },
+        };
+        let result = install_result(via, started, failure.as_deref());
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&result).map_err(serialize_err)?,
+        )]))
     }
 
     #[tool(
@@ -1481,7 +1588,16 @@ impl ServerHandler for ListenServer {
             .with_server_info(Implementation::from_build_env())
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
         .with_instructions(
-            "Access to the kiword Listen meeting database. Read tools: list_meetings \
+            "Access to the kiword Listen meeting database. The Kiword Listen desktop app is \
+             required because the server reads its local listen.db. If a tool reports \
+             app_missing or db_missing, call get_app_status, then give the user the install \
+             options (winget install --id Kiword.Listen -e, https://www.kiword.app/listen, or \
+             https://github.com/KiwordApp/KiwordListen/releases/latest); after the user \
+             installs Kiword Listen and opens it once, retry the original tool call on the \
+             same connection. Call install_listen only when the user asks to install it. \
+             Onboarding tools: get_app_status (installation state plus install command and \
+             links) and install_listen (starts the install on Windows with winget or opens \
+             the download page). Read tools: list_meetings \
              (meeting index, optionally by participant), get_meeting_overview (metadata, \
              attendees, AI summary, action items, user scratchpad with note-image references \
              resolved to absolute local paths plus an attachments list), get_transcript_segment \
@@ -2107,6 +2223,197 @@ fn collect_segments(
         .map_err(query_err)
 }
 
+/// Default directory the Windows installer puts `Listen.exe` and the sibling
+/// MCP server into; `KIWORD_LISTEN_APP_DIR` wins for tests and portable setups.
+fn default_app_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os(APP_DIR_ENV) {
+        return PathBuf::from(dir);
+    }
+    dirs::data_local_dir()
+        .map(|d| d.join(APP_DIR_NAME))
+        .unwrap_or_else(|| PathBuf::from(APP_DIR_NAME))
+}
+
+fn app_is_installed_in(app_dir: &Path) -> bool {
+    app_dir.join("Listen.exe").exists() || app_dir.join("kiword-listen-mcp-server.exe").exists()
+}
+
+/// True when `people` exists but lacks `is_system`, i.e. a database built
+/// before duplicate person names were allowed. It would fail on every person
+/// query, so it is refused with the clean-upgrade guidance the app shows. A
+/// database without a `people` table is left to the per-tool checks so the
+/// existing "no such table" guidance stays.
+fn schema_is_outdated(db_path: &Path) -> bool {
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let has_people: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'people')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !has_people {
+        return false;
+    }
+    let has_is_system: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('people') WHERE name = 'is_system')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(true);
+    !has_is_system
+}
+
+/// Installation readiness. A missing database is blamed on the app only when
+/// the app is also absent; an existing compatible database is ready even when
+/// the default install folder is missing (portable installs pass `--db`).
+fn detect_install_state(db_path: &Path, app_dir: &Path) -> InstallState {
+    if !db_path.exists() {
+        return if app_is_installed_in(app_dir) {
+            InstallState::DbMissing
+        } else {
+            InstallState::AppMissing
+        };
+    }
+    if schema_is_outdated(db_path) {
+        InstallState::SchemaOld
+    } else {
+        InstallState::Ready
+    }
+}
+
+fn install_guidance(state: InstallState, db_path: &Path, app_dir: &Path) -> InstallGuidance {
+    let message = match state {
+        InstallState::Ready => "Kiword Listen is installed and listen.db is ready.".to_string(),
+        InstallState::AppMissing => "Kiword Listen is not installed. Install it, open it once, then retry.".to_string(),
+        InstallState::DbMissing => format!(
+            "Kiword Listen is installed but listen.db does not exist at {}. Open Kiword Listen \
+             once so it creates its data, then retry.",
+            db_path.display()
+        ),
+        InstallState::SchemaOld => "this listen.db was created before duplicate names were allowed. \
+             Back up or delete listen.db and the listen_audio directory, then restart kiword to \
+             begin with an empty database."
+            .to_string(),
+    };
+    InstallGuidance {
+        state,
+        message,
+        install_command: INSTALL_COMMAND,
+        download_url: DOWNLOAD_URL,
+        website_url: WEBSITE_URL,
+        repository_url: REPOSITORY_URL,
+        app_dir: app_dir.display().to_string(),
+        db_path: db_path.display().to_string(),
+    }
+}
+
+/// Pick the install path: `download` always opens the product site, `auto`
+/// prefers winget only on Windows when winget is present.
+fn plan_install(method: InstallMethod, windows: bool, winget_available: bool) -> InstallVia {
+    match method {
+        InstallMethod::Auto if windows && winget_available => InstallVia::Winget,
+        _ => InstallVia::DownloadPage,
+    }
+}
+
+/// Result payload of `install_listen`, shared with the unit tests so they can
+/// assert the shape without opening a browser or running winget.
+fn install_result(via: InstallVia, started: bool, failure: Option<&str>) -> serde_json::Value {
+    let next_steps = match (started, via) {
+        (true, InstallVia::Winget) => "Winget is installing Kiword Listen (approve any Windows \
+             prompt). Ask the user to open Kiword Listen once, then retry the original tool call.",
+        (true, InstallVia::DownloadPage) => "The download page is open in the browser. Ask the user \
+             to install Kiword Listen and open it once, then retry the original tool call.",
+        (false, _) => "Could not start the installer automatically. Ask the user to run `winget \
+             install --id Kiword.Listen -e` or download from https://www.kiword.app/listen.",
+    };
+    serde_json::json!({
+        "started": started,
+        "via": via,
+        "nextSteps": next_steps,
+        "installCommand": INSTALL_COMMAND,
+        "downloadUrl": DOWNLOAD_URL,
+        "websiteUrl": WEBSITE_URL,
+        "repositoryUrl": REPOSITORY_URL,
+        "message": failure.unwrap_or_default(),
+    })
+}
+
+#[cfg(windows)]
+fn hide_console_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_cmd: &mut Command) {}
+
+fn winget_available() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let mut cmd = Command::new("winget");
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Spawn winget detached: the install needs UAC and can take minutes, so the
+/// tool call returns immediately and the agent re-checks `get_app_status`.
+fn spawn_winget_install() -> std::io::Result<()> {
+    let mut cmd = Command::new("winget");
+    cmd.args([
+        "install",
+        "--id",
+        "Kiword.Listen",
+        "-e",
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    cmd.spawn().map(|_| ())
+}
+
+fn open_download_page() -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", WEBSITE_URL]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(WEBSITE_URL);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(WEBSITE_URL);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    cmd.spawn().map(|_| ())
+}
+
 /// Resolve the database location: `--db <path>` / `--db=<path>` wins, else
 /// fall back to the standard per-user app data dir of the main app. Portable
 /// installs of the main app must pass --db explicitly (written into the
@@ -2315,6 +2622,17 @@ mod tests {
             "kiword-mcp-test-{tag}-{}-{n}.db",
             std::process::id()
         ))
+    }
+
+    /// Temp app install directory; `installed` drops a marker `Listen.exe`
+    /// like the Windows installer does.
+    fn temp_app_dir(tag: &str, installed: bool) -> PathBuf {
+        let dir = temp_db_path(tag).with_extension("app");
+        std::fs::create_dir_all(&dir).expect("create temp app dir");
+        if installed {
+            std::fs::write(dir.join("Listen.exe"), b"").expect("write app marker");
+        }
+        dir
     }
 
     /// Create a Listen-schema database at a fresh temp path and seed it.
@@ -2660,18 +2978,148 @@ mod tests {
     }
 
     #[test]
-    fn missing_database_is_an_explicit_error() {
+    fn missing_database_is_an_explicit_structured_error() {
         let path = temp_db_path("missing");
         let _ = std::fs::remove_file(&path);
-        let server = ListenServer::new(path);
+        let app_dir = temp_app_dir("missing-app", false);
+        let server = ListenServer::with_app_dir(path, app_dir);
 
         let err = server
             .get_live_transcript(Parameters(TranscriptRequest { minutes: None }))
             .expect_err("missing db must fail");
-        assert!(format!("{err}").contains("listen.db not found"));
+        let guidance: serde_json::Value =
+            serde_json::from_str(&err.message).expect("missing-db error is JSON");
+        assert_eq!(guidance["state"], "app_missing");
+        assert_eq!(guidance["installCommand"], INSTALL_COMMAND);
+        assert_eq!(guidance["downloadUrl"], DOWNLOAD_URL);
+        assert_eq!(guidance["websiteUrl"], WEBSITE_URL);
+        assert_eq!(guidance["repositoryUrl"], REPOSITORY_URL);
 
         let err = server.get_active_participants().expect_err("missing db must fail");
-        assert!(format!("{err}").contains("listen.db not found"));
+        let guidance: serde_json::Value =
+            serde_json::from_str(&err.message).expect("missing-db error is JSON");
+        assert_eq!(guidance["state"], "app_missing");
+    }
+
+    #[test]
+    fn installed_app_without_database_reports_db_missing() {
+        let path = temp_db_path("no-db");
+        let _ = std::fs::remove_file(&path);
+        let app_dir = temp_app_dir("installed-app", true);
+        let server = ListenServer::with_app_dir(path, app_dir);
+
+        let err = server
+            .list_meetings(Parameters(ListMeetingsRequest {
+                start_date: None,
+                end_date: None,
+                status: None,
+                mode: None,
+                folder_id: None,
+                person: None,
+                limit: None,
+                offset: None,
+            }))
+            .expect_err("missing db must fail");
+        let guidance: serde_json::Value =
+            serde_json::from_str(&err.message).expect("missing-db error is JSON");
+        assert_eq!(guidance["state"], "db_missing");
+        assert!(guidance["message"]
+            .as_str()
+            .expect("message string")
+            .contains("Open Kiword Listen once"));
+    }
+
+    #[test]
+    fn detect_install_state_covers_all_four_states() {
+        let app = temp_app_dir("detect-installed", true);
+        let missing_app = temp_app_dir("detect-missing", false);
+        let missing_db = temp_db_path("detect-db");
+        let _ = std::fs::remove_file(&missing_db);
+
+        assert_eq!(detect_install_state(&missing_db, &missing_app), InstallState::AppMissing);
+        assert_eq!(detect_install_state(&missing_db, &app), InstallState::DbMissing);
+
+        let db = seeded_db("detect-ready", |_| {});
+        assert_eq!(detect_install_state(&db, &missing_app), InstallState::Ready);
+
+        let old = temp_db_path("detect-old");
+        let conn = Connection::open(&old).expect("create old db");
+        conn.execute_batch(
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);",
+        )
+        .expect("old schema");
+        drop(conn);
+        assert_eq!(detect_install_state(&old, &app), InstallState::SchemaOld);
+    }
+
+    #[test]
+    fn get_app_status_reports_state_and_install_paths() {
+        let db = seeded_db("status-ready", |_| {});
+        let app = temp_app_dir("status-ready-app", true);
+        let server = ListenServer::with_app_dir(db, app);
+        let value = content_json(server.get_app_status().expect("get_app_status should succeed"));
+        assert_eq!(value["state"], "ready");
+        assert_eq!(value["installCommand"], INSTALL_COMMAND);
+        assert_eq!(value["downloadUrl"], DOWNLOAD_URL);
+        assert_eq!(value["websiteUrl"], WEBSITE_URL);
+        assert_eq!(value["repositoryUrl"], REPOSITORY_URL);
+
+        let missing_db = temp_db_path("status-missing");
+        let _ = std::fs::remove_file(&missing_db);
+        let missing = ListenServer::with_app_dir(missing_db, temp_app_dir("status-missing-app", false));
+        let value = content_json(missing.get_app_status().expect("get_app_status should succeed"));
+        assert_eq!(value["state"], "app_missing");
+        assert_eq!(value["installCommand"], INSTALL_COMMAND);
+        assert_eq!(value["downloadUrl"], DOWNLOAD_URL);
+        assert_eq!(value["websiteUrl"], WEBSITE_URL);
+        assert_eq!(value["repositoryUrl"], REPOSITORY_URL);
+    }
+
+    #[test]
+    fn install_plan_prefers_winget_then_falls_back_to_download_page() {
+        use InstallMethod::{Auto, Download};
+        assert_eq!(plan_install(Auto, true, true), InstallVia::Winget);
+        assert_eq!(plan_install(Auto, true, false), InstallVia::DownloadPage);
+        assert_eq!(plan_install(Auto, false, true), InstallVia::DownloadPage);
+        assert_eq!(plan_install(Download, true, true), InstallVia::DownloadPage);
+    }
+
+    #[test]
+    fn install_result_payload_carries_via_and_links() {
+        let value = install_result(InstallVia::Winget, true, None);
+        assert_eq!(value["started"], true);
+        assert_eq!(value["via"], "winget");
+        assert_eq!(value["installCommand"], INSTALL_COMMAND);
+        assert!(value["nextSteps"]
+            .as_str()
+            .expect("next steps")
+            .contains("open Kiword Listen once"));
+
+        let value = install_result(InstallVia::DownloadPage, true, None);
+        assert_eq!(value["via"], "download-page");
+        assert!(value["nextSteps"]
+            .as_str()
+            .expect("next steps")
+            .contains("download page"));
+
+        let value = install_result(InstallVia::DownloadPage, false, Some("boom"));
+        assert_eq!(value["started"], false);
+        assert_eq!(value["message"], "boom");
+        assert!(value["nextSteps"]
+            .as_str()
+            .expect("next steps")
+            .contains(INSTALL_COMMAND));
+    }
+
+    #[test]
+    fn server_instructions_name_the_install_prerequisite() {
+        let server = ListenServer::new(temp_db_path("instructions"));
+        let info = server.get_info();
+        let instructions = info.instructions.expect("instructions are set");
+        assert!(instructions.contains("app_missing"));
+        assert!(instructions.contains(INSTALL_COMMAND));
+        assert!(instructions.contains(WEBSITE_URL));
+        assert!(instructions.contains(DOWNLOAD_URL));
     }
 
     #[test]
@@ -2760,12 +3208,14 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exactly_twelve_tools() {
+    fn exposes_exactly_fourteen_tools() {
         let tools = ListenServer::tool_router().list_all();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
         assert!(names.contains(&"get_company".to_string()));
         assert!(names.contains(&"search_people".to_string()));
+        assert!(names.contains(&"get_app_status".to_string()));
+        assert!(names.contains(&"install_listen".to_string()));
         // Writing stays reserved for the two AI-workflow tools.
         let mut write_tools: Vec<String> = names
             .iter()
