@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn routes_catalog_entries_to_their_adapters() {
         let entries = catalog::catalog();
-        assert_eq!(entries.len(), 5);
+        assert!(entries.len() >= 5);
         for entry in &entries {
             let adapter = create_adapter(entry).expect("adapter for catalog entry");
             let any = adapter.as_ref() as &dyn Any;

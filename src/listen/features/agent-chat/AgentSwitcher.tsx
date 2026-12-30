@@ -217,7 +217,7 @@ export function AgentSwitcher({
             <div
               role="group"
               aria-label={t("listen.agentChat.switcher.label")}
-              className="flex w-12 shrink-0 flex-col items-center gap-1 border-e border-kw-border p-1.5"
+              className="flex max-h-72 w-12 shrink-0 flex-col items-center gap-1 overflow-y-auto border-e border-kw-border p-1.5"
             >
               {catalog.map((item) => {
                 const selected = item.entry.id === highlighted;
