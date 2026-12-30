@@ -85,6 +85,21 @@ Tools exposed to Claude and other AI agents:
 | `write_meeting_summary` | Write (whole-replace) the AI-enhanced summary of a meeting as titled sections. |
 | `write_meeting_action_items` | Write a meeting's action items, identifying each assignee or requester by person ID, name or speaker. |
 
+**Connect from any MCP client:** open **Settings → MCP** in the app and use the one-click setup for Claude Desktop, Claude Code, Codex, or WorkBuddy. For any other stdio MCP client, point it at the MCP server binary shipped next to the app executable (default install folder `%LOCALAPPDATA%\Listen\`):
+
+```json
+{
+  "mcpServers": {
+    "kiword-listen": {
+      "command": "C:\\Users\\<you>\\AppData\\Local\\Listen\\kiword-listen-mcp-server.exe",
+      "args": ["--db", "C:\\Users\\<you>\\AppData\\Roaming\\app.kiword.listen\\listen.db"]
+    }
+  }
+}
+```
+
+No API key, no account, no network: the server reads the local `listen.db` directly.
+
 ### Google Workspace Sync
 
 - **Contacts**: type a few letters while renaming a speaker and pick from your Google Contacts; the voiceprint is bound to that person's email.
