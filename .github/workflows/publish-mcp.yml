@@ -92,7 +92,8 @@ jobs:
           if npm view "@kiwordapp/listen-mcp-win32-x64@${VERSION}" version >/dev/null 2>&1; then
             echo "@kiwordapp/listen-mcp-win32-x64@${VERSION} is already on npm"
           else
-            npm publish packages/listen-mcp-win32-x64 --access public --provenance
+            # "./" keeps npm from reading the path as an owner/repo shorthand.
+            npm publish ./packages/listen-mcp-win32-x64 --access public --provenance
           fi
 
       - name: Publish wrapper package
@@ -104,7 +105,8 @@ jobs:
           if npm view "@kiwordapp/listen-mcp@${VERSION}" version >/dev/null 2>&1; then
             echo "@kiwordapp/listen-mcp@${VERSION} is already on npm"
           else
-            npm publish packages/listen-mcp --access public --provenance
+            # "./" keeps npm from reading the path as an owner/repo shorthand.
+            npm publish ./packages/listen-mcp --access public --provenance
           fi
 
       - name: Install cosign
