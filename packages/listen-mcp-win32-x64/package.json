@@ -1,6 +1,6 @@
 {
   "name": "@kiwordapp/listen-mcp-win32-x64",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Kiword Listen MCP server binary for Windows x64",
   "license": "MIT",
   "homepage": "https://www.kiword.app/listen",
