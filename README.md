@@ -2,7 +2,7 @@
 
 <div align="center">
 
-<img src="https://www.kiword.app/assets/logo.webp" alt="Kiword Listen — on-device AI meeting transcription with speaker recognition" width="96" />
+<img src="https://www.kiword.app/assets/listen-logo.webp" alt="Kiword Listen — on-device AI meeting transcription with speaker recognition" width="96" />
 
 **On-device AI meeting & lecture transcription with speaker recognition — private, no cloud storage.**
 
