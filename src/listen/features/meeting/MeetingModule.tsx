@@ -190,8 +190,11 @@ export function MeetingModule({
   // and it keeps the plain spinner.
   const importFinalizing = state === "finalizing" && activeMode === "import";
   const busy = pending !== null || session === null;
-  const requiresProcess = mode !== "dictation";
-  const selected = requiresProcess
+  // Only Lecture hard-requires a target app (design D5). Meeting may start
+  // without one and record the system mix instead, so its selection stays
+  // optional and simply tracks the picker visibility.
+  const requiresProcess = mode === "lecture";
+  const selected = appEnabled
     ? (processes?.find((p) => String(p.process_id) === selectedPid) ?? null)
     : null;
   const sourceLabel = captureSourceLabel(
@@ -528,8 +531,9 @@ export function MeetingModule({
       setModelMissing(true);
       return;
     }
-    // Loopback modes always have a selection here (gated above); dictation
-    // passes the picked app only when one is selected (optional loopback).
+    // Lecture always has a selection here (gated above); Meeting and
+    // dictation pass the picked app only when one is selected — without
+    // one, Meeting records the system mix (design D5).
     // A Space opened before starting a new meeting files it there (task 4.3);
     // otherwise the session starts unfiled ("My Notes").
     const pid = selected?.process_id ?? null;
@@ -1039,6 +1043,11 @@ export function MeetingModule({
                   {t("listen.capture.willCapture", {
                     source: captureSourceLabel(t, mode, selected, true),
                   })}
+                </p>
+              )}
+              {appEnabled && mode === "meeting" && !selected && (
+                <p role="status" className="text-sm text-kw-text-secondary">
+                  {t("listen.capture.systemMixDisclosure")}
                 </p>
               )}
               <KiwordButton

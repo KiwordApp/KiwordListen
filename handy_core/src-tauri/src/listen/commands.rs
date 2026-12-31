@@ -750,6 +750,17 @@ pub fn change_retention_days_setting(app: AppHandle, days: Option<u32>) -> Resul
 // arguments (mode/PID pairing and current eligibility); state legality is
 // enforced by the state machine in `session.rs`.
 
+/// Command-boundary validation of the mode/PID pairing: Lecture requires a
+/// target application; Meeting accepts an optional one (a pid-less meeting
+/// records the system mix); Dictation accepts an optional one too (its
+/// loopback track joins the mic).
+fn validate_mode_pid(mode: SessionMode, process_id: Option<u32>) -> Result<(), &'static str> {
+    if matches!(mode, SessionMode::Lecture) && process_id.is_none() {
+        return Err("this mode requires selecting a target application");
+    }
+    Ok(())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn start_listen_session(
@@ -759,15 +770,11 @@ pub async fn start_listen_session(
     process_id: Option<u32>,
     folder_id: Option<i64>,
 ) -> Result<(), String> {
-    // FR-2: Meeting/Lecture require a target application. Dictation accepts
-    // an optional one (its loopback track joins the mic). Any provided PID
-    // must still be eligible at the moment capture starts (the picker list
-    // may have gone stale while the user was looking at it).
-    if matches!(mode, SessionMode::Meeting | SessionMode::Lecture)
-        && process_id.is_none()
-    {
-        return Err("this mode requires selecting a target application".to_string());
-    }
+    // FR-2: Lecture requires a target application. Meeting and Dictation
+    // accept an optional one (a pid-less meeting records the device mix).
+    // Any provided PID must still be eligible at the moment capture starts
+    // (the picker list may have gone stale while the user was looking at it).
+    validate_mode_pid(mode, process_id).map_err(|e| e.to_string())?;
     if let Some(pid) = process_id {
         ensure_process_eligible(pid).map_err(|e| e.to_string())?;
     }
@@ -898,5 +905,18 @@ mod tests {
     fn empty_or_whitespace_meeting_title_is_rejected() {
         assert_eq!(normalize_meeting_title(""), None);
         assert_eq!(normalize_meeting_title("   \n\t "), None);
+    }
+
+    /// Only Lecture keeps the hard PID gate; Meeting (device mix) and
+    /// Dictation (mic-only) both start without a selection.
+    #[test]
+    fn lecture_requires_a_pid_but_meeting_and_dictation_do_not() {
+        use super::SessionMode;
+        use super::validate_mode_pid;
+        assert!(validate_mode_pid(SessionMode::Lecture, None).is_err());
+        assert!(validate_mode_pid(SessionMode::Lecture, Some(42)).is_ok());
+        assert!(validate_mode_pid(SessionMode::Meeting, None).is_ok());
+        assert!(validate_mode_pid(SessionMode::Meeting, Some(42)).is_ok());
+        assert!(validate_mode_pid(SessionMode::Dictation, None).is_ok());
     }
 }

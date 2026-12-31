@@ -1135,6 +1135,7 @@
       "change": "Change app",
       "fewer": "Fewer apps",
       "willCapture": "Will capture: {{source}}",
+      "systemMixDisclosure": "No app selected — the system mix (all audible audio) will be recorded.",
       "micUnavailable": "{{app}} · mic unavailable",
       "label": "Audio source",
       "meeting": "Microphone + app audio",

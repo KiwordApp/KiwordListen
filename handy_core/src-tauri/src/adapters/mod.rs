@@ -69,6 +69,13 @@ pub trait AudioCaptureEngine: Send + Sync {
     /// Capture the local physical microphone ("me" track).
     async fn start_mic_capture(&self, tx: mpsc::Sender<AudioChunk>) -> anyhow::Result<()>;
 
+    /// Capture the current default render endpoint's mix (device loopback).
+    /// Generic Meeting sessions without a target application use this track.
+    /// Engines without device-loopback support fail through the default impl.
+    async fn start_device_capture(&self, _tx: mpsc::Sender<AudioChunk>) -> anyhow::Result<()> {
+        anyhow::bail!("device loopback capture is not supported by this engine")
+    }
+
     /// Re-anchor the session-relative capture clock for a new session.
     /// Called once before the first capture start of a session so timestamps
     /// begin at zero. Pause/resume restarts skip it: the next capture epoch

@@ -1135,6 +1135,7 @@
       "change": "更换应用",
       "fewer": "收起更多应用",
       "willCapture": "将录制：{{source}}",
+      "systemMixDisclosure": "未选择应用——将录制系统混音（所有可听见的声音）。",
       "micUnavailable": "{{app}} · 麦克风不可用",
       "label": "音频来源",
       "meeting": "麦克风 + 应用声音",
