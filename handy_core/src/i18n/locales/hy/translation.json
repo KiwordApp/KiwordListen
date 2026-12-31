@@ -1120,7 +1120,8 @@
         "switchBoundary": "Switched from {{from}} to {{to}}",
         "switchTo": "Switched to {{to}}",
         "switchResumed": "continued the earlier session",
-        "switchFresh": "started a fresh session"
+        "switchFresh": "started a fresh session",
+        "switchHandoff": "context carried over"
       },
       "permissionOptions": {
         "allowOnce": "Allow once",

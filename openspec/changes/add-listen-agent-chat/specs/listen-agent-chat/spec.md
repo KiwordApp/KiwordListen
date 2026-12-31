@@ -137,8 +137,10 @@ The composer SHALL provide an agent switcher. Picking another agent SHALL
 apply to the next message, preserve the existing transcript with a visible
 switch boundary, and remember the pick for the next message. When an agent
 supports resuming its own native session, switching back SHALL resume that
-native session so prior context is retained; when it does not, the conversation
-SHALL continue without claiming prior context was restored.
+native session so prior context is retained. A fresh agent SHALL receive a
+bounded excerpt of this conversation's prior transcript until it completes a
+reply; when there is no usable prior content the conversation SHALL continue
+without claiming prior context was carried over.
 
 #### Scenario: Switching agents mid-conversation
 - **WHEN** the user picks another installed agent in the composer and sends the next message
@@ -152,6 +154,10 @@ SHALL continue without claiming prior context was restored.
 - **WHEN** the user switches back to an agent whose native session was kept for this conversation
 - **THEN** that agent's native session is resumed and the transcript notes that the earlier session was continued
 
+#### Scenario: Switching to a fresh agent carries prior context
+- **WHEN** the user switches to an agent with no native session for this conversation and sends the next message
+- **THEN** the agent receives a bounded excerpt of the conversation's prior transcript, and the boundary notes that context was carried over
+
 #### Scenario: Switching while a turn is running
 - **WHEN** the user picks another agent while a turn is still running
 - **THEN** the pick is staged and takes effect on the next message after the running turn ends, and the UI shows that the switch is pending
@@ -159,14 +165,20 @@ SHALL continue without claiming prior context was restored.
 ### Requirement: Chat content is stored and handled locally
 
 Conversation messages SHALL be stored only in Listen's local storage. Listen
-SHALL send only the user's submitted message (plus the agent's own resumed
-context, where applicable) to the agent and MUST NOT attach meeting transcripts,
-recordings, or other app data without explicit user action. Message bodies
-MUST NOT be written to logs, telemetry, or error diagnostics.
+SHALL send only the user's submitted message, the agent's own resumed context
+where applicable, and — when switching to an agent without a native session —
+a bounded excerpt of this conversation's own visible transcript. Listen MUST
+NOT attach meeting transcripts, recordings, content from other conversations,
+or other app data without explicit user action. Message bodies MUST NOT be
+written to logs, telemetry, or error diagnostics.
 
 #### Scenario: Sending a message with meetings present
 - **WHEN** the user sends a chat message while recordings exist
 - **THEN** the message sent to the agent contains only what the user submitted, with no meeting content attached
+
+#### Scenario: Switching agents shares only this conversation
+- **WHEN** the user switches agents in a conversation while other conversations and meetings exist
+- **THEN** the handoff excerpt contains only prior content from this conversation and never includes meetings, recordings, or other conversations
 
 #### Scenario: Agent echoes input in an error
 - **WHEN** an agent CLI error message contains the user's text

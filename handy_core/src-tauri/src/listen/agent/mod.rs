@@ -11,6 +11,7 @@ pub mod availability;
 pub mod catalog;
 pub mod commands;
 pub mod event;
+pub mod handoff;
 pub mod manager;
 pub mod store;
 pub mod validate;

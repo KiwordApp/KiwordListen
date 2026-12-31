@@ -1267,7 +1267,8 @@
         "switchBoundary": "已從 {{from}} 切換到 {{to}}",
         "switchTo": "已切換到 {{to}}",
         "switchResumed": "已繼續先前的對話",
-        "switchFresh": "已開啟新對話"
+        "switchFresh": "已開啟新對話",
+        "switchHandoff": "已帶入上文"
       },
       "permissionOptions": {
         "allowOnce": "允許一次",

@@ -378,7 +378,9 @@ function SwitchBoundary({
     : t("listen.agentChat.transcript.switchTo", { to });
   const tail = block.resumed
     ? t("listen.agentChat.transcript.switchResumed")
-    : t("listen.agentChat.transcript.switchFresh");
+    : block.handoff
+      ? t("listen.agentChat.transcript.switchHandoff")
+      : t("listen.agentChat.transcript.switchFresh");
   const label = `${head} · ${tail}`;
   return (
     <div className="flex items-center gap-3 py-1" role="separator">
