@@ -93,6 +93,9 @@ const EVENT_ACCESS: u32 = EVENT_MODIFY_STATE.0 | SYNCHRONIZATION_SYNCHRONIZE.0;
 const MONITOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const MONITOR_WINDOW: Duration = Duration::from_secs(1);
 const ENDPOINT_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// Device-mode monitor poll: how often the generic path re-resolves the
+/// default render endpoint to follow default-device changes mid-session.
+const DEVICE_MONITOR_POLL: Duration = Duration::from_millis(500);
 
 /// Receives the "every capture path failed" notice (the app broadcasts it
 /// to the UI). Fired only when the device-loopback fallback fails too.
@@ -338,6 +341,68 @@ impl AudioCaptureEngine for WinCaptureEngine {
         Ok(())
     }
 
+    async fn start_device_capture(&self, tx: mpsc::Sender<AudioChunk>) -> anyhow::Result<()> {
+        // Same slot discipline as the process path: one loopback track per
+        // engine, guard held across activation.
+        let mut slot = self.loopback.lock().await;
+        if slot.is_some() {
+            bail!("a loopback capture session is already running");
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        // Worker reports either "capture is running" or the setup failure.
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
+        let packet_event_slot = Arc::new(PacketEventSlot::default());
+        // Set by the default-device monitor on an endpoint change.
+        let switch_requested = Arc::new(AtomicBool::new(false));
+
+        let stop_for_worker = stop.clone();
+        let clock_for_worker = Arc::clone(&self.clock);
+        let switch_for_worker = Arc::clone(&switch_requested);
+        let routing_for_worker = Arc::clone(&self.routing);
+        let slot_for_worker = Arc::clone(&packet_event_slot);
+        let worker = std::thread::Builder::new()
+            .name("listen-device-loopback-capture".into())
+            .spawn(move || unsafe {
+                device_capture_worker(
+                    stop_for_worker,
+                    tx,
+                    ready_tx,
+                    clock_for_worker,
+                    routing_for_worker,
+                    switch_for_worker,
+                    slot_for_worker,
+                );
+            })
+            .map_err(|e| anyhow!("failed to spawn device loopback worker: {e}"))?;
+
+        // The worker sends as soon as the default endpoint is live.
+        ready_rx
+            .await
+            .map_err(|_| anyhow!("device loopback worker died before activation finished"))??;
+
+        // Best effort: without the monitor a device capture still records,
+        // but it no longer follows default-device changes mid-session.
+        let stop_for_monitor = stop.clone();
+        let switch_for_monitor = Arc::clone(&switch_requested);
+        let routing_for_monitor = Arc::clone(&self.routing);
+        let monitor = std::thread::Builder::new()
+            .name("listen-device-loopback-monitor".into())
+            .spawn(move || {
+                default_device_monitor(stop_for_monitor, switch_for_monitor, routing_for_monitor)
+            })
+            .map_err(|e| log::warn!("device loopback monitor unavailable: {e}"))
+            .ok();
+
+        *slot = Some(ActiveSession {
+            stop,
+            packet_event: packet_event_slot,
+            worker: Some(worker),
+            monitor,
+        });
+        Ok(())
+    }
+
     async fn start_mic_capture(&self, tx: mpsc::Sender<AudioChunk>) -> anyhow::Result<()> {
         let mut slot = self.mic.lock().await;
         if slot.is_some() {
@@ -466,6 +531,93 @@ unsafe fn capture_worker(
         }
         Err(e) => {
             let _ = ready_tx.send(Err(e));
+        }
+    }
+}
+
+/// Runs on a dedicated OS thread: captures the default render endpoint's
+/// device loopback and follows default-device changes and endpoint
+/// invalidation until `stop` or the consumer goes away. Generic Meeting
+/// sessions start here; there is no target process, so no silence
+/// detection and no far-end metering. Sends exactly one message on
+/// `ready_tx`: `Ok(())` once the first endpoint is live, or `Err` when the
+/// initial activation fails.
+unsafe fn device_capture_worker(
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<AudioChunk>,
+    ready_tx: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    clock: Arc<SessionClock>,
+    routing: Arc<StdMutex<DeviceRouting>>,
+    switch_requested: Arc<AtomicBool>,
+    packet_event_slot: Arc<PacketEventSlot>,
+) {
+    // The silence monitor would consume this; without one the counters are
+    // simply never read.
+    let activity = Arc::new(LoopbackActivity::default());
+    let mut end_ms = 0;
+    // `send` consumes the sender; kept as an option until the first live
+    // endpoint or the initial activation failure spends it.
+    let mut ready_tx = Some(ready_tx);
+    while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
+        let requested = lock_unpoisoned(&routing).requested.take();
+        switch_requested.store(false, Ordering::Relaxed);
+        match device_capture_activate(requested.as_deref()) {
+            Ok((client, capture, packet_event, actual_id)) => {
+                log::info!("listen loopback: capturing render endpoint {actual_id}");
+                // Publish the wake handle before signaling readiness: stop()
+                // may run any time after the ready reply and must SetEvent a
+                // live event, never a stale one.
+                *lock_unpoisoned(&packet_event_slot) = Some(packet_event.0 as isize);
+                lock_unpoisoned(&routing).current = Some(actual_id);
+                if let Some(ready_tx) = ready_tx.take() {
+                    // The first live endpoint resolves the start call.
+                    let _ = ready_tx.send(Ok(()));
+                }
+                let exit = run_capture_loop(
+                    &capture,
+                    &packet_event,
+                    &stop,
+                    &clock,
+                    &tx,
+                    &activity,
+                    Some(&switch_requested),
+                    &mut end_ms,
+                );
+                let _ = client.Stop();
+                retire_packet_event(&packet_event_slot, packet_event);
+                drop(capture);
+                drop(client);
+                let switched = match exit {
+                    LoopbackExit::Finished => false,
+                    LoopbackExit::Switch => true,
+                    LoopbackExit::Invalidated => {
+                        // Keep the stale endpoint ID published during the
+                        // wait so the monitor can see it differ from the
+                        // fresh default and request the switch.
+                        while !stop.load(Ordering::Relaxed)
+                            && !tx.is_closed()
+                            && !switch_requested.load(Ordering::Relaxed)
+                            && lock_unpoisoned(&routing).retarget.has_budget()
+                        {
+                            std::thread::sleep(Duration::from_millis(u64::from(STOP_POLL_MS)));
+                        }
+                        switch_requested.load(Ordering::Relaxed)
+                    }
+                };
+                lock_unpoisoned(&routing).current = None;
+                if !switched {
+                    return;
+                }
+            }
+            Err(e) => {
+                if let Some(ready_tx) = ready_tx.take() {
+                    // The initial activation failure fails the start call.
+                    let _ = ready_tx.send(Err(e));
+                } else {
+                    log::error!("listen loopback: device loopback reopen failed: {e}");
+                }
+                return;
+            }
         }
     }
 }
@@ -645,7 +797,13 @@ unsafe fn device_id(device: &IMMDevice) -> anyhow::Result<String> {
 unsafe fn device_capture_activate(
     endpoint_id: Option<&str>,
 ) -> anyhow::Result<(IAudioClient, IAudioCaptureClient, HANDLE, String)> {
-    // Phase one already initialized COM on this worker.
+    // MTA is required for the activation path; other results (S_FALSE,
+    // RPC_E_CHANGED_MODE) mean COM is already usable on this thread.
+    // Self-initializing serves both callers: the in-session fallback (phase
+    // one initialized COM already) and the standalone device-capture worker
+    // thread (fresh, never initialized).
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .map_err(|e| anyhow!("CoCreateInstance(MMDeviceEnumerator) failed: {e}"))?;
@@ -1048,6 +1206,56 @@ fn silence_monitor(
     }
 }
 
+/// Default-endpoint watcher for generic (no target process) device capture.
+/// Polls the system default render endpoint and requests a switch whenever
+/// the user changes their default output device, so a Meeting recording
+/// follows the device mid-session. Resolution failures are transient (for
+/// example during a device swap) and are retried on the next poll.
+fn default_device_monitor(
+    stop: Arc<AtomicBool>,
+    switch_requested: Arc<AtomicBool>,
+    routing: Arc<StdMutex<DeviceRouting>>,
+) {
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(DEVICE_MONITOR_POLL);
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // Re-resolve every poll: the default can change between iterations.
+        let default = (|| -> anyhow::Result<String> {
+            let enumerator: IMMDeviceEnumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }?;
+            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }?;
+            unsafe { device_id(&device) }
+        })();
+        let Ok(default) = default else {
+            continue;
+        };
+        let mut route = lock_unpoisoned(&routing);
+        if !needs_default_switch(&route, &default) {
+            continue;
+        }
+        log::info!(
+            "listen loopback: default render endpoint changed to {default}, \
+             requesting device capture switch"
+        );
+        route.requested = Some(default);
+        switch_requested.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether a freshly observed default endpoint requires a capture switch:
+/// only when a stream is pinned to a different endpoint and no identical
+/// request is already pending handoff. `current` stays published through
+/// the Invalidated wait and is briefly `None` between streams where the
+/// next activation already honors `requested`.
+fn needs_default_switch(route: &DeviceRouting, default: &str) -> bool {
+    let pending = route.requested.as_deref() == Some(default);
+    let pinned = matches!(route.current.as_deref(), Some(current) if current != default);
+    !pending && pinned
+}
+
 /// Zero-based retry delays. The first four waits total 15 seconds, leaving
 /// nineteen 15-second waits in the five-minute budget.
 fn mic_reopen_delay(attempt: u32) -> Option<Duration> {
@@ -1437,6 +1645,78 @@ mod tests {
         println!("spike: chunks={chunks} peak_rms={peak_rms}");
         assert!(chunks > 0, "no audio chunks captured from process {pid}");
         assert!(peak_rms > 0.001, "captured audio was silent (peak_rms={peak_rms})");
+    }
+
+    /// The default-device watcher only fires for a stream pinned to a
+    /// different endpoint, and never duplicates a pending switch request.
+    #[test]
+    fn default_switch_requests_require_a_pinned_mismatch() {
+        let route = |current: Option<&str>, requested: Option<&str>| DeviceRouting {
+            current: current.map(str::to_string),
+            requested: requested.map(str::to_string),
+            ..DeviceRouting::default()
+        };
+        // The user swapped the default output device mid-session.
+        assert!(needs_default_switch(&route(Some("endpoint-a"), None), "endpoint-b"));
+        // Already capturing the default: nothing to do.
+        assert!(!needs_default_switch(&route(Some("endpoint-b"), None), "endpoint-b"));
+        // A request is pending handoff to the worker: do not duplicate it.
+        assert!(!needs_default_switch(
+            &route(Some("endpoint-a"), Some("endpoint-b")),
+            "endpoint-b"
+        ));
+        // Between streams the next activation already honors `requested`.
+        assert!(!needs_default_switch(&route(None, None), "endpoint-b"));
+    }
+
+    /// Manual spike (task 2.2): the generic Meeting path binds the current
+    /// default render endpoint. Run with any audio playing on the system:
+    ///   cargo test device_loopback_spike -- --ignored --nocapture
+    /// Expected: a steady stream of raw 48 kHz stereo frames whose RMS rises
+    /// while any app plays sound; switching the default output device
+    /// mid-run keeps audio flowing from the new endpoint.
+    #[tokio::test]
+    #[ignore = "manual spike: needs a default render endpoint that is playing audio"]
+    async fn device_loopback_spike() {
+        let secs: u64 = std::env::var("LISTEN_SPIKE_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5);
+
+        let engine = WinCaptureEngine::new();
+        let (tx, mut rx) = mpsc::channel::<AudioChunk>(1024);
+        engine
+            .start_device_capture(tx)
+            .await
+            .expect("start_device_capture failed");
+
+        let duration = Duration::from_secs(secs);
+        let deadline = tokio::time::Instant::now() + duration;
+        let mut chunks = 0usize;
+        let mut peak_rms: f32 = 0.0;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, rx.recv()).await {
+                Ok(Some(chunk)) => {
+                    chunks += 1;
+                    let sum = chunk.pcm_data.iter().map(|s| s * s).sum::<f32>();
+                    let rms = (sum / chunk.pcm_data.len().max(1) as f32).sqrt();
+                    peak_rms = peak_rms.max(rms);
+                }
+                Ok(None) => break, // channel closed
+                Err(_) => break,   // deadline hit
+            }
+        }
+        engine.stop().await.expect("stop failed");
+
+        println!("spike: chunks={chunks} peak_rms={peak_rms}");
+        assert!(
+            chunks > 0,
+            "no audio chunks captured from the default endpoint"
+        );
     }
 
     #[test]

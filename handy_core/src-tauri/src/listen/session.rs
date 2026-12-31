@@ -909,14 +909,35 @@ impl SessionManager {
             // owns the loopback sender. The mic side is closed below, so the
             // mixer treats it as ended and passes the far side through.
         } else if use_loopback {
-            // Unreachable for dictation: `use_loopback` implies a pid there.
-            let pid = process_id.ok_or_else(|| {
-                anyhow::anyhow!("{mode:?} mode requires the target app's process id")
-            })?;
-            self.engine
-                .start_process_capture(pid, loopback_tx.expect("live loopback keeps its sender"))
-                .await
-                .map_err(|e| e.context("failed to start loopback capture track"))?;
+            // Meeting branches on the picked process: a pid keeps the
+            // process-tree path, no pid records the default render device's
+            // mix instead. Lecture keeps the hard pid requirement. A
+            // targeted activation failure degrades Meeting to the device
+            // track rather than failing the start (design D3).
+            let tx = loopback_tx.expect("live loopback keeps its sender");
+            if let Some(pid) = process_id {
+                // Clone keeps a sender alive for the device-track fallback:
+                // the targeted attempt consumes its copy either way.
+                if let Err(e) = self.engine.start_process_capture(pid, tx.clone()).await {
+                    if !matches!(mode, SessionMode::Meeting) {
+                        return Err(e.context("failed to start loopback capture track"));
+                    }
+                    log::warn!(
+                        "process loopback unavailable for {mode:?}; degrading to the device mix: {e:#}"
+                    );
+                    self.engine
+                        .start_device_capture(tx)
+                        .await
+                        .map_err(|e| e.context("failed to start device loopback capture track"))?;
+                }
+            } else if matches!(mode, SessionMode::Meeting) {
+                self.engine
+                    .start_device_capture(tx)
+                    .await
+                    .map_err(|e| e.context("failed to start device loopback capture track"))?;
+            } else {
+                anyhow::bail!("{mode:?} mode requires the target app's process id");
+            }
         } else {
             // No loopback track: closing the channel ends that pump cleanly.
             drop(loopback_tx);
@@ -1333,14 +1354,31 @@ impl SessionManager {
         };
         let use_mic = matches!(mode, SessionMode::Meeting | SessionMode::Dictation);
         if use_loopback {
-            // Unreachable for dictation: `use_loopback` implies a pid there.
-            let pid = process_id.ok_or_else(|| {
-                anyhow::anyhow!("{mode:?} mode requires the target app's process id")
-            })?;
-            self.engine
-                .start_process_capture(pid, loopback_tx)
-                .await
-                .map_err(|e| e.context("failed to resume loopback capture track"))?;
+            // Mirror `start_with`: Meeting branches on the saved pid (a
+            // pid-less Meeting resumes on the device mix, a targeted
+            // activation failure degrades to it), while Lecture keeps the
+            // hard pid requirement.
+            if let Some(pid) = process_id {
+                if let Err(e) = self.engine.start_process_capture(pid, loopback_tx.clone()).await {
+                    if !matches!(mode, SessionMode::Meeting) {
+                        return Err(e.context("failed to resume loopback capture track"));
+                    }
+                    log::warn!(
+                        "process loopback unavailable on resume for {mode:?}; degrading to the device mix: {e:#}"
+                    );
+                    self.engine
+                        .start_device_capture(loopback_tx)
+                        .await
+                        .map_err(|e| e.context("failed to resume device loopback capture track"))?;
+                }
+            } else if matches!(mode, SessionMode::Meeting) {
+                self.engine
+                    .start_device_capture(loopback_tx)
+                    .await
+                    .map_err(|e| e.context("failed to resume device loopback capture track"))?;
+            } else {
+                anyhow::bail!("{mode:?} mode requires the target app's process id");
+            }
         } else {
             drop(loopback_tx);
         }
@@ -2954,13 +2992,15 @@ mod tests {
 
         /// Capture engine fake: keeps the started channels open (like a real
         /// stream) until `stop` closes them, counts every call and can fail
-        /// the mic start to exercise the resume rollback.
+        /// the mic or process start to exercise the degradation paths.
         struct FakeEngine {
             process_starts: AtomicUsize,
+            device_starts: AtomicUsize,
             mic_starts: AtomicUsize,
             stops: AtomicUsize,
             last_pid: AtomicU32,
             fail_mic: AtomicBool,
+            fail_process: AtomicBool,
             live: Mutex<Vec<mpsc::Sender<AudioChunk>>>,
         }
 
@@ -2968,10 +3008,12 @@ mod tests {
             fn new() -> Arc<Self> {
                 Arc::new(Self {
                     process_starts: AtomicUsize::new(0),
+                    device_starts: AtomicUsize::new(0),
                     mic_starts: AtomicUsize::new(0),
                     stops: AtomicUsize::new(0),
                     last_pid: AtomicU32::new(0),
                     fail_mic: AtomicBool::new(false),
+                    fail_process: AtomicBool::new(false),
                     live: Mutex::new(Vec::new()),
                 })
             }
@@ -3015,8 +3057,20 @@ mod tests {
                 process_id: u32,
                 tx: mpsc::Sender<AudioChunk>,
             ) -> anyhow::Result<()> {
+                if self.fail_process.load(Ordering::SeqCst) {
+                    anyhow::bail!("process capture unavailable");
+                }
                 self.process_starts.fetch_add(1, Ordering::SeqCst);
                 self.last_pid.store(process_id, Ordering::SeqCst);
+                self.start_channel(tx);
+                Ok(())
+            }
+
+            async fn start_device_capture(
+                &self,
+                tx: mpsc::Sender<AudioChunk>,
+            ) -> anyhow::Result<()> {
+                self.device_starts.fetch_add(1, Ordering::SeqCst);
                 self.start_channel(tx);
                 Ok(())
             }
@@ -3267,29 +3321,93 @@ mod tests {
             assert_eq!(engine.mic_starts.load(Ordering::SeqCst), 2);
         }
 
-        /// Loopback modes (task 4.1/design verification) must reject a
-        /// missing PID before any capture track is created and before an
+        /// Lecture keeps its hard PID gate: a missing process id must be
+        /// rejected before any capture track is created and before an
         /// active session is installed.
         #[tokio::test]
-        async fn meeting_and_lecture_require_a_pid() {
-            for mode in [SessionMode::Meeting, SessionMode::Lecture] {
-                let engine = FakeEngine::new();
-                let (manager, _dir) = manager_with(&engine);
-                let (vad_factory, transcriber) = pipeline_deps();
-                assert!(
-                    manager
-                        .start_with(None, mode, None, None, vad_factory, transcriber, None, None, None)
-                        .await
-                        .is_err(),
-                    "{mode:?} must fail without a process id"
-                );
-                // No capture was touched, no active session remains and no
-                // active meeting row was left behind (FR-1).
-                assert_eq!(engine.process_starts.load(Ordering::SeqCst), 0);
-                assert_eq!(engine.mic_starts.load(Ordering::SeqCst), 0);
-                assert_eq!(manager.state(), SessionState::Idle);
-                assert!(manager.storage.list_meetings().unwrap().is_empty());
-            }
+        async fn lecture_requires_a_pid() {
+            let engine = FakeEngine::new();
+            let (manager, _dir) = manager_with(&engine);
+            let (vad_factory, transcriber) = pipeline_deps();
+            assert!(
+                manager
+                    .start_with(
+                        None,
+                        SessionMode::Lecture,
+                        None,
+                        None,
+                        vad_factory,
+                        transcriber,
+                        None,
+                        None,
+                        None
+                    )
+                    .await
+                    .is_err(),
+                "lecture must fail without a process id"
+            );
+            // No capture was touched, no active session remains and no
+            // active meeting row was left behind (FR-1).
+            assert_eq!(engine.process_starts.load(Ordering::SeqCst), 0);
+            assert_eq!(engine.device_starts.load(Ordering::SeqCst), 0);
+            assert_eq!(engine.mic_starts.load(Ordering::SeqCst), 0);
+            assert_eq!(manager.state(), SessionState::Idle);
+            assert!(manager.storage.list_meetings().unwrap().is_empty());
+        }
+
+        /// A pid-less Meeting records the device mix instead of a process
+        /// tree (design D2): the device loopback track starts, still paired
+        /// with the best-effort mic, and pause/resume re-enters the same
+        /// device path from the saved (absent) pid.
+        #[tokio::test]
+        async fn meeting_without_a_pid_records_the_device_mix() {
+            let engine = FakeEngine::new();
+            let (manager, _dir) = manager_with(&engine);
+            let (vad_factory, transcriber) = pipeline_deps();
+            manager
+                .start_with(
+                    None,
+                    SessionMode::Meeting,
+                    None,
+                    None,
+                    vad_factory,
+                    transcriber,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(manager.state(), SessionState::Recording);
+            assert_eq!(engine.process_starts.load(Ordering::SeqCst), 0);
+            assert_eq!(engine.device_starts.load(Ordering::SeqCst), 1);
+            assert_eq!(engine.mic_starts.load(Ordering::SeqCst), 1);
+
+            manager.pause_with().await.unwrap();
+            manager.resume_with().await.unwrap();
+            assert_eq!(manager.state(), SessionState::Recording);
+            // The device track restarted from the saved pid-less state.
+            assert_eq!(engine.device_starts.load(Ordering::SeqCst), 2);
+            assert_eq!(engine.process_starts.load(Ordering::SeqCst), 0);
+            assert_eq!(engine.mic_starts.load(Ordering::SeqCst), 2);
+            manager.stop_with().await.unwrap();
+            assert_eq!(manager.state(), SessionState::Done);
+        }
+
+        /// A targeted Meeting whose process capture fails at startup degrades
+        /// to the device mix instead of failing the session (design D3).
+        #[tokio::test]
+        async fn targeted_capture_degrades_to_the_device_mix_at_start() {
+            let engine = FakeEngine::new();
+            engine.fail_process.store(true, Ordering::SeqCst);
+            let (manager, _dir) = manager_with(&engine);
+            start_meeting(&manager).await;
+            assert_eq!(manager.state(), SessionState::Recording);
+            assert_eq!(engine.process_starts.load(Ordering::SeqCst), 0);
+            assert_eq!(engine.device_starts.load(Ordering::SeqCst), 1);
+            assert_eq!(engine.mic_starts.load(Ordering::SeqCst), 1);
+            manager.stop_with().await.unwrap();
+            assert_eq!(manager.state(), SessionState::Done);
         }
 
         /// A failing model gate (task 2.2 / FR-2, design D3) must abort the
