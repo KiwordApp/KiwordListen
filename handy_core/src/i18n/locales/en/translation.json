@@ -1570,6 +1570,46 @@
           "on": "On"
         }
       },
+      "paragraph_correction": {
+        "group": "Paragraph correction",
+        "enable": {
+          "title": "Correct transcripts automatically",
+          "description": "When enabled, finished paragraphs are re-checked for typos and homophones. Each request sends the paragraph text and your dictionary words to the selected backend; coding agents may also call remote models through their own subscription."
+        },
+        "backend": {
+          "title": "Correction backend",
+          "description": "Coding agents run locally in an isolated scratch directory; BYOK calls the post-processing provider directly.",
+          "options": {
+            "agent": "Coding agent (CLI)",
+            "byok": "API provider (BYOK)"
+          }
+        },
+        "agent": {
+          "title": "Agent",
+          "description": "Only installed agents are listed; the agent's default model is used.",
+          "placeholder": "No available agent"
+        },
+        "provider": {
+          "title": "Provider",
+          "description": "Reuses the post-processing providers and API keys."
+        },
+        "model": {
+          "title": "Model",
+          "description": "Model used for correction requests with this provider.",
+          "placeholder": "Select or type a model"
+        },
+        "template": {
+          "title": "Correction template",
+          "description": "Prompt template applied to every correction turn.",
+          "default": "Default (first template)"
+        },
+        "batch": {
+          "title": "Lines per request",
+          "description": "How many transcript lines are corrected in one request. Fewer lines react faster; more lines give the model more context.",
+          "option": "{{count}} lines"
+        },
+        "timing": "Changes apply to new sessions; a running session keeps the configuration it started with."
+      },
       "recordings": {
         "group": "Recordings",
         "save": {

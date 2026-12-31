@@ -17,7 +17,9 @@ use super::storage::{
     MeetingSummary, MergePreview, PersonDetail, PersonOverview, Space, SpeakerCandidate,
     StorageManager, SummarySection,
 };
-use crate::settings::SpeakerAttributionMode;
+use crate::settings::{
+    get_settings, write_settings, ListenCorrectionBackend, SpeakerAttributionMode,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
 pub struct ListenSpeakersChangedEvent {
@@ -197,6 +199,9 @@ pub fn get_listen_transcript_page(
                     end_ms: s.end_ms,
                     text: s.text,
                     speaker: s.speaker_name.or(s.speaker_label),
+                    // History rows are persisted too, so corrections can
+                    // address them by the same stable id.
+                    segment_id: Some(s.id),
                 })
                 .collect()
         })
@@ -872,6 +877,89 @@ pub fn set_listen_mic_gate(
     gated: bool,
 ) -> Result<(), String> {
     manager.set_mic_gate(&app, gated).map_err(|e| e.to_string())
+}
+
+// Paragraph-correction settings writers. Each one mirrors the plain
+// `change_*_setting` pattern used across the app: read, patch one field,
+// persist. `listen_correction_prompts` has no writer because templates are
+// read-only in the UI (they share the post-processing prompt store).
+#[tauri::command]
+#[specta::specta]
+pub fn change_listen_correction_enabled_setting(
+    app: AppHandle, enabled: bool,
+) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    settings.listen_correction_enabled = enabled;
+    write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_listen_correction_backend_setting(
+    app: AppHandle, backend: ListenCorrectionBackend,
+) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    settings.listen_correction_backend = backend;
+    write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_listen_correction_agent_id_setting(
+    app: AppHandle, agent_id: String,
+) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    settings.listen_correction_agent_id = agent_id;
+    write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_listen_correction_provider_id_setting(
+    app: AppHandle, provider_id: String,
+) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    settings.listen_correction_provider_id = provider_id;
+    write_settings(&app, settings);
+    Ok(())
+}
+
+/// Replaces the whole per-provider model override map; the settings UI always
+/// edits one entry on top of the current map, so a full swap stays atomic.
+#[tauri::command]
+#[specta::specta]
+pub fn change_listen_correction_models_setting(
+    app: AppHandle, models: std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    settings.listen_correction_models = models;
+    write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_listen_correction_selected_prompt_setting(
+    app: AppHandle, prompt_id: Option<String>,
+) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    settings.listen_correction_selected_prompt_id = prompt_id;
+    write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_listen_correction_batch_lines_setting(
+    app: AppHandle, lines: u32,
+) -> Result<(), String> {
+    let mut settings = get_settings(&app);
+    settings.listen_correction_batch_lines = lines;
+    write_settings(&app, settings);
+    Ok(())
 }
 
 #[cfg(test)]

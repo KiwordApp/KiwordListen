@@ -11,6 +11,7 @@ import type {
   SpeakerAttributionMode,
   VadBackend,
   LanguageDetectionMode,
+  ListenCorrectionBackend,
 } from "@/bindings";
 import { commands } from "@/bindings";
 import { notify } from "@/stores/noticeStore";
@@ -226,6 +227,27 @@ const settingUpdaters: {
     commands.changeLanguageDetectionSetting(value as LanguageDetectionMode),
   language_detection_window_secs: (value) =>
     commands.changeLanguageDetectionWindowSetting(value as number),
+  // Paragraph-correction settings persist through dedicated backend writers.
+  listen_correction_enabled: (value) =>
+    commands.changeListenCorrectionEnabledSetting(value as boolean),
+  listen_correction_backend: (value) =>
+    commands.changeListenCorrectionBackendSetting(
+      value as ListenCorrectionBackend,
+    ),
+  listen_correction_agent_id: (value) =>
+    commands.changeListenCorrectionAgentIdSetting(value as string),
+  listen_correction_provider_id: (value) =>
+    commands.changeListenCorrectionProviderIdSetting(value as string),
+  listen_correction_models: (value) =>
+    commands.changeListenCorrectionModelsSetting(
+      value as Record<string, string>,
+    ),
+  listen_correction_selected_prompt_id: (value) =>
+    commands.changeListenCorrectionSelectedPromptSetting(
+      value as string | null,
+    ),
+  listen_correction_batch_lines: (value) =>
+    commands.changeListenCorrectionBatchLinesSetting(value as number),
 };
 
 export const useSettingsStore = create<SettingsStore>()(

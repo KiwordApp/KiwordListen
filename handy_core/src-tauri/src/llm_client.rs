@@ -715,11 +715,118 @@ pub async fn fetch_models(
     Ok(models)
 }
 
+/// Wire-level test helpers shared with sibling modules' tests: one-shot TCP
+/// mocks answering exactly one HTTP request, plus provider constructors.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::settings::{PostProcessApiFormat, PostProcessProvider};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    pub fn provider(id: &str, base_url: &str) -> PostProcessProvider {
+        PostProcessProvider {
+            id: id.to_string(),
+            label: id.to_string(),
+            base_url: base_url.to_string(),
+            allow_base_url_edit: true,
+            models_endpoint: None,
+            supports_structured_output: false,
+            api_format: PostProcessApiFormat::OpenAi,
+        }
+    }
+
+    pub fn anthropic_format_provider(base_url: &str) -> PostProcessProvider {
+        PostProcessProvider {
+            api_format: PostProcessApiFormat::Anthropic,
+            ..provider("custom", base_url)
+        }
+    }
+
+    /// Reads one full HTTP request off the stream: headers up to the
+    /// `\r\n\r\n` boundary, then exactly `Content-Length` body bytes. HTTP
+    /// clients split headers and body across TCP segments, so a single
+    /// `read` call routinely truncates larger request bodies.
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let body_start = loop {
+            if let Some(start) = buffer
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                break start + 4;
+            }
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                // Peer closed early; return whatever arrived.
+                return String::from_utf8_lossy(&buffer).to_string();
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        };
+        let headers = String::from_utf8_lossy(&buffer[..body_start]).to_ascii_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let request_end = body_start + content_length;
+        while buffer.len() < request_end {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8_lossy(&buffer).to_string()
+    }
+
+    pub async fn serve_one_response(status: &str, body: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        format!("http://{address}")
+    }
+
+    /// Like `serve_one_response`, but the captured raw request text is sent
+    /// back over the channel before the response is written, so a test can
+    /// assert on the endpoint path, auth headers and body it produced.
+    pub async fn serve_capture_request(
+        status: &str,
+        body: &str,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let _ = sender.send(request);
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        (format!("http://{address}"), receiver)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{anthropic_format_provider, provider, serve_one_response};
     use super::*;
     use std::fmt;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Debug)]
     struct TestError {
@@ -741,25 +848,6 @@ mod tests {
         }
     }
 
-    fn provider(id: &str, base_url: &str) -> PostProcessProvider {
-        PostProcessProvider {
-            id: id.to_string(),
-            label: id.to_string(),
-            base_url: base_url.to_string(),
-            allow_base_url_edit: true,
-            models_endpoint: None,
-            supports_structured_output: false,
-            api_format: PostProcessApiFormat::OpenAi,
-        }
-    }
-
-    fn anthropic_format_provider(base_url: &str) -> PostProcessProvider {
-        PostProcessProvider {
-            api_format: PostProcessApiFormat::Anthropic,
-            ..provider("custom", base_url)
-        }
-    }
-
     fn request_json(reasoning: ReasoningParams) -> Value {
         let request = ChatCompletionRequest {
             model: "test-model".to_string(),
@@ -772,24 +860,6 @@ mod tests {
             reasoning,
         };
         serde_json::to_value(&request).unwrap()
-    }
-
-    async fn serve_one_response(status: &str, body: &str) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0_u8; 2048];
-            let _ = stream.read(&mut request).await.unwrap();
-            stream.write_all(response.as_bytes()).await.unwrap();
-        });
-
-        format!("http://{address}")
     }
 
     #[test]

@@ -2080,6 +2080,66 @@ async setListenMicGate(gated: boolean) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async changeListenCorrectionEnabledSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_listen_correction_enabled_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeListenCorrectionBackendSetting(backend: ListenCorrectionBackend) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_listen_correction_backend_setting", { backend }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeListenCorrectionAgentIdSetting(agentId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_listen_correction_agent_id_setting", { agentId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeListenCorrectionProviderIdSetting(providerId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_listen_correction_provider_id_setting", { providerId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Replaces the whole per-provider model override map; the settings UI always
+ * edits one entry on top of the current map, so a full swap stays atomic.
+ */
+async changeListenCorrectionModelsSetting(models: Partial<{ [key in string]: string }>) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_listen_correction_models_setting", { models }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeListenCorrectionSelectedPromptSetting(promptId: string | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_listen_correction_selected_prompt_setting", { promptId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeListenCorrectionBatchLinesSetting(lines: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_listen_correction_batch_lines_setting", { lines }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Toggle the overlay between the compact Pill and the expanded transcript
  * panel. The pill's edge stays anchored and the panel grows away from it —
@@ -2140,6 +2200,7 @@ historyUpdatePayload: HistoryUpdatePayload,
 listenAgentChatEvent: ListenAgentChatEvent,
 listenLoopbackSilentEvent: ListenLoopbackSilentEvent,
 listenMicGateEvent: ListenMicGateEvent,
+listenSegmentUpdated: ListenSegmentUpdated,
 listenSessionStateEvent: ListenSessionStateEvent,
 listenSpeakerActiveEvent: ListenSpeakerActiveEvent,
 listenSpeakerAttributionEvent: ListenSpeakerAttributionEvent,
@@ -2161,6 +2222,7 @@ historyUpdatePayload: "history-update-payload",
 listenAgentChatEvent: "listen-agent-chat-event",
 listenLoopbackSilentEvent: "listen-loopback-silent-event",
 listenMicGateEvent: "listen-mic-gate-event",
+listenSegmentUpdated: "listen-segment-updated",
 listenSessionStateEvent: "listen-session-state-event",
 listenSpeakerActiveEvent: "listen-speaker-active-event",
 listenSpeakerAttributionEvent: "listen-speaker-attribution-event",
@@ -2521,7 +2583,44 @@ save_recordings?: boolean;
  * startup sweep prunes recordings older than this and never touches the
  * meeting or its transcript.
  */
-retention_days?: number | null }
+retention_days?: number | null; 
+/**
+ * Listen meeting transcript correction (async, paragraph-level). Off by
+ * default; when on, finalized segments are rewritten through the chosen
+ * backend and replace the stored lines in place. Dictation never reads
+ * these fields — it keeps using the `post_process_*` ones.
+ */
+listen_correction_enabled?: boolean; 
+/**
+ * Agent CLI vs BYOK HTTP for the correction turn.
+ */
+listen_correction_backend?: ListenCorrectionBackend; 
+/**
+ * Agent catalog id used when the backend is `Agent` (e.g. "claude").
+ */
+listen_correction_agent_id?: string; 
+/**
+ * Post-process provider id reused when the backend is `Byok`.
+ */
+listen_correction_provider_id?: string; 
+/**
+ * Per-provider model override for the correction backend.
+ */
+listen_correction_models?: Partial<{ [key in string]: string }>; 
+/**
+ * Correction prompt templates, mirroring `post_process_prompts`.
+ */
+listen_correction_prompts?: LLMPrompt[]; 
+/**
+ * Selected template id; `None` means the first template.
+ */
+listen_correction_selected_prompt_id?: string | null; 
+/**
+ * Target transcript lines merged into one correction batch. Store the raw
+ * value; read through `listen_correction_batch_lines_clamped`, which
+ * enforces the 1-8 range.
+ */
+listen_correction_batch_lines?: number }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 /**
  * One meeting's saved recording (D4): the FLAC file on disk plus the metadata
@@ -2956,6 +3055,21 @@ seq: number;
  */
 event: AgentEvent }
 /**
+ * Which backend family rewrites Listen transcript segments. Coding CLI agents
+ * reuse their own app login; BYOK calls an OpenAI/Anthropic-compatible
+ * endpoint with the post-process API key storage.
+ */
+export type ListenCorrectionBackend = 
+/**
+ * Local coding CLI agent (Codex / Claude Code) in an isolated,
+ * tool-free turn.
+ */
+"agent" | 
+/**
+ * BYOK provider via `llm_client::send_chat_completion`.
+ */
+"byok"
+/**
  * Broadcast when the meeting app is audibly playing but every capture path
  * failed: process loopback stayed digitally silent and the device-loopback
  * fallback could not be activated, so the other participants are not being
@@ -2977,6 +3091,14 @@ gated: boolean;
  * false for manual user toggles.
  */
 auto_suspended: boolean }
+/**
+ * A committed correction replaced one segment's text (design decision 2).
+ * The UI replaces the stored caption by `segment_id`; the payload is the
+ * final stored text, so duplicate deliveries are idempotent. If the
+ * meeting is reopened the UI must re-read from the database, which is
+ * the single source of truth — there is no original-text copy.
+ */
+export type ListenSegmentUpdated = { meeting_id: number; segment_id: number; text: string }
 /**
  * Session state broadcast to the status overlay webview and the main
  * window; mirrors the shape of upstream `StreamPhaseEvent`.
@@ -3035,7 +3157,14 @@ export type ListenSpeakersChangedEvent = { meeting_id: number }
  * absolute wall-clock epoch ms (the meeting's `started_at` plus the capture
  * offset), matching what is persisted, so UIs render a real clock time.
  */
-export type ListenTranscriptEvent = { meeting_id: number; start_ms: number; end_ms: number; text: string; speaker?: string | null }
+export type ListenTranscriptEvent = { meeting_id: number; start_ms: number; end_ms: number; text: string; speaker?: string | null; 
+/**
+ * Stable row id the caption is bound to (design decision 2), so the
+ * UI can match later `ListenSegmentUpdated` replacements to this
+ * caption. Absent for paths that have not persisted the row yet;
+ * omitted on the wire for event compatibility with older frontends.
+ */
+segment_id?: number | null }
 /**
  * Segment transcription failure broadcast (design D4); the Meeting/Lecture
  * UI shows the latest failure as an inline error strip instead of silence.

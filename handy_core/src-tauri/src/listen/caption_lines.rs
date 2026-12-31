@@ -148,7 +148,7 @@ fn is_terminal(c: char) -> bool {
 /// terminals ("?!", "……") and closing quotes/brackets. A '.' counts only when
 /// it ends the text or precedes whitespace and does not follow a digit, so
 /// "3.5" and "3." waiting for its decimals stay open.
-fn sentence_end(text: &str) -> Option<usize> {
+pub(crate) fn sentence_end(text: &str) -> Option<usize> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     for (k, &(i, c)) in chars.iter().enumerate() {
         if !is_terminal(c) {

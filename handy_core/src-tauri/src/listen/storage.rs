@@ -834,6 +834,42 @@ impl StorageManager {
         Ok(())
     }
 
+    /// Conditionally replace one segment's text with a committed correction
+    /// (design decision 2). The single UPDATE is atomic: it succeeds only
+    /// while the meeting, row, timestamps, speaker and expected current text
+    /// all still match, so a result that raced a user edit, a delete or a
+    /// reprocessed row is discarded instead of overwriting newer state.
+    /// The FTS index follows through the `segments_fts_update` trigger
+    /// (NFR-4). Returns whether the correction landed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_meeting_segment_correction(
+        &self,
+        meeting_id: i64,
+        row_id: i64,
+        start_ms: i64,
+        end_ms: i64,
+        speaker_id: Option<i64>,
+        expected_text: &str,
+        corrected_text: &str,
+    ) -> Result<bool> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE segments SET text = ?7
+             WHERE id = ?2 AND meeting_id = ?1 AND start_ms = ?3
+               AND end_ms = ?4 AND speaker_id IS ?5 AND text = ?6",
+            rusqlite::params![
+                meeting_id,
+                row_id,
+                start_ms,
+                end_ms,
+                speaker_id,
+                expected_text,
+                corrected_text,
+            ],
+        )?;
+        Ok(updated == 1)
+    }
+
     /// Mark a meeting finished once every accepted segment is persisted
     /// (task 1.1). The row must exist; completing an unknown id is an error
     /// instead of a silent no-op.
@@ -3322,6 +3358,130 @@ mod tests {
         assert_eq!(seg.end_ms, 2500);
         assert_eq!(mgr.search_meetings("second half").unwrap().len(), 1);
         assert!(mgr.merge_meeting_segment(9999, "x", 1).is_err());
+    }
+
+    /// Conditional correction update (design decision 2): a result lands
+    /// only while the meeting, row, timestamps, speaker and expected text
+    /// all still match; duplicates, user edits, deletes and reopened
+    /// meetings all discard it, the FTS index follows the UPDATE trigger,
+    /// and exactly one copy of the body text exists afterwards.
+    #[test]
+    fn correction_updates_only_while_the_row_still_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        let speaker = mgr.ensure_speaker("Ada").unwrap();
+        let input = SegmentInput {
+            speaker_id: Some(speaker),
+            ..segment("we use cloud code", 1000)
+        };
+        let row = mgr.append_meeting_segment(meeting, &input).unwrap();
+
+        // The happy path replaces the text once; a single copy of the body
+        // exists afterwards (no original-text cache anywhere).
+        let landed = mgr
+            .apply_meeting_segment_correction(
+                meeting, row, 1000, 2000, Some(speaker),
+                "we use cloud code", "we use Claude Code.",
+            )
+            .unwrap();
+        assert!(landed);
+        let detail = mgr.get_meeting(meeting).unwrap().unwrap();
+        assert_eq!(detail.segments.len(), 1);
+        assert_eq!(detail.segments[0].text, "we use Claude Code.");
+        // FTS follows the UPDATE trigger: new words are searchable and the
+        // pre-correction ones are gone.
+        assert_eq!(mgr.search_meetings("Claude").unwrap().len(), 1);
+        assert!(mgr.search_meetings("cloud").unwrap().is_empty());
+
+        // A duplicate delivery is idempotent: the expected text no longer
+        // matches, so the second apply reports false and changes nothing.
+        let again = mgr
+            .apply_meeting_segment_correction(
+                meeting, row, 1000, 2000, Some(speaker),
+                "we use cloud code", "we use Claude Code.",
+            )
+            .unwrap();
+        assert!(!again);
+        assert_eq!(
+            mgr.get_meeting(meeting).unwrap().unwrap().segments[0].text,
+            "we use Claude Code."
+        );
+
+        // A user edit between request and commit makes the stale result a
+        // no-op; the edited text survives untouched.
+        mgr.merge_meeting_segment(row, "user edited text", 2000)
+            .unwrap();
+        let stale = mgr
+            .apply_meeting_segment_correction(
+                meeting, row, 1000, 2000, Some(speaker),
+                "we use Claude Code.", "late model text",
+            )
+            .unwrap();
+        assert!(!stale);
+        assert_eq!(
+            mgr.get_meeting(meeting).unwrap().unwrap().segments[0].text,
+            "user edited text"
+        );
+
+        // A deleted row can never be resurrected by a late result; since
+        // AUTOINCREMENT ids are never reused, this also covers a meeting
+        // deleted and reopened as a new row.
+        let other = mgr.create_active_meeting("meeting", "t2", 0).unwrap();
+        let doomed = mgr
+            .append_meeting_segment(other, &segment("doomed", 0))
+            .unwrap();
+        mgr.delete_meeting(other).unwrap();
+        let resurrect = mgr
+            .apply_meeting_segment_correction(
+                other, doomed, 0, 1000, None, "doomed", "undead",
+            )
+            .unwrap();
+        assert!(!resurrect);
+
+        // A mismatched meeting, timestamps or speaker also refuse to land.
+        let wrong_meeting = mgr
+            .apply_meeting_segment_correction(
+                meeting + 100, row, 1000, 2000, Some(speaker),
+                "user edited text", "x",
+            )
+            .unwrap();
+        assert!(!wrong_meeting);
+        let wrong_time = mgr
+            .apply_meeting_segment_correction(
+                meeting, row, 1000, 9999, Some(speaker),
+                "user edited text", "x",
+            )
+            .unwrap();
+        assert!(!wrong_time);
+        let wrong_speaker = mgr
+            .apply_meeting_segment_correction(
+                meeting, row, 1000, 2000, None, "user edited text", "x",
+            )
+            .unwrap();
+        assert!(!wrong_speaker);
+
+        // An injected UPDATE failure aborts atomically: the stored text is
+        // unchanged and no partial state exists.
+        mgr.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_update BEFORE UPDATE ON segments
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        assert!(mgr
+            .apply_meeting_segment_correction(
+                meeting, row, 1000, 2000, Some(speaker),
+                "user edited text", "never lands",
+            )
+            .is_err());
+        mgr.conn()
+            .execute_batch("DROP TRIGGER reject_update")
+            .unwrap();
+        assert_eq!(
+            mgr.get_meeting(meeting).unwrap().unwrap().segments[0].text,
+            "user edited text"
+        );
     }
 
     /// Cancelling discards the active row and every segment written for it

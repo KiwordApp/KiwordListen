@@ -67,15 +67,21 @@ impl VoiceRows {
 
     fn write(&self, line: &Line, previous: Option<&MergeState>) -> Result<MergeState> {
         let unknown = self.storage.unknown_speaker_id();
-        let state = |seg: &SessionSegment, row_id, cluster_key| MergeState {
+        // The snapshot's row_speaker_id and wall-clock span must mirror
+        // what the write path stores (the cluster's id or None while
+        // unnamed, epoch-relative ms), or the correction queue's
+        // conditional UPDATE would never match.
+        let state = |seg: &SessionSegment, row_id, cluster_key, row_speaker_id, row_start_ms, row_end_ms| MergeState {
             row_id, track_id: seg.track_id, cluster_key, speaker_id: unknown,
+            row_speaker_id,
             chapter_title: seg.chapter_title.clone(), start_ms: seg.start_ms,
-            end_ms: seg.end_ms, text: seg.text.clone(),
+            end_ms: seg.end_ms, row_start_ms, row_end_ms, text: seg.text.clone(),
         };
         let Some(label) = &line.label else {
             // Never merge a provisional line. Its eventual pieces may have different owners.
             let row = self.storage.append_meeting_segment(self.meeting, &line.input)?;
-            let tail = state(&line.segment, row, None);
+            let tail = state(&line.segment, row, None, line.input.speaker_id,
+                line.input.start_ms, line.input.end_ms);
             self.emit(&tail, line.fallback.clone());
             return Ok(tail);
         };
@@ -113,7 +119,8 @@ impl VoiceRows {
                     _ => {
                         let replace = if i == 0 { line.replace } else { None };
                         let row = Cluster::write_segment(tx, self.meeting, &input, Some(&cluster), replace)?;
-                        state(&seg, row, Some(cluster.cluster_key))
+                        state(&seg, row, Some(cluster.cluster_key), cluster.speaker_id,
+                            input.start_ms, input.end_ms)
                     }
                 };
                 rows.push((next.clone(), cluster.display_name));
@@ -134,6 +141,8 @@ impl VoiceRows {
             let _ = ListenTranscriptEvent {
                 meeting_id: self.meeting, start_ms: self.epoch + row.start_ms as i64,
                 end_ms: self.epoch + row.end_ms as i64, text: row.text.clone(), speaker,
+                // Stable row id so corrections address this caption later.
+                segment_id: Some(row.row_id),
             }.emit(app);
         }
     }
@@ -219,7 +228,10 @@ impl VoiceRows {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::super::TrackId;
+    use super::super::paragraph::{ParagraphBreaker, SpeakerKey};
     use super::*;
     use crate::listen::voice::window::LinePiece;
 
@@ -383,5 +395,118 @@ mod tests {
         f.rows.retry().unwrap();
         assert_eq!(f.persisted(), [row("Speaker 1", "kept words")]);
         assert!(!f.rows.needs_retry());
+    }
+
+    /// Mirrors the collector's paragraph wiring (session.rs, design decision
+    /// 1): a pause/identity close runs before the write so the line starts a
+    /// fresh paragraph, and the full-paragraph close runs after the write so
+    /// the closing line stays inside the paragraph it fills.
+    fn accept_with_breaker(
+        f: &mut Fixture, breaker: &mut ParagraphBreaker,
+        start_ms: u64, end_ms: u64, text: &str, line_label: Option<LineLabel>,
+    ) {
+        let key = line_label.as_ref().and_then(|l| l.pieces.last())
+            .map(|p| SpeakerKey::Cluster(p.cluster_key.clone()))
+            .unwrap_or(SpeakerKey::Unknown);
+        if breaker.on_line(Instant::now(), TrackId::Loopback, None, key, start_ms) {
+            f.last = None;
+        }
+        f.accept(start_ms, end_ms, text, line_label);
+        if breaker.after_write(text, end_ms) {
+            f.last = None;
+        }
+    }
+
+    #[test]
+    fn the_closing_line_merges_but_no_line_extends_a_closed_paragraph() {
+        let mut f = fixture();
+        let mut b = ParagraphBreaker::new(2);
+        accept_with_breaker(&mut f, &mut b, 0, 3000, "first.", Some(label(&[(0, 3000, "s0", 1)])));
+        // The second line fills the paragraph (target 2 + sentence end) and
+        // still merges into it — the closing line belongs to its paragraph.
+        // No space before "second." is the shared join_segment_texts rule
+        // (a space only between alphanumeric chars), not a merge bug.
+        accept_with_breaker(&mut f, &mut b, 3500, 6000, "second.", Some(label(&[(3500, 6000, "s0", 1)])));
+        assert_eq!(f.persisted(), [row("Speaker 1", "first.second.")]);
+        // The paragraph is closed: the same speaker's next line starts a
+        // fresh row instead of extending it.
+        accept_with_breaker(&mut f, &mut b, 6500, 9000, "third.", Some(label(&[(6500, 9000, "s0", 1)])));
+        assert_eq!(f.persisted(), [
+            row("Speaker 1", "first.second."),
+            row("Speaker 1", "third."),
+        ]);
+        // The fresh paragraph is open again; its tail tracks the new row.
+        let tail = f.last.as_ref().unwrap();
+        assert_eq!(tail.cluster_key.as_deref(), Some("s0"));
+        assert_eq!(tail.text, "third.");
+    }
+
+    #[test]
+    fn a_speech_pause_starts_a_fresh_row_for_the_same_speaker() {
+        let mut f = fixture();
+        let mut b = ParagraphBreaker::new(5);
+        accept_with_breaker(&mut f, &mut b, 0, 1000, "before the pause.", Some(label(&[(0, 1000, "s0", 1)])));
+        // 2.5 s of audio silence closes the paragraph before the write, so
+        // the same speaker's next line cannot extend it.
+        accept_with_breaker(&mut f, &mut b, 3500, 5000, "after it.", Some(label(&[(3500, 5000, "s0", 1)])));
+        assert_eq!(f.persisted(), [
+            row("Speaker 1", "before the pause."),
+            row("Speaker 1", "after it."),
+        ]);
+    }
+
+    #[test]
+    fn a_failed_line_retries_fresh_and_never_merges_into_later_rows() {
+        let mut f = fixture();
+        let mut b = ParagraphBreaker::new(5);
+        f.storage.conn().execute_batch("CREATE TRIGGER reject_insert BEFORE INSERT ON segments
+            BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+        accept_with_breaker(&mut f, &mut b, 0, 3000, "kept words", Some(label(&[(0, 3000, "s0", 1)])));
+        assert!(f.persisted().is_empty());
+        assert!(f.last.is_none());
+        // The failed write leaves no tail, so the same speaker's next line
+        // starts a fresh row instead of extending the lost one.
+        f.storage.conn().execute_batch("DROP TRIGGER reject_insert").unwrap();
+        accept_with_breaker(&mut f, &mut b, 3500, 6000, "later words", Some(label(&[(3500, 6000, "s0", 1)])));
+        assert_eq!(f.persisted(), [row("Speaker 1", "later words")]);
+        // The stop-time retry persists the failed line as its own row.
+        f.rows.retry().unwrap();
+        assert_eq!(f.persisted(), [
+            row("Speaker 1", "kept words"),
+            row("Speaker 1", "later words"),
+        ]);
+        assert!(!f.rows.needs_retry());
+    }
+
+    #[test]
+    fn late_attribution_after_a_close_replaces_rows_without_reopening() {
+        let mut f = fixture();
+        let mut b = ParagraphBreaker::new(1);
+        // Provisional lines never merge (unknown never aggregates); the
+        // sentence end closes the paragraph with the second line.
+        accept_with_breaker(&mut f, &mut b, 0, 3000, "held words", None);
+        accept_with_breaker(&mut f, &mut b, 3500, 6000, "more words.", None);
+        assert_eq!(f.persisted(), [
+            row("Unknown Speaker", "held words"),
+            row("Unknown Speaker", "more words."),
+        ]);
+        // Both labels arrive out of order, after the close; each replaces
+        // its provisional row in place.
+        f.rows.correct((3500, 6000), label(&[(3500, 6000, "s0", 1)]), &mut f.last);
+        f.rows.correct((0, 3000), label(&[(0, 3000, "s0", 1)]), &mut f.last);
+        assert_eq!(f.persisted(), [
+            row("Speaker 1", "held words"),
+            row("Speaker 1", "more words."),
+        ]);
+        // The corrections do not resurrect the closed paragraph: the same
+        // speaker's next line starts a fresh row instead of merging into the
+        // corrected tail, and the closed tail stays cleared.
+        accept_with_breaker(&mut f, &mut b, 6500, 8000, "after close.", Some(label(&[(6500, 8000, "s0", 1)])));
+        assert_eq!(f.persisted(), [
+            row("Speaker 1", "held words"),
+            row("Speaker 1", "more words."),
+            row("Speaker 1", "after close."),
+        ]);
+        assert!(f.last.is_none());
     }
 }

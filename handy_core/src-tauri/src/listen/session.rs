@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use chrono::{Local, Utc};
 use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, watch};
 
 use crate::actions::process_transcription_output;
 use crate::adapters::{AudioCaptureEngine, AudioChunk, MeetingObserver, SpeakerEvent, SpeakerSignal};
@@ -38,6 +38,7 @@ use crate::managers::transcription::{
 use crate::settings::{get_settings, SpeakerAttributionMode};
 
 use super::audio_recorder::{self, AudioRecorder};
+use super::correction_queue::{CorrectionQueue, SealedParagraph};
 use super::mixer::{MixerTapFrame, TAP_CHANNEL_FRAMES, TrackMixer};
 use super::side_tap::{Side, SideTap};
 use super::speaker::{self, SIDE_MARGIN_MS, FarEndActivity, SpeakerTimeline};
@@ -50,7 +51,9 @@ use super::voice::profiles;
 use super::voice::window::{LINE_PRE_MARGIN_MS, LINE_POST_MARGIN_MS};
 
 mod auto_names;
+mod paragraph;
 mod voice_rows;
+use paragraph::{ParagraphBreaker, SpeakerKey};
 use voice_rows::{CollectorRetry, VoiceRows};
 
 /// Blocking model-availability gate run by `start_with` before any capture
@@ -248,6 +251,26 @@ pub struct ListenTranscriptEvent {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    /// Stable row id the caption is bound to (design decision 2), so the
+    /// UI can match later `ListenSegmentUpdated` replacements to this
+    /// caption. Absent for paths that have not persisted the row yet;
+    /// omitted on the wire for event compatibility with older frontends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_id: Option<i64>,
+}
+
+/// A committed correction replaced one segment's text (design decision 2).
+/// The UI replaces the stored caption by `segment_id`; the payload is the
+/// final stored text, so duplicate deliveries are idempotent. If the
+/// meeting is reopened the UI must re-read from the database, which is
+/// the single source of truth — there is no original-text copy.
+#[derive(
+    Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type, tauri_specta::Event,
+)]
+pub struct ListenSegmentUpdated {
+    pub meeting_id: i64,
+    pub segment_id: i64,
+    pub text: String,
 }
 
 /// Segment transcription failure broadcast (design D4); the Meeting/Lecture
@@ -477,6 +500,15 @@ struct ActiveSession {
     /// the file could not be created. One per session (not per epoch), so a
     /// recording spans a pause; `stop` finalizes it and `cancel` discards it.
     recorder: Option<Arc<AudioRecorder>>,
+    /// Per-meeting background paragraph-correction queue; `None` when
+    /// correction is off. The session's clone exists so `cancel` can revoke
+    /// queued and in-flight turns; the collector holds its own clone and
+    /// keeps enqueueing while it runs (design decision 4).
+    correction_queue: Option<CorrectionQueue>,
+    /// Signals the collector to seal the open paragraph at the pause/resume
+    /// boundary: recording after a resume starts a fresh paragraph. Always
+    /// created; a seal without correction enabled is a harmless no-op.
+    correction_seal: watch::Sender<()>,
 }
 
 pub struct SessionManager {
@@ -1103,6 +1135,29 @@ impl SessionManager {
             app.cloned(),
             live_identity, Arc::clone(&self.storage), meeting_id,
         );
+        // Paragraph mode is decided once at session start (design decision 5).
+        // The queue handle is cloned into the session slot so `cancel` can
+        // revoke queued and in-flight turns; the collector's copy keeps
+        // enqueueing while it runs, and the workers drain the backlog after
+        // every handle is gone — nobody waits on a model (design decision 4).
+        let (breaker, correction_queue) = app
+            .filter(|app| get_settings(app).listen_correction_enabled)
+            .map(|app| {
+                let settings = get_settings(app);
+                (
+                    Some(ParagraphBreaker::new(
+                        settings.listen_correction_batch_lines_clamped() as usize,
+                    )),
+                    Some(CorrectionQueue::spawn(
+                        Some(app.clone()),
+                        Arc::clone(&self.storage),
+                        meeting_id,
+                        settings.listen_correction_backend,
+                    )),
+                )
+            })
+            .unwrap_or((None, None));
+        let (correction_seal, seal_rx) = watch::channel(());
         let collector = spawn_collector(
             app.cloned(),
             mode,
@@ -1118,6 +1173,9 @@ impl SessionManager {
             line_wait_for(import_feed),
             import_pacer,
             pipeline_rx,
+            breaker,
+            correction_queue.clone(),
+            seal_rx,
         );
         let pumps = match &pipeline {
             SessionPipeline::Segmented(session) => spawn_frame_pumps(
@@ -1184,11 +1242,20 @@ impl SessionManager {
                     vad_factory: vad_factory_keep,
                     side_tap,
                     recorder: pending_recorder.take(),
+                    correction_queue: correction_queue.clone(),
+                    correction_seal,
                 });
                 false
             }
         };
         if race_lost {
+            // The collector was already spawned but the session never took
+            // ownership: revoke its correction work (the meeting row below
+            // is deleted, so no queued turn could commit anyway) and let
+            // the dropping handles end the queue workers.
+            if let Some(queue) = &correction_queue {
+                queue.cancel();
+            }
             // Remove the active row so no orphaned in-progress meeting
             // stays visible to the MCP server, then roll capture back. A
             // streaming source must be cancelled explicitly, otherwise its
@@ -1439,6 +1506,10 @@ impl SessionManager {
                         .expect("Paused -> Recording is a legal transition");
                     active.pumps = pumps;
                     active.bridge = pending_bridge.take();
+                    // New paragraph after a resume (design decision 4): the
+                    // collector seals once the lines produced before the
+                    // pause have been absorbed (checked after each event).
+                    let _ = active.correction_seal.send(());
                     None
                 }
             }
@@ -1498,6 +1569,7 @@ impl SessionManager {
             pipeline_tx,
             side_tap,
             recorder,
+            correction_queue,
         ) = {
             let mut guard = self.lock();
             let active = guard
@@ -1525,6 +1597,7 @@ impl SessionManager {
                 active.pipeline_tx.take(),
                 Arc::clone(&active.side_tap),
                 active.recorder.clone(),
+                active.correction_queue.take(),
             )
         };
 
@@ -1563,6 +1636,11 @@ impl SessionManager {
                 log::warn!("listen collector task ended abnormally: {e}");
             }
         }
+        // The collector sealed and enqueued the tail before exiting, so the
+        // session's queue clone is no longer needed (design decision 4):
+        // dropping it — without cancel — lets the workers drain everything
+        // already queued and exit, while stop itself never waits on a model.
+        drop(correction_queue);
 
         // Persist everything the live collector failed to append (design
         // §Failure Policy): the pipeline is fully drained, so no new final
@@ -1676,6 +1754,14 @@ impl SessionManager {
         let active = { self.lock().take() };
         let _ = self.engine.stop().await;
         if let Some(active) = active {
+            // Revoke queued and in-flight correction turns first (design
+            // decision 4): the meeting row and its segments are deleted
+            // below, so a surviving result could never commit and would
+            // only waste a model call. The cancel flag also makes enqueue
+            // refuse if the collector races ahead before its abort lands.
+            if let Some(queue) = active.correction_queue.as_ref() {
+                queue.cancel();
+            }
             for task in active.observer_tasks {
                 task.abort();
             }
@@ -2206,13 +2292,24 @@ struct MergeState {
     /// DB row the next continuation is merged into.
     row_id: i64,
     track_id: TrackId,
+    /// Speaker identity used by `accepts` merge checks; `unknown` for
+    /// unattributed rows.
     speaker_id: i64,
+    /// Speaker id as actually stored on the DB row (`None` for unnamed
+    /// clusters), mirrored into correction snapshots so their conditional
+    /// UPDATE can match the row.
+    row_speaker_id: Option<i64>,
     cluster_key: Option<String>,
     chapter_title: Option<String>,
     /// Session-relative span of the merged unit (the row keeps wall-clock
     /// ms; the live event and gap checks run on relative ms, P1).
     start_ms: u64,
     end_ms: u64,
+    /// Wall-clock span as stored on the DB row, mirrored into correction
+    /// snapshots so their conditional UPDATE can match the row as it is
+    /// on disk.
+    row_start_ms: i64,
+    row_end_ms: i64,
     /// Merged text so far, mirrored into the live event on every extension.
     text: String,
 }
@@ -2231,6 +2328,23 @@ impl MergeState {
             && same_speaker
             && input.chapter_title == self.chapter_title
             && self.text.chars().count() + segment.text.chars().count() <= MAX_MERGED_ROW_CHARS
+    }
+}
+
+/// Hands the currently open paragraph to the background correction queue
+/// and closes the merge state. Only called where the breaker seals a
+/// paragraph, so the queue always exists with it. The snapshot mirrors the
+/// stored row exactly: the queue's conditional UPDATE can only land while
+/// nothing about the row changed since this moment (design decision 4).
+fn seal_for_correction(queue: Option<&CorrectionQueue>, last: &mut Option<MergeState>) {
+    if let (Some(queue), Some(state)) = (queue, last.take()) {
+        queue.enqueue(SealedParagraph {
+            row_id: state.row_id,
+            speaker_id: state.row_speaker_id,
+            start_ms: state.row_start_ms,
+            end_ms: state.row_end_ms,
+            text: state.text.clone(),
+        });
     }
 }
 
@@ -2256,6 +2370,9 @@ fn spawn_collector(
     line_wait: Duration,
     import_pacer: Option<Arc<super::import::ImportPacer>>,
     mut pipeline_rx: mpsc::Receiver<PipelineEvent>,
+    mut breaker: Option<ParagraphBreaker>,
+    correction_queue: Option<CorrectionQueue>,
+    mut seal_rx: watch::Receiver<()>,
 ) -> tokio::task::JoinHandle<()> {
     let unknown_id = storage.unknown_speaker_id();
     tokio::spawn(async move {
@@ -2272,12 +2389,30 @@ fn spawn_collector(
         // Newest segment end seen (session-relative): where open mic spans are cut when
         // the clusters are scored against the UIA mic state.
         let mut newest_end_ms = 0u64;
+        // A resume asked for a paragraph seal (design decision 4). It is
+        // applied only after every line produced before the pause has been
+        // absorbed, so the trailing lines join the paragraph they belong to
+        // and the first line after the resume starts a fresh row.
+        let mut seal_pending = false;
         loop {
             let event = tokio::select! {
                 next = pipeline_rx.recv() => match next { Some(event) => event, None => break },
+                // The seal sender lives in the session slot; its drop at
+                // stop/cancel surfaces as an Err, which is fine to treat as
+                // a seal request — the paragraph being open at stop is
+                // sealed right after the loop anyway.
+                _ = seal_rx.changed() => {
+                    seal_pending = true;
+                    continue;
+                }
                 _ = tick.tick(), if on => {
                     if let Some(engine) = &identity {
                         voice.drain(engine, &mut last);
+                    }
+                    // The 10 s paragraph deadline closes exactly once: once
+                    // closed nothing is open, so a racing tick is a no-op.
+                    if breaker.as_mut().is_some_and(|b| b.close_overdue(Instant::now())) {
+                        seal_for_correction(correction_queue.as_ref(), &mut last);
                     }
                     continue;
                 }
@@ -2391,10 +2526,66 @@ fn spawn_collector(
                         }
                         if voice_line {
                             voice.collect_rewrites(identity.as_ref().unwrap());
+                            // The same paragraph breaker as the plain path
+                            // (design decision 1); the voiceprint identity is
+                            // the label's tail cluster key. A pause or
+                            // identity close runs before the write so the
+                            // line starts a fresh paragraph.
+                            let mut close = false;
+                            if let Some(b) = breaker.as_mut() {
+                                let key = label.as_ref().and_then(|l| l.pieces.last())
+                                    .map(|p| SpeakerKey::Cluster(p.cluster_key.clone()))
+                                    .unwrap_or(SpeakerKey::Unknown);
+                                close = b.on_line(
+                                    Instant::now(), segment.track_id,
+                                    segment.chapter_title.as_deref(), key, segment.start_ms,
+                                );
+                            }
+                            if close {
+                                seal_for_correction(correction_queue.as_ref(), &mut last);
+                            }
+                            // Capture the closing-line data before accept
+                            // moves the segment; the full-paragraph close
+                            // runs after the write (after_write contract),
+                            // so only the next line starts a fresh row.
+                            let closing_text = segment.text.clone();
+                            let closing_end_ms = segment.end_ms;
                             voice.accept(segment, input, speaker_name, label, &mut last);
                             voice.drain(identity.as_ref().unwrap(), &mut last);
+                            if breaker
+                                .as_mut()
+                                .is_some_and(|b| b.after_write(&closing_text, closing_end_ms))
+                            {
+                                seal_for_correction(correction_queue.as_ref(), &mut last);
+                            }
                             continue;
                         }
+                        // The same paragraph breaker as the voiceprint path
+                        // (design decision 1): a pause or identity close
+                        // before the write forces a fresh row; the
+                        // full-paragraph close after it (below) keeps the
+                        // next line from extending this paragraph, so merging
+                        // never crosses a closed paragraph boundary.
+                        let mut close = false;
+                        if let Some(b) = breaker.as_mut() {
+                            let speaker = match input.speaker_id {
+                                Some(id) if id != unknown_id => SpeakerKey::Uia(id),
+                                _ => SpeakerKey::Unknown,
+                            };
+                            close = b.on_line(
+                                Instant::now(), segment.track_id,
+                                input.chapter_title.as_deref(), speaker, segment.start_ms,
+                            );
+                        }
+                        if close {
+                            seal_for_correction(correction_queue.as_ref(), &mut last);
+                        }
+                        // Capture the closing-line data before the write
+                        // branches move the segment; the full-paragraph
+                        // close runs after the write (after_write contract),
+                        // so only the next line starts a fresh row.
+                        let closing_text = segment.text.clone();
+                        let closing_end_ms = segment.end_ms;
                         match last.as_mut() {
                             Some(state) if state.accepts(&segment, &input, unknown_id, None) => {
                                 // Same speaker continues the row: extend it
@@ -2427,6 +2618,9 @@ fn spawn_collector(
                                             end_ms: started_at + segment.end_ms as i64,
                                             text: merged_text,
                                             speaker: speaker_name.clone(),
+                                            // The caption already has a stable
+                                            // row; corrections address it by id.
+                                            segment_id: Some(state.row_id),
                                         }
                                         .emit(app);
                                     }
@@ -2451,6 +2645,7 @@ fn spawn_collector(
                                                 end_ms: started_at + segment.end_ms as i64,
                                                 text: input.text.clone(),
                                                 speaker: speaker_name.clone(),
+                                                segment_id: Some(row_id),
                                             }
                                             .emit(app);
                                         }
@@ -2461,9 +2656,12 @@ fn spawn_collector(
                                             speaker_id: input
                                                 .speaker_id
                                                 .unwrap_or(unknown_id),
+                                            row_speaker_id: input.speaker_id,
                                             chapter_title: input.chapter_title.clone(),
                                             start_ms: segment.start_ms,
                                             end_ms: segment.end_ms,
+                                            row_start_ms: input.start_ms,
+                                            row_end_ms: input.end_ms,
                                             text: input.text,
                                         });
                                     }
@@ -2476,6 +2674,15 @@ fn spawn_collector(
                                     }
                                 }
                             }
+                        }
+                        // The line that fills the paragraph belongs to it
+                        // (after_write contract); only the next line starts
+                        // a fresh row.
+                        if breaker
+                            .as_mut()
+                            .is_some_and(|b| b.after_write(&closing_text, closing_end_ms))
+                        {
+                            seal_for_correction(correction_queue.as_ref(), &mut last);
                         }
                     }
                 }
@@ -2502,8 +2709,29 @@ fn spawn_collector(
                     }
                 }
             }
+            // A pending resume seal applies once nothing else is queued:
+            // the pause already stopped line production, so an empty
+            // channel means every trailing line was absorbed. More events
+            // keep the seal pending for the next round; a closed channel
+            // leaves it to the stop path right after the loop.
+            if seal_pending {
+                match pipeline_rx.try_recv() {
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        seal_for_correction(correction_queue.as_ref(), &mut last);
+                        seal_pending = false;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {}
+                    Ok(_) => {}
+                }
+            }
         }
-        // The collector is done: release any Import feed still pacing on a
+        // The collector is done: stop drained the pipeline channel until it
+        // closed, so whatever paragraph was open at stop is complete — seal
+        // it for correction. Enqueueing returns immediately; the queue
+        // workers drain the backlog without anyone waiting on a model
+        // (design decision 4).
+        seal_for_correction(correction_queue.as_ref(), &mut last);
+        // Release any Import feed still pacing on a
         // head this loop will never advance again (stop/cancel mid-import).
         if let Some(pacer) = &import_pacer {
             pacer.finish();
@@ -3943,10 +4171,13 @@ mod tests {
                 row_id: 1,
                 track_id: TrackId::Loopback,
                 speaker_id: 3,
+                row_speaker_id: Some(3),
                 cluster_key: None,
                 chapter_title: None,
                 start_ms: 0,
                 end_ms: 10_000,
+                row_start_ms: 0,
+                row_end_ms: 10_000,
                 text: "first".into(),
             }
         }
