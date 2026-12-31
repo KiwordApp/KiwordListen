@@ -6,7 +6,7 @@
   "homepage": "https://www.kiword.app/listen",
   "repository": {
     "type": "git",
-    "url": "https://github.com/KiwordApp/KiwordListen.git"
+    "url": "git+https://github.com/KiwordApp/KiwordListen.git"
   },
   "os": [
     "win32"
