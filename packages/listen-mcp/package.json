@@ -1,6 +1,6 @@
 {
   "name": "@kiwordapp/listen-mcp",
-  "version": "0.1.10",
+  "version": "0.1.12",
   "description": "Local MCP server for Kiword Listen meeting transcripts",
   "license": "MIT",
   "homepage": "https://www.kiword.app/listen",
@@ -19,6 +19,6 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@kiwordapp/listen-mcp-win32-x64": "0.1.10"
+    "@kiwordapp/listen-mcp-win32-x64": "0.1.12"
   }
 }
