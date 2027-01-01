@@ -1094,10 +1094,14 @@ impl SessionManager {
         // off just means this meeting has no audio.
         let recorder = match app.map(|app| get_settings(app).save_recordings).unwrap_or(true) {
             true => {
-                let path = self
-                    .storage
-                    .audio_dir()
-                    .join(format!("meeting-{meeting_id}.flac"));
+                // File names carry the meeting's stable uuid (spec:
+                // meeting-{uuid}.flac) so identities survive sync; fall back
+                // to the row id if the lookup fails so recording keeps working.
+                let file_name = match self.storage.meeting_uuid(meeting_id) {
+                    Ok(Some(uuid)) => format!("meeting-{uuid}.flac"),
+                    _ => format!("meeting-{meeting_id}.flac"),
+                };
+                let path = self.storage.audio_dir().join(file_name);
                 match AudioRecorder::spawn(&path) {
                     Ok(recorder) => Some(Arc::new(recorder)),
                     Err(e) => {
@@ -3967,21 +3971,27 @@ mod tests {
             assert_eq!(meetings[0].segment_count, 3);
         }
 
-        /// Cancel discards the active row together with everything already
-        /// persisted for it (task 1.4).
+        /// Cancel tombstones the active row; everything already persisted
+        /// for it stays behind for sync (task 4.1).
         #[tokio::test]
-        async fn cancel_removes_the_active_row() {
+        async fn cancel_tombstones_the_active_row() {
             let engine = FakeEngine::new();
             let (manager, _dir) = manager_with(&engine);
             start_dictation(&manager).await;
-            assert_eq!(manager.storage.list_meetings().unwrap().len(), 1);
+            let id = manager.storage.list_meetings().unwrap()[0].id;
 
             engine.send_speech_seconds(31);
             manager.cancel_with().await;
-            assert!(
-                manager.storage.list_meetings().unwrap().is_empty(),
-                "cancel must remove the active row and its segments"
-            );
+            let deleted: bool = manager
+                .storage
+                .conn()
+                .query_row(
+                    "SELECT deleted_at IS NOT NULL FROM meetings WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(deleted, "cancel must tombstone the active row");
         }
 
         // ---- App exit while a session is live (tray Quit) ----

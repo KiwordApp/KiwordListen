@@ -1137,7 +1137,10 @@ async deleteListenMeeting(meetingId: number) : Promise<Result<null, string>> {
 /**
  * Copy an inserted image into the meeting's attachment directory and return
  * the relative reference the note stores (change
- * `add-listen-note-attachments`; design: the backend owns the path).
+ * `add-listen-note-attachments`; design: the backend owns the path). The
+ * same save generates the logical file manifest row (design: manifest rows
+ * are written on attachment save); a meeting that refuses the manifest
+ * leaves no orphan file.
  */
 async saveListenNoteAttachment(meetingId: number, fileName: string, bytes: number[]) : Promise<Result<string, string>> {
     try {

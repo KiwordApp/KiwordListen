@@ -9,7 +9,9 @@ use super::{join_segment_texts, ListenTranscriptEvent, MergeState, SessionSegmen
 use crate::listen::commands::speakers_changed;
 use crate::listen::line_split::split_line_text;
 use crate::listen::side_tap::Side;
-use crate::listen::storage::{Cluster, SegmentInput, StorageManager};
+use crate::listen::storage::{
+    bump_meeting_revision, ensure_live_meeting, Cluster, SegmentInput, StorageManager,
+};
 use crate::listen::voice::identity::{Diarization, LineLabel, SpeakerIdentity};
 
 type Span = (u64, u64);
@@ -88,6 +90,7 @@ impl VoiceRows {
 
         let texts = split_line_text(&line.segment.text, line.segment.start_ms, line.segment.end_ms, &label.pieces);
         let rows = self.storage.transaction(|tx| {
+            ensure_live_meeting(tx, self.meeting)?;
             let mut rows = Vec::new();
             let mut tail = previous.cloned();
             // A manual merge can happen between consecutive collector writes.
@@ -111,8 +114,9 @@ impl VoiceRows {
                         prev.text = join_segment_texts(&[prev.text, seg.text]);
                         prev.end_ms = seg.end_ms;
                         anyhow::ensure!(tx.execute("UPDATE segments SET text=?2, end_ms=?3,
-                            is_overlapping=is_overlapping OR ?4 WHERE id=?1 AND meeting_id=?5",
-                            rusqlite::params![prev.row_id, prev.text, input.end_ms, input.is_overlapping, self.meeting])? == 1,
+                            is_overlapping=is_overlapping OR ?4, updated_at=?6 WHERE id=?1 AND meeting_id=?5",
+                            rusqlite::params![prev.row_id, prev.text, input.end_ms, input.is_overlapping,
+                                self.meeting, crate::listen::migrations::now_ms()])? == 1,
                             "segment {} not found", prev.row_id);
                         prev
                     }
@@ -127,6 +131,7 @@ impl VoiceRows {
                 tail = Some(next);
             }
             anyhow::ensure!(!rows.is_empty(), "voice label has no text pieces");
+            bump_meeting_revision(tx, self.meeting)?;
             Ok(rows)
         })?;
         for (row, name) in &rows {

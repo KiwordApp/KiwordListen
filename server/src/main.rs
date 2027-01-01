@@ -564,6 +564,8 @@ impl ListenServer {
 
         let mut clauses: Vec<String> = Vec::new();
         let mut params: Vec<SqlValue> = Vec::new();
+        // Tombstoned meetings drop out of every listing.
+        clauses.push("m.deleted_at IS NULL".into());
         match req.status.unwrap_or(MeetingStatusFilter::All) {
             MeetingStatusFilter::Completed => clauses.push("m.ended_at IS NOT NULL".into()),
             MeetingStatusFilter::Live => clauses.push("m.ended_at IS NULL".into()),
@@ -806,7 +808,7 @@ impl ListenServer {
                 .prepare(
                     "SELECT m.id, m.title, m.started_at, m.ended_at, mp.spoke \
                      FROM meeting_participants mp JOIN meetings m ON m.id = mp.meeting_id \
-                     WHERE mp.person_id = ?1 \
+                     WHERE mp.person_id = ?1 AND m.deleted_at IS NULL \
                      ORDER BY m.started_at DESC LIMIT ?2",
                 )
                 .map_err(query_err)?;
@@ -834,7 +836,7 @@ impl ListenServer {
                      t.requester_text, t.due_at, \
                      m.id, m.title, m.started_at \
                      FROM resolved_tasks t JOIN meetings m ON m.id = t.meeting_id \
-                     WHERE t.status = 'open' \
+                     WHERE t.status = 'open' AND m.deleted_at IS NULL \
                        AND (t.assignee_person_id = ?1 OR t.requester_person_id = ?1) \
                      ORDER BY m.started_at DESC, t.position ASC, t.id ASC LIMIT ?2",
                 )
@@ -869,7 +871,7 @@ impl ListenServer {
                      FROM meeting_participants a \
                      JOIN meeting_participants b \
                        ON b.meeting_id = a.meeting_id AND b.person_id <> a.person_id \
-                     JOIN meetings m ON m.id = a.meeting_id \
+                     JOIN meetings m ON m.id = a.meeting_id AND m.deleted_at IS NULL \
                      JOIN people pb ON pb.id = b.person_id AND pb.kind = 'person' AND pb.is_self = 0 \
                      WHERE a.person_id = ?1 \
                      GROUP BY b.person_id ORDER BY meetings DESC, last_met DESC LIMIT ?2",
@@ -1005,7 +1007,8 @@ impl ListenServer {
                      FROM person_companies pc \
                      JOIN meeting_participants mp ON mp.person_id = pc.person_id \
                      JOIN meetings m ON m.id = mp.meeting_id \
-                     WHERE pc.domain = ?1 ORDER BY m.started_at DESC LIMIT ?2",
+                     WHERE pc.domain = ?1 AND m.deleted_at IS NULL \
+                     ORDER BY m.started_at DESC LIMIT ?2",
                 )
                 .map_err(query_err)?;
             let rows: Vec<serde_json::Value> = stmt
@@ -1030,7 +1033,7 @@ impl ListenServer {
                      t.requester_text, t.due_at, \
                      m.id, m.title, m.started_at \
                      FROM resolved_tasks t JOIN meetings m ON m.id = t.meeting_id \
-                     WHERE t.status = 'open' \
+                     WHERE t.status = 'open' AND m.deleted_at IS NULL \
                        AND t.assignee_person_id IN \
                            (SELECT person_id FROM person_companies WHERE domain = ?1) \
                      ORDER BY m.started_at DESC, t.position ASC, t.id ASC LIMIT ?2",
@@ -1120,6 +1123,7 @@ impl ListenServer {
                      JOIN segments s ON s.id = f.rowid \
                      JOIN meetings m ON m.id = s.meeting_id \
                      WHERE segments_fts MATCH ?1 AND m.mode != 'dictation' \
+                       AND m.deleted_at IS NULL \
                      ORDER BY m.started_at DESC LIMIT ?2",
                 )
                 .map_err(query_err)?;
@@ -1145,6 +1149,7 @@ impl ListenServer {
                      JOIN resolved_listen_segments s ON s.id = f.rowid \
                      JOIN meetings m ON m.id = s.meeting_id \
                      WHERE segments_fts MATCH ?1 AND s.meeting_id = ?2 \
+                       AND m.deleted_at IS NULL \
                      ORDER BY s.start_ms ASC LIMIT 1",
                 )
                 .map_err(query_err)?;
@@ -1181,7 +1186,8 @@ impl ListenServer {
         let sql = format!(
             "SELECT id, title, mode, started_at, ended_at, {column} \
              FROM meetings \
-             WHERE mode != 'dictation' AND {column} LIKE ?1 ESCAPE '\\' \
+             WHERE mode != 'dictation' AND deleted_at IS NULL \
+               AND {column} LIKE ?1 ESCAPE '\\' \
              ORDER BY started_at DESC LIMIT ?2"
         );
         let mut stmt = conn.prepare(&sql).map_err(query_err)?;
@@ -1220,11 +1226,20 @@ impl ListenServer {
         Parameters(req): Parameters<OverviewRequest>,
     ) -> Result<CallToolResult, McpError> {
         let conn = self.open_db()?;
-        let (title, mode, started_at, ended_at): (String, String, i64, Option<i64>) = conn
+        // One gate does both jobs: a tombstoned (or unknown) meeting reads as
+        // not found, and the uuid names its attachment directory (task 4.3).
+        let (title, mode, started_at, ended_at, meeting_uuid): (
+            String,
+            String,
+            i64,
+            Option<i64>,
+            String,
+        ) = conn
             .query_row(
-                "SELECT title, mode, started_at, ended_at FROM meetings WHERE id = ?1",
+                "SELECT title, mode, started_at, ended_at, uuid FROM meetings \
+                 WHERE id = ?1 AND deleted_at IS NULL",
                 rusqlite::params![req.meeting_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .map_err(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => {
@@ -1259,7 +1274,7 @@ impl ListenServer {
         let (scratchpad, attachments) = match attachment_root(&self.db_path) {
             Some(root) => (
                 scratchpad.map(|note| resolve_note_attachments(&note, &root)),
-                list_meeting_attachments(&root, req.meeting_id),
+                list_meeting_attachments(&root, &meeting_uuid),
             ),
             None => (scratchpad, Vec::new()),
         };
@@ -1374,7 +1389,7 @@ impl ListenServer {
     ) -> Result<CallToolResult, McpError> {
         let conn = self.open_db()?;
         conn.query_row(
-            "SELECT 1 FROM meetings WHERE id = ?1",
+            "SELECT 1 FROM meetings WHERE id = ?1 AND deleted_at IS NULL",
             rusqlite::params![req.meeting_id],
             |_| Ok(()),
         )
@@ -1492,55 +1507,67 @@ impl ListenServer {
     ) -> Result<CallToolResult, McpError> {
         let mut conn = self.open_db()?;
         ensure_task_schema(&conn)?;
-        // Reject an unknown meeting before touching anything.
-        let exists: bool = conn
+        // Resolve every item into rows up front so a bad item never writes
+        // partial data (all-or-nothing on the transaction below).
+        let rows = plan_task_rows(&conn, req.meeting_id, &req.items)?;
+
+        // Immediate: take the write lock up front so the tombstone check and
+        // the task writes commit as one unit a concurrent delete cannot slip
+        // into (spec: a late write must not resurrect a deleted meeting).
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(busy_or_query_err)?;
+        let alive: Option<bool> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meetings WHERE id = ?1)",
-                rusqlite::params![req.meeting_id],
+                "SELECT deleted_at IS NULL FROM meetings WHERE id = ?1",
+                [req.meeting_id],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(query_err)?;
-        if !exists {
+        if alive != Some(true) {
             return Err(McpError::invalid_params(
                 format!("meeting {} not found", req.meeting_id),
                 None,
             ));
         }
-        // Resolve every item into rows up front so a bad item never writes
-        // partial data (all-or-nothing on the transaction below).
-        let rows = plan_task_rows(&conn, req.meeting_id, &req.items)?;
-
-        let tx = conn.transaction().map_err(busy_or_query_err)?;
-        for row in &rows {
-            tx.execute(
-                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, assignee_cluster_key, \
-                 assignee_text, requester_id, requester_cluster_key, requester_text, status, due_at, position) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
-                 ON CONFLICT(meeting_id, item_key) DO UPDATE SET \
-                 text = excluded.text, assignee_id = excluded.assignee_id, \
-                 assignee_cluster_key = excluded.assignee_cluster_key, \
-                 assignee_text = excluded.assignee_text, requester_id = excluded.requester_id, \
-                 requester_cluster_key = excluded.requester_cluster_key, \
-                 requester_text = excluded.requester_text, status = excluded.status, \
-                 due_at = excluded.due_at, position = excluded.position",
-                rusqlite::params![
-                    row.meeting_id,
-                    row.item_key,
-                    row.text,
-                    row.assignee_id,
-                    row.assignee_cluster_key,
-                    row.assignee_text,
-                    row.requester_id,
-                    row.requester_cluster_key,
-                    row.requester_text,
-                    row.status,
-                    row.due_at,
-                    row.position,
-                ],
-            )
-            .map_err(query_err)?;
+        // A replay of the last write (the stored rows already match) must
+        // leave the sync-tracking columns alone, so only write and bump the
+        // revision when the planned rows actually differ (spec: same content
+        // changes no timestamps).
+        if rows != read_task_rows(&tx, req.meeting_id)? {
+            for row in &rows {
+                tx.execute(
+                    "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, assignee_cluster_key, \
+                     assignee_text, requester_id, requester_cluster_key, requester_text, status, due_at, position) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                     ON CONFLICT(meeting_id, item_key) DO UPDATE SET \
+                     text = excluded.text, assignee_id = excluded.assignee_id, \
+                     assignee_cluster_key = excluded.assignee_cluster_key, \
+                     assignee_text = excluded.assignee_text, requester_id = excluded.requester_id, \
+                     requester_cluster_key = excluded.requester_cluster_key, \
+                     requester_text = excluded.requester_text, status = excluded.status, \
+                     due_at = excluded.due_at, position = excluded.position",
+                    rusqlite::params![
+                        row.meeting_id,
+                        row.item_key,
+                        row.text,
+                        row.assignee_id,
+                        row.assignee_cluster_key,
+                        row.assignee_text,
+                        row.requester_id,
+                        row.requester_cluster_key,
+                        row.requester_text,
+                        row.status,
+                        row.due_at,
+                        row.position,
+                    ],
+                )
+                .map_err(query_err)?;
+            }
+            delete_stale_tasks(&tx, req.meeting_id, &rows)?;
+            bump_meeting_revision(&tx, req.meeting_id)?;
         }
-        delete_stale_tasks(&tx, req.meeting_id, &rows)?;
         tx.commit().map_err(busy_or_query_err)?;
 
         Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -1564,19 +1591,41 @@ impl ListenServer {
     ) -> Result<bool, McpError> {
         // The caller passes a fixed column name, never user input.
         debug_assert!(column == "enhanced_summary");
-        let conn = self.open_db()?;
-        let affected = conn
+        let mut conn = self.open_db()?;
+        let tx = conn.transaction().map_err(busy_or_query_err)?;
+        // A same-value rewrite (an agent replaying its last write) leaves the
+        // revision untouched, and the deleted_at guard keeps a tombstoned
+        // meeting from ever matching (spec: late writes fail untouched).
+        let changed = tx
             .execute(
-                &format!("UPDATE meetings SET {column} = ?1 WHERE id = ?2"),
+                &format!(
+                    "UPDATE meetings SET {column} = ?1 \
+                     WHERE id = ?2 AND {column} IS NOT ?1 AND deleted_at IS NULL"
+                ),
                 rusqlite::params![json, meeting_id],
             )
             .map_err(busy_or_query_err)?;
-        if affected == 0 {
-            return Err(McpError::invalid_params(
-                format!("meeting {meeting_id} not found"),
-                None,
-            ));
+        if changed == 0 {
+            // Same stored value: fine as long as the meeting is alive.
+            // Unknown and tombstoned ids read as the documented not-found.
+            let alive: Option<bool> = tx
+                .query_row(
+                    "SELECT deleted_at IS NULL FROM meetings WHERE id = ?1",
+                    [meeting_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(query_err)?;
+            if alive != Some(true) {
+                return Err(McpError::invalid_params(
+                    format!("meeting {meeting_id} not found"),
+                    None,
+                ));
+            }
+            return Ok(json.is_some());
         }
+        bump_meeting_revision(&tx, meeting_id)?;
+        tx.commit().map_err(busy_or_query_err)?;
         Ok(json.is_some())
     }
 }
@@ -1773,10 +1822,11 @@ fn resolve_note_attachments(note: &str, root: &Path) -> String {
 }
 
 /// Every file in a meeting's attachment directory as `{ fileName, path }`,
-/// sorted by name. A missing directory reads as an empty list, so a meeting
-/// without attachments is not an error.
-fn list_meeting_attachments(root: &Path, meeting_id: i64) -> Vec<serde_json::Value> {
-    let Ok(entries) = std::fs::read_dir(root.join(meeting_id.to_string())) else {
+/// sorted by name. The directory is keyed by the meeting's uuid, matching the
+/// desktop app's storage layout. A missing directory reads as an empty list,
+/// so a meeting without attachments is not an error.
+fn list_meeting_attachments(root: &Path, meeting_uuid: &str) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(root.join(meeting_uuid)) else {
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
@@ -1842,6 +1892,7 @@ const SQL_RECENT_SEGMENTS: &str = "SELECT s.start_ms, s.end_ms, \
      s.is_overlapping, s.text \
      FROM resolved_listen_segments s \
      JOIN meetings m ON m.id = s.meeting_id AND m.mode = 'meeting' \
+       AND m.deleted_at IS NULL \
      WHERE s.start_ms >= ?1 \
      ORDER BY s.start_ms ASC \
      LIMIT ?2";
@@ -1968,6 +2019,7 @@ const ITEM_KEY_SEP: char = '\u{1f}';
 
 /// One `tasks` row ready to be upserted, already resolved to a person id or a
 /// voice cluster of the meeting (or left as free text).
+#[derive(PartialEq)]
 struct TaskRow {
     meeting_id: i64,
     item_key: String,
@@ -1978,7 +2030,7 @@ struct TaskRow {
     requester_id: Option<i64>,
     requester_cluster_key: Option<String>,
     requester_text: Option<String>,
-    status: &'static str,
+    status: String,
     due_at: Option<i64>,
     position: i64,
 }
@@ -2059,7 +2111,7 @@ fn plan_task_rows(
                 requester_id,
                 requester_cluster_key,
                 requester_text,
-                status: item.status.as_str(),
+                status: item.status.as_str().to_string(),
                 due_at,
                 position,
             });
@@ -2191,6 +2243,61 @@ fn delete_stale_tasks(
     Ok(())
 }
 
+/// Read the meeting's stored task rows in write order (position, then id) so
+/// a replay of the last write can be detected before touching anything.
+fn read_task_rows(
+    tx: &rusqlite::Transaction<'_>,
+    meeting_id: i64,
+) -> Result<Vec<TaskRow>, McpError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT meeting_id, item_key, text, assignee_id, assignee_cluster_key, \
+             assignee_text, requester_id, requester_cluster_key, requester_text, \
+             status, due_at, position \
+             FROM tasks WHERE meeting_id = ?1 ORDER BY position, id",
+        )
+        .map_err(query_err)?;
+    let rows = stmt
+        .query_map([meeting_id], |row| {
+            Ok(TaskRow {
+                meeting_id: row.get(0)?,
+                item_key: row.get(1)?,
+                text: row.get(2)?,
+                assignee_id: row.get(3)?,
+                assignee_cluster_key: row.get(4)?,
+                assignee_text: row.get(5)?,
+                requester_id: row.get(6)?,
+                requester_cluster_key: row.get(7)?,
+                requester_text: row.get(8)?,
+                status: row.get(9)?,
+                due_at: row.get(10)?,
+                position: row.get(11)?,
+            })
+        })
+        .map_err(query_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(query_err)?;
+    Ok(rows)
+}
+
+/// Record that a meeting's local content changed: bump `sync_version`, mark
+/// the row dirty and refresh `updated_at`, mirroring the desktop app's
+/// revision tracking so MCP writes join the same sync queue. Callers run
+/// this inside their write transaction, so a rollback keeps all three fields
+/// untouched; `remote_version` and `created_at` are never written here.
+fn bump_meeting_revision(
+    tx: &rusqlite::Transaction<'_>,
+    meeting_id: i64,
+) -> Result<(), McpError> {
+    tx.execute(
+        "UPDATE meetings SET sync_version = sync_version + 1, dirty = 1, updated_at = ?2 \
+         WHERE id = ?1",
+        rusqlite::params![meeting_id, now_ms()],
+    )
+    .map_err(query_err)?;
+    Ok(())
+}
+
 /// Map one participant row to its JSON shape: who they are, whether they spoke,
 /// and whether they are a real person or a shared account.
 fn attendee_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
@@ -2238,9 +2345,13 @@ fn app_is_installed_in(app_dir: &Path) -> bool {
     app_dir.join("Listen.exe").exists() || app_dir.join("kiword-listen-mcp-server.exe").exists()
 }
 
-/// True when `people` exists but lacks `is_system`, i.e. a database built
-/// before duplicate person names were allowed. It would fail on every person
-/// query, so it is refused with the clean-upgrade guidance the app shows. A
+/// The schema version the MCP server understands. It mirrors handy_core's
+/// migration count: the server never migrates, so anything older is refused.
+const LATEST_SCHEMA_VERSION: i64 = 2;
+
+/// True when the database predates the current schema version, i.e. a
+/// migration has not finished (or never ran). It would fail on versioned
+/// queries, so it is refused with the upgrade guidance the app shows. A
 /// database without a `people` table is left to the per-tool checks so the
 /// existing "no such table" guidance stays.
 fn schema_is_outdated(db_path: &Path) -> bool {
@@ -2260,14 +2371,10 @@ fn schema_is_outdated(db_path: &Path) -> bool {
     if !has_people {
         return false;
     }
-    let has_is_system: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('people') WHERE name = 'is_system')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(true);
-    !has_is_system
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap_or(0);
+    user_version < LATEST_SCHEMA_VERSION
 }
 
 /// Installation readiness. A missing database is blamed on the app only when
@@ -2297,9 +2404,8 @@ fn install_guidance(state: InstallState, db_path: &Path, app_dir: &Path) -> Inst
              once so it creates its data, then retry.",
             db_path.display()
         ),
-        InstallState::SchemaOld => "this listen.db was created before duplicate names were allowed. \
-             Back up or delete listen.db and the listen_audio directory, then restart kiword to \
-             begin with an empty database."
+        InstallState::SchemaOld => "this listen.db has not been upgraded to the current schema \
+             version. Open Kiword Listen once so it finishes migrating, then retry."
             .to_string(),
     };
     InstallGuidance {
@@ -2471,10 +2577,17 @@ mod tests {
         );
         CREATE TABLE meetings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            uuid TEXT UNIQUE,
             mode TEXT NOT NULL,
             title TEXT NOT NULL,
             started_at INTEGER NOT NULL,
             ended_at INTEGER,
+            deleted_at INTEGER,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            sync_version INTEGER NOT NULL DEFAULT 1,
+            dirty INTEGER NOT NULL DEFAULT 1,
+            remote_version TEXT,
             user_scratchpad TEXT,
             enhanced_summary TEXT,
             calendar_event_id TEXT,
@@ -2604,6 +2717,8 @@ mod tests {
                COALESCE(t.requester_id, rc.speaker_id) AS requester_person_id,
                COALESCE(rp.name, rcp.name, 'Speaker ' || rc.display_index, t.requester_text) AS requester_name
         FROM tasks t
+        -- Tombstoned meetings drop out of every task view, like the app.
+        JOIN meetings m ON m.id = t.meeting_id AND m.deleted_at IS NULL
         LEFT JOIN people ap ON ap.id = t.assignee_id
         LEFT JOIN meeting_speakers ao ON ao.meeting_id = t.meeting_id AND ao.cluster_key = t.assignee_cluster_key
         LEFT JOIN meeting_speakers ac ON ac.meeting_id = ao.meeting_id AND ac.cluster_key = COALESCE(ao.merged_into, ao.cluster_key)
@@ -2612,6 +2727,9 @@ mod tests {
         LEFT JOIN meeting_speakers ro ON ro.meeting_id = t.meeting_id AND ro.cluster_key = t.requester_cluster_key
         LEFT JOIN meeting_speakers rc ON rc.meeting_id = ro.meeting_id AND rc.cluster_key = COALESCE(ro.merged_into, ro.cluster_key)
         LEFT JOIN people rcp ON rcp.id = rc.speaker_id;
+        -- The mirror is stamped at the version the server accepts (task 4.3);
+        -- anything older is refused by schema_is_outdated.
+        PRAGMA user_version = 2;
     ";
 
     /// Unique temp db path per call so tests never share state.
@@ -2660,9 +2778,13 @@ mod tests {
         started_at: i64,
         ended_at: Option<i64>,
     ) -> i64 {
+        // Stamp a stable uuid like the migration backfill does; the overview
+        // tool reads it to name the attachment directory.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let uuid = format!("00000000-0000-4000-8000-{:012}", NEXT.fetch_add(1, Ordering::SeqCst));
         conn.execute(
-            "INSERT INTO meetings (mode, title, started_at, ended_at) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![mode, title, started_at, ended_at],
+            "INSERT INTO meetings (uuid, mode, title, started_at, ended_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![uuid, mode, title, started_at, ended_at],
         )
         .expect("insert meeting");
         conn.last_insert_rowid()
@@ -2794,6 +2916,18 @@ mod tests {
             .find(|(_, key)| key.starts_with(needle))
             .map(|(id, _)| *id)
             .unwrap_or_else(|| panic!("no task key starts with {needle:?} in {rows:?}"))
+    }
+
+    /// Snapshot the sync-tracking columns (sync_version, dirty, updated_at)
+    /// of one meeting row.
+    fn meeting_revision(path: &std::path::Path, meeting_id: i64) -> (i64, i64, i64) {
+        let conn = Connection::open(path).expect("reopen temp db");
+        conn.query_row(
+            "SELECT sync_version, dirty, updated_at FROM meetings WHERE id = ?1",
+            [meeting_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read meeting revision")
     }
 
     /// Add a person identifier (name/email/...) as the app would.
@@ -3141,21 +3275,27 @@ mod tests {
     }
 
     #[test]
-    fn an_incompatible_pre_change_schema_is_rejected_with_reset_guidance() {
-        // A `people` table without `is_system` predates the duplicate-names
-        // change; the server must refuse it with the clean-upgrade message
-        // instead of failing later on every person query.
-        let path = temp_db_path("old-people-schema");
+    fn an_unfinished_migration_is_rejected_with_upgrade_guidance() {
+        // A database stamped below the current schema version -- mid-upgrade
+        // or never migrated -- would fail on versioned queries; the server
+        // must refuse it with the upgrade message instead. A missing `people`
+        // table still falls through to the per-tool "no such table" guidance.
+        let path = temp_db_path("unfinished-migration");
         let conn = Connection::open(&path).expect("create temp db");
         conn.execute_batch(
             "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE); \
              CREATE TABLE meetings (id INTEGER PRIMARY KEY, mode TEXT, title TEXT, \
-             started_at INTEGER, ended_at INTEGER);",
+             started_at INTEGER, ended_at INTEGER); \
+             PRAGMA user_version = 1;",
         )
-        .expect("old schema");
+        .expect("mid-migration schema");
         drop(conn);
-        let server = ListenServer::new(path);
+        assert_eq!(
+            detect_install_state(&path, &temp_app_dir("unfinished-migration-app", true)),
+            InstallState::SchemaOld
+        );
 
+        let server = ListenServer::new(path);
         let err = server
             .list_meetings(Parameters(ListMeetingsRequest {
                 start_date: None,
@@ -3167,10 +3307,180 @@ mod tests {
                 limit: None,
                 offset: None,
             }))
-            .expect_err("incompatible schema must fail");
+            .expect_err("unfinished migration must fail");
         let msg = format!("{err}").to_lowercase();
-        assert!(msg.contains("duplicate names"), "{err}");
-        assert!(msg.contains("listen_audio"), "{err}");
+        assert!(msg.contains("schema version"), "{err}");
+        assert!(msg.contains("migrating"), "{err}");
+    }
+
+    #[test]
+    fn tombstoned_meetings_drop_out_of_details_search_and_rollups() {
+        // -- Task 4.3: a deleted meeting vanishes from every MCP read path
+        // while its rows stay on disk for the desktop app.
+        let now = now_ms();
+        let mut live_id = 0i64;
+        let mut gone_id = 0i64;
+        let path = seeded_db("tombstoned-visibility", |conn| {
+            live_id = insert_meeting_titled(conn, "meeting", "Live Meeting", now - 600_000, Some(now - 300_000));
+            gone_id = insert_meeting_titled(conn, "meeting", "Deleted Meeting", now - 1_800_000, Some(now - 1_200_000));
+            conn.execute(
+                "UPDATE meetings SET uuid = ?1 WHERE id = ?2",
+                rusqlite::params!["11111111-1111-4111-8111-111111111111", gone_id],
+            )
+            .expect("stamp meeting uuid");
+            // The deleted meeting's segment lands inside a 10-minute window.
+            insert_segment(conn, gone_id, now - 300_000, now - 290_000, "deleted transcript text", Some("Alice"), None);
+            insert_segment(conn, live_id, now - 100_000, now - 90_000, "live transcript text", Some("Alice"), None);
+            let alice = person_id(conn, "Alice");
+            let bob = person_id(conn, "Bob");
+            conn.execute(
+                "INSERT INTO person_identifiers (person_id, kind, value, source, first_seen) \
+                 VALUES (?1, 'email', 'alice@corp.example', 'manual', 0)",
+                rusqlite::params![alice],
+            )
+            .expect("insert email");
+            conn.execute(
+                "INSERT INTO meeting_participants (meeting_id, person_id, spoke, source) \
+                 VALUES (?1, ?2, 1, 'voice'), (?3, ?2, 1, 'voice'), (?1, ?4, 1, 'voice')",
+                rusqlite::params![gone_id, alice, live_id, bob],
+            )
+            .expect("insert participants");
+            conn.execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, status, position) \
+                 VALUES (?1, 'k', 'follow up', 'open', 0)",
+                rusqlite::params![gone_id],
+            )
+            .expect("insert task");
+            set_meeting_text(conn, "user_scratchpad", gone_id, Some("deleted scratchpad note"));
+            // Tombstone one meeting, as the desktop app's delete flow does.
+            conn.execute(
+                "UPDATE meetings SET deleted_at = ?1 WHERE id = ?2",
+                rusqlite::params![now, gone_id],
+            )
+            .expect("tombstone meeting");
+        });
+        let server = ListenServer::new(path);
+
+        // Listing hides it; the surviving meeting keeps its segment count.
+        let meetings = list_json(
+            &server,
+            ListMeetingsRequest {
+                start_date: None,
+                end_date: None,
+                status: None,
+                mode: None,
+                folder_id: None,
+                person: None,
+                limit: None,
+                offset: None,
+            },
+        );
+        let rows = meetings["meetings"].as_array().expect("meetings array");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], serde_json::json!("Live Meeting"));
+        assert_eq!(rows[0]["segmentCount"], serde_json::json!(1));
+
+        // Details and transcript access are explicit not-found errors.
+        let err = server
+            .get_meeting_overview(Parameters(OverviewRequest { meeting_id: gone_id }))
+            .expect_err("tombstoned overview must fail");
+        assert!(format!("{err}").contains("not found"), "{err}");
+        let err = server
+            .get_transcript_segment(Parameters(TranscriptSegmentRequest {
+                meeting_id: gone_id,
+                speaker_name: None,
+                time_range: None,
+                keyword: None,
+            }))
+            .expect_err("tombstoned transcript must fail");
+        assert!(format!("{err}").contains("not found"), "{err}");
+
+        // Full-text search only surfaces the surviving meeting.
+        let value = search_json(
+            &server,
+            SearchMeetingsRequest {
+                query: "transcript".into(),
+                scope: None,
+                limit: None,
+            },
+        );
+        let hits = value["results"].as_array().expect("results array");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["meetingId"], serde_json::json!(live_id));
+        assert_eq!(hits[0]["title"], serde_json::json!("Live Meeting"));
+
+        // Scratchpad LIKE search misses the tombstone.
+        let hits = server
+            .search_meeting_column("scratchpad", "user_scratchpad", 10)
+            .expect("scratchpad search should succeed");
+        assert!(hits.is_empty());
+
+        // Task rollups drop the tombstoned meeting's items.
+        let items = action_items_json(
+            &server,
+            ListActionItemsRequest {
+                assignee: None,
+                requester: None,
+                status: None,
+                since: None,
+                limit: None,
+            },
+        );
+        assert!(items["actionItems"].as_array().expect("actionItems array").is_empty());
+
+        // Person and company rollups keep only the live meeting.
+        let person = person_json(&server, PersonRef::Name("Alice".into()));
+        let person_meetings = person["recentMeetings"].as_array().expect("meetings");
+        assert_eq!(person_meetings.len(), 1);
+        assert_eq!(person_meetings[0]["title"], "Live Meeting");
+        assert_eq!(person["openActionItems"].as_array().expect("items").len(), 0);
+        assert_eq!(person["coAttendees"].as_array().expect("co-attendees").len(), 0);
+        let company = company_json(&server, "corp.example");
+        assert_eq!(company["meetings"].as_array().expect("meetings").len(), 1);
+        assert_eq!(company["openActionItems"].as_array().expect("items").len(), 0);
+
+        // The live timeline keeps only its own segments.
+        let transcript = transcript_json(&server, Some(10));
+        let segments = transcript["segments"].as_array().expect("segments array");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0]["text"], serde_json::json!("live transcript text"));
+    }
+
+    #[test]
+    fn attachment_enumeration_follows_the_meeting_uuid_directory() {
+        // -- Task 4.3: the overview lists files from attachments/<uuid>/, the
+        // layout the desktop app writes, not the legacy per-id directory.
+        let now = now_ms();
+        let mut meeting_id = 0i64;
+        let path = seeded_db("uuid-attachments", |conn| {
+            meeting_id = insert_meeting(conn, "meeting", now - 600_000, Some(now - 300_000));
+            conn.execute(
+                "UPDATE meetings SET uuid = ?1 WHERE id = ?2",
+                rusqlite::params!["22222222-2222-4222-8222-222222222222", meeting_id],
+            )
+            .expect("stamp meeting uuid");
+            insert_segment(conn, meeting_id, now - 500_000, now - 490_000, "first", Some("Alice"), None);
+            insert_segment(conn, meeting_id, now - 400_000, now - 390_000, "second", Some("Alice"), None);
+        });
+        let uuid = "22222222-2222-4222-8222-222222222222";
+        let root = attachment_root(&path).expect("attachment root");
+        let uuid_dir = root.join(uuid);
+        std::fs::create_dir_all(&uuid_dir).expect("create uuid attachment dir");
+        std::fs::write(uuid_dir.join("note.png"), b"png").expect("write uuid attachment");
+        // A legacy id-keyed directory must no longer be picked up.
+        let legacy_dir = root.join(meeting_id.to_string());
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy attachment dir");
+        std::fs::write(legacy_dir.join("legacy.png"), b"png").expect("write legacy attachment");
+        let server = ListenServer::new(path);
+
+        let overview = overview_json(&server, meeting_id);
+        let attachments = overview["attachments"].as_array().expect("attachments array");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0]["fileName"], serde_json::json!("note.png"));
+        let listed = attachments[0]["path"].as_str().expect("path string");
+        assert!(listed.contains(uuid), "{listed}");
+        assert!(listed.ends_with("note.png"), "{listed}");
+        assert_eq!(overview["segmentCount"], serde_json::json!(2));
     }
 
     #[test]
@@ -4317,6 +4627,147 @@ mod tests {
     }
 
     #[test]
+    fn write_action_items_bump_the_meeting_revision_once_per_batch() {
+        // -- Task 4.4: a batch write joins the sync queue exactly once, no
+        // matter how many rows it lands.
+        let path = seeded_db("write-revision-batch", |conn| {
+            insert_meeting(conn, "meeting", now_ms() - 60_000, None);
+        });
+        let server = ListenServer::new(path.clone());
+        // The migration stamps fresh meetings at revision 1, dirty.
+        assert_eq!(meeting_revision(&path, 1), (1, 1, 0));
+
+        write_items(
+            &server,
+            1,
+            vec![
+                item("Send recap", Some("Ada"), ActionItemStatus::Open),
+                item("Book the room", Some("Bob"), ActionItemStatus::Open),
+                item("Draft agenda", None, ActionItemStatus::Open),
+            ],
+        );
+
+        let (version, dirty, updated_at) = meeting_revision(&path, 1);
+        assert_eq!(version, 2);
+        assert_eq!(dirty, 1);
+        assert!(updated_at > 0);
+    }
+
+    #[test]
+    fn rewriting_the_same_action_items_keeps_the_revision_untouched() {
+        // -- Task 4.4: an agent replaying its last write must not bump the
+        // revision or refresh the timestamp (spec: same content, no change).
+        let path = seeded_db("write-revision-replay", |conn| {
+            insert_meeting(conn, "meeting", now_ms() - 60_000, None);
+            insert_meeting(conn, "meeting", now_ms() - 30_000, None);
+        });
+        let server = ListenServer::new(path.clone());
+        write_items(
+            &server,
+            1,
+            vec![
+                item("Send recap", Some("Ada"), ActionItemStatus::Open),
+                item("Book the room", Some("Bob"), ActionItemStatus::Open),
+            ],
+        );
+        let before = meeting_revision(&path, 1);
+        let rows_before = task_rows(&path);
+
+        // The identical list again: no write touches the database.
+        write_items(
+            &server,
+            1,
+            vec![
+                item("Send recap", Some("Ada"), ActionItemStatus::Open),
+                item("Book the room", Some("Bob"), ActionItemStatus::Open),
+            ],
+        );
+        assert_eq!(meeting_revision(&path, 1), before);
+        assert_eq!(task_rows(&path), rows_before);
+
+        // An empty list against a meeting without tasks is also a no-op.
+        write_items(&server, 2, vec![]);
+        assert_eq!(meeting_revision(&path, 2), (1, 1, 0));
+
+        // One flipped status does count as a change and bumps the revision.
+        write_items(
+            &server,
+            1,
+            vec![
+                item("Send recap", Some("Ada"), ActionItemStatus::Done),
+                item("Book the room", Some("Bob"), ActionItemStatus::Open),
+            ],
+        );
+        let (version, dirty, updated_at) = meeting_revision(&path, 1);
+        assert_eq!(version, before.0 + 1);
+        assert_eq!(dirty, 1);
+        assert!(updated_at >= before.2);
+    }
+
+    #[test]
+    fn write_action_items_fail_against_a_tombstoned_meeting_without_changes() {
+        // -- Task 4.4: a late write racing a delete must not resurrect the
+        // meeting, touch its task rows or bump the tombstone's revision.
+        let now = now_ms();
+        let path = seeded_db("write-tombstone-race", |conn| {
+            insert_meeting(conn, "meeting", now - 60_000, None);
+        });
+        let server = ListenServer::new(path.clone());
+        write_items(&server, 1, vec![item("Send recap", Some("Ada"), ActionItemStatus::Open)]);
+        let revision_before = meeting_revision(&path, 1);
+        let rows_before = task_rows(&path);
+
+        // The desktop app tombstones the meeting, then the agent's write
+        // lands late.
+        {
+            let conn = Connection::open(&path).expect("reopen temp db");
+            conn.execute("UPDATE meetings SET deleted_at = ?1 WHERE id = 1", [now])
+                .expect("tombstone meeting");
+        }
+
+        let err = server
+            .write_meeting_action_items(Parameters(WriteActionItemsRequest {
+                meeting_id: 1,
+                items: vec![item("New task", None, ActionItemStatus::Open)],
+            }))
+            .expect_err("late write to a tombstoned meeting must fail");
+        assert!(format!("{err}").contains("not found"), "{err}");
+        assert_eq!(task_rows(&path), rows_before);
+        assert_eq!(meeting_revision(&path, 1), revision_before);
+    }
+
+    #[test]
+    fn a_failed_action_items_write_leaves_the_revision_untouched() {
+        // -- Task 4.4: an item failing validation aborts the whole write, so
+        // rows and sync-tracking columns stay exactly as before.
+        let path = seeded_db("write-revision-rollback", |conn| {
+            insert_meeting(conn, "meeting", now_ms() - 60_000, None);
+        });
+        let server = ListenServer::new(path.clone());
+        write_items(&server, 1, vec![item("Send recap", Some("Ada"), ActionItemStatus::Open)]);
+        let before = meeting_revision(&path, 1);
+
+        let err = server
+            .write_meeting_action_items(Parameters(WriteActionItemsRequest {
+                meeting_id: 1,
+                items: vec![
+                    item("Book the room", Some("Bob"), ActionItemStatus::Open),
+                    ActionItem {
+                        task: "Bad date".into(),
+                        assignee: None,
+                        assignees: None,
+                        requester: None,
+                        due: Some("03/2026".into()),
+                        status: ActionItemStatus::Open,
+                    },
+                ],
+            }))
+            .expect_err("bad due date must fail");
+        assert!(format!("{err}").contains("invalid date"), "{err}");
+        assert_eq!(meeting_revision(&path, 1), before);
+    }
+
+    #[test]
     fn action_item_status_rejects_values_outside_open_and_done() {
         assert!(serde_json::from_str::<ActionItemStatus>("\"open\"").is_ok());
         assert!(serde_json::from_str::<ActionItemStatus>("\"done\"").is_ok());
@@ -4638,11 +5089,22 @@ mod tests {
 
     #[test]
     fn overview_resolves_note_image_references_to_absolute_paths() {
+        let uuid = "22222222-2222-4222-8222-222222222222";
         let (dir, path) = seeded_db_in_own_dir("overview-attachments", |conn| {
             let id = insert_meeting(conn, "meeting", 1, Some(2));
-            set_meeting_text(conn, "user_scratchpad", id, Some("![board](attachments/1/abc.png)"));
+            conn.execute(
+                "UPDATE meetings SET uuid = ?1 WHERE id = ?2",
+                rusqlite::params![uuid, id],
+            )
+            .expect("stamp meeting uuid");
+            set_meeting_text(
+                conn,
+                "user_scratchpad",
+                id,
+                Some("![board](attachments/22222222-2222-4222-8222-222222222222/abc.png)"),
+            );
         });
-        let stored = dir.join("attachments").join("1").join("abc.png");
+        let stored = dir.join("attachments").join(uuid).join("abc.png");
         std::fs::create_dir_all(stored.parent().unwrap()).expect("create attachment dir");
         std::fs::write(&stored, b"png").expect("write attachment");
 
@@ -4651,7 +5113,7 @@ mod tests {
 
         let note = overview["userScratchpad"].as_str().expect("note text");
         assert!(note.contains(stored.to_string_lossy().as_ref()), "{note}");
-        assert!(!note.contains("](attachments/1/abc.png)"), "{note}");
+        assert!(!note.contains("](attachments/22222222-2222-4222-8222-222222222222/abc.png)"), "{note}");
         assert_eq!(
             overview["attachments"],
             serde_json::json!([{ "fileName": "abc.png", "path": stored.to_string_lossy() }]),

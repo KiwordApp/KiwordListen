@@ -3,9 +3,10 @@
 //!
 //! An image inserted into a note is copied into a per-meeting directory under
 //! the portable-aware data root. The note keeps a relative reference
-//! `attachments/<meeting_id>/<uuid>.<ext>`; the absolute path stays on the
+//! `attachments/<meeting_uuid>/<uuid>.<ext>`; the absolute path stays on the
 //! backend and is derived again on read (design: the note stores a relative
-//! reference).
+//! reference). The directory is keyed by the meeting's stable uuid so the
+//! layout survives a database rebuild and sync.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -30,10 +31,10 @@ pub fn root(app: &AppHandle) -> Result<PathBuf, tauri::Error> {
     Ok(crate::portable::app_data_dir(app)?.join(ATTACHMENT_DIR))
 }
 
-/// Copy `bytes` in as a new attachment for `meeting_id` and return the stored
-/// reference. The original name is used only to derive the extension; the
-/// stored name is a fresh UUID (design: the UUID name is required).
-pub fn save(root: &Path, meeting_id: i64, original_name: &str, bytes: &[u8]) -> Result<String> {
+/// Copy `bytes` in as a new attachment for `meeting_uuid` and return the
+/// stored reference. The original name is used only to derive the extension;
+/// the stored name is a fresh UUID (design: the UUID name is required).
+pub fn save(root: &Path, meeting_uuid: &str, original_name: &str, bytes: &[u8]) -> Result<String> {
     let extension = extension_of(original_name)?;
     if bytes.len() > MAX_ATTACHMENT_BYTES {
         bail!(
@@ -41,11 +42,11 @@ pub fn save(root: &Path, meeting_id: i64, original_name: &str, bytes: &[u8]) -> 
             MAX_ATTACHMENT_BYTES / (1024 * 1024)
         );
     }
-    let dir = root.join(meeting_id.to_string());
+    let dir = root.join(meeting_uuid);
     std::fs::create_dir_all(&dir).context("create attachment directory")?;
     let file_name = format!("{}.{}", uuid::Uuid::new_v4(), extension);
     std::fs::write(dir.join(&file_name), bytes).context("write attachment file")?;
-    Ok(format!("{ATTACHMENT_DIR}/{meeting_id}/{file_name}"))
+    Ok(format!("{ATTACHMENT_DIR}/{meeting_uuid}/{file_name}"))
 }
 
 /// Turn a stored reference into an absolute path. Anything that would resolve
@@ -78,8 +79,8 @@ pub fn resolve(root: &Path, reference: &str) -> Result<PathBuf> {
 /// Remove a meeting's attachment directory, best-effort: the meeting delete
 /// must succeed even when files cannot be removed (design: a meeting delete
 /// removes its attachment directory).
-pub fn remove_meeting(root: &Path, meeting_id: i64) {
-    let dir = root.join(meeting_id.to_string());
+pub fn remove_meeting(root: &Path, meeting_uuid: &str) {
+    let dir = root.join(meeting_uuid);
     if let Err(error) = std::fs::remove_dir_all(&dir) {
         if error.kind() != std::io::ErrorKind::NotFound {
             log::warn!(
@@ -87,6 +88,21 @@ pub fn remove_meeting(root: &Path, meeting_id: i64) {
                 dir.display()
             );
         }
+    }
+}
+
+/// The MIME type of a stored attachment reference, derived from its
+/// extension. Only accepted image extensions can be stored (see
+/// [`ALLOWED_EXTENSIONS`]), so the fallback never fires for a reference
+/// `save` produced; it keeps the manifest total for anything else.
+pub fn mime_type(reference: &str) -> &'static str {
+    match reference.rsplit('.').next().unwrap_or("") {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => "application/octet-stream",
     }
 }
 
@@ -108,20 +124,22 @@ fn extension_of(name: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    const MEETING: &str = "0d0e0f0a-1111-4222-8333-444455556666";
+
     #[test]
     fn save_copies_a_valid_image_into_the_meeting_directory() {
         let root = tempfile::tempdir().unwrap();
-        let reference = save(root.path(), 7, "whiteboard.png", &[1, 2, 3]).unwrap();
+        let reference = save(root.path(), MEETING, "whiteboard.png", &[1, 2, 3]).unwrap();
 
         let file_name = reference.rsplit('/').next().unwrap();
-        let stored = root.path().join("7").join(file_name);
+        let stored = root.path().join(MEETING).join(file_name);
         assert_eq!(std::fs::read(stored).unwrap(), vec![1, 2, 3]);
     }
 
     #[test]
     fn save_names_the_file_as_a_uuid_not_the_original() {
         let root = tempfile::tempdir().unwrap();
-        let reference = save(root.path(), 7, "whiteboard photo (final).png", &[0]).unwrap();
+        let reference = save(root.path(), MEETING, "whiteboard photo (final).png", &[0]).unwrap();
 
         let file_name = reference.rsplit('/').next().unwrap();
         assert_ne!(file_name, "whiteboard photo (final).png");
@@ -132,16 +150,16 @@ mod tests {
     #[test]
     fn save_rejects_a_non_image_without_writing() {
         let root = tempfile::tempdir().unwrap();
-        assert!(save(root.path(), 7, "notes.txt", &[1]).is_err());
-        assert!(!root.path().join("7").exists());
+        assert!(save(root.path(), MEETING, "notes.txt", &[1]).is_err());
+        assert!(!root.path().join(MEETING).exists());
     }
 
     #[test]
     fn save_rejects_an_oversized_file_without_writing() {
         let root = tempfile::tempdir().unwrap();
         let oversized = vec![0u8; MAX_ATTACHMENT_BYTES + 1];
-        assert!(save(root.path(), 7, "big.png", &oversized).is_err());
-        assert!(!root.path().join("7").exists());
+        assert!(save(root.path(), MEETING, "big.png", &oversized).is_err());
+        assert!(!root.path().join(MEETING).exists());
     }
 
     #[test]
@@ -175,13 +193,14 @@ mod tests {
     #[test]
     fn remove_meeting_deletes_only_its_own_directory() {
         let root = tempfile::tempdir().unwrap();
-        save(root.path(), 1, "a.png", &[1]).unwrap();
-        save(root.path(), 2, "b.png", &[2]).unwrap();
+        save(root.path(), MEETING, "a.png", &[1]).unwrap();
+        let other = "aaabbbcc-1111-4222-8333-444455556666";
+        save(root.path(), other, "b.png", &[2]).unwrap();
 
-        remove_meeting(root.path(), 1);
+        remove_meeting(root.path(), MEETING);
 
-        assert!(!root.path().join("1").exists());
-        assert!(root.path().join("2").exists());
+        assert!(!root.path().join(MEETING).exists());
+        assert!(root.path().join(other).exists());
     }
 
     #[test]
@@ -189,8 +208,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         // A file where the meeting directory would be makes `remove_dir_all`
         // fail; the meeting delete must still succeed, so this stays silent.
-        std::fs::write(root.path().join("7"), b"not a directory").unwrap();
-        remove_meeting(root.path(), 7);
-        assert!(root.path().join("7").exists());
+        std::fs::write(root.path().join(MEETING), b"not a directory").unwrap();
+        remove_meeting(root.path(), MEETING);
+        assert!(root.path().join(MEETING).exists());
     }
 }
