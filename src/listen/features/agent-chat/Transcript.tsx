@@ -8,7 +8,6 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown, { type Components } from "react-markdown";
 import {
   AlertCircle,
   ArrowRightLeft,
@@ -31,55 +30,10 @@ import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 import { cn } from "@listen/ui/utils/cn";
 import { agentName, answerPermission } from "./agentChatStore";
+import { StreamedMarkdown } from "./streamingMarkdown";
 
 /** Shared deny option id every adapter accepts (event::PERMISSION_DENY_OPTION). */
 const DENY_OPTION = "deny";
-
-const markdownComponents: Components = {
-  p: ({ children }) => <p className="whitespace-pre-wrap">{children}</p>,
-  a: ({ href, children }) => (
-    <a
-      href={href}
-      target="_blank"
-      rel="noreferrer"
-      className="text-kw-primary-600 underline"
-    >
-      {children}
-    </a>
-  ),
-  ul: ({ children }) => <ul className="list-disc space-y-1 pl-5">{children}</ul>,
-  ol: ({ children }) => (
-    <ol className="list-decimal space-y-1 pl-5">{children}</ol>
-  ),
-  li: ({ children }) => <li className="leading-relaxed">{children}</li>,
-  h1: ({ children }) => (
-    <h1 className="text-base font-semibold">{children}</h1>
-  ),
-  h2: ({ children }) => (
-    <h2 className="text-base font-semibold">{children}</h2>
-  ),
-  h3: ({ children }) => (
-    <h3 className="text-sm font-semibold">{children}</h3>
-  ),
-  blockquote: ({ children }) => (
-    <blockquote className="border-l-2 border-kw-border pl-3 text-kw-text-secondary">
-      {children}
-    </blockquote>
-  ),
-  pre: ({ children }) => (
-    <pre className="overflow-x-auto rounded-kw-md border border-kw-border bg-kw-bg-page p-3 font-mono text-xs">
-      {children}
-    </pre>
-  ),
-  code: ({ className, children }) =>
-    className?.includes("language-") ? (
-      <code className="font-mono text-xs">{children}</code>
-    ) : (
-      <code className="rounded-kw-sm bg-kw-bg-page px-1 py-0.5 font-mono text-[0.85em]">
-        {children}
-      </code>
-    ),
-};
 
 const KNOWN_ERROR_CODES = new Set([
   "agentUnavailable",
@@ -136,14 +90,9 @@ function MarkdownText({
   text: string;
   streaming: boolean;
 }) {
-  // The caret rides at the end of the streamed text so it sits inline with
-  // the last paragraph as deltas arrive.
-  const content = streaming ? `${text}▍` : text;
   return (
     <div className="space-y-2 text-sm leading-relaxed text-kw-text-primary [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
-      <ReactMarkdown components={markdownComponents}>
-        {content}
-      </ReactMarkdown>
+      <StreamedMarkdown text={text} streaming={streaming} />
     </div>
   );
 }
