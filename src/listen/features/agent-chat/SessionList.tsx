@@ -112,9 +112,11 @@ export function SessionList() {
                   aria-current={active ? "page" : undefined}
                   onClick={() => void openSession(session.id)}
                   className={cn(
-                    "min-w-0 flex-1 flex-col items-start justify-start gap-1 whitespace-normal rounded-kw-md px-3 py-2 text-left",
+                    // h-auto overrides the default h-10 size variant; the
+                    // two-line row content needs more height than 40px.
+                    "h-auto min-h-10 min-w-0 flex-1 flex-col items-start justify-start gap-1 whitespace-normal rounded-kw-md px-3 py-2 text-left",
                     active
-                      ? "bg-kw-bg-hover text-kw-primary-600"
+                      ? "bg-kw-bg-hover text-kw-primary-600 dark:text-kw-primary-400"
                       : "text-kw-text-primary",
                   )}
                 >
@@ -143,7 +145,7 @@ export function SessionList() {
                     )}
                   </span>
                   <span className="flex w-full items-center gap-1.5 text-xs font-normal text-kw-text-secondary">
-                    <span className="shrink-0 rounded-kw-full bg-kw-primary-500/10 px-1.5 text-[11px] text-kw-primary-600">
+                    <span className="shrink-0 rounded-kw-full bg-kw-primary-500/10 px-1.5 text-[11px] text-kw-primary-600 dark:text-kw-primary-400">
                       {agentName(catalog, session.lastAgent)}
                     </span>
                     <span className="truncate">

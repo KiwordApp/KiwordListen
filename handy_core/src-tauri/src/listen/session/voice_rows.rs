@@ -69,21 +69,15 @@ impl VoiceRows {
 
     fn write(&self, line: &Line, previous: Option<&MergeState>) -> Result<MergeState> {
         let unknown = self.storage.unknown_speaker_id();
-        // The snapshot's row_speaker_id and wall-clock span must mirror
-        // what the write path stores (the cluster's id or None while
-        // unnamed, epoch-relative ms), or the correction queue's
-        // conditional UPDATE would never match.
-        let state = |seg: &SessionSegment, row_id, cluster_key, row_speaker_id, row_start_ms, row_end_ms| MergeState {
+        let state = |seg: &SessionSegment, row_id, cluster_key| MergeState {
             row_id, track_id: seg.track_id, cluster_key, speaker_id: unknown,
-            row_speaker_id,
             chapter_title: seg.chapter_title.clone(), start_ms: seg.start_ms,
-            end_ms: seg.end_ms, row_start_ms, row_end_ms, text: seg.text.clone(),
+            end_ms: seg.end_ms, text: seg.text.clone(),
         };
         let Some(label) = &line.label else {
             // Never merge a provisional line. Its eventual pieces may have different owners.
             let row = self.storage.append_meeting_segment(self.meeting, &line.input)?;
-            let tail = state(&line.segment, row, None, line.input.speaker_id,
-                line.input.start_ms, line.input.end_ms);
+            let tail = state(&line.segment, row, None);
             self.emit(&tail, line.fallback.clone());
             return Ok(tail);
         };
@@ -123,8 +117,7 @@ impl VoiceRows {
                     _ => {
                         let replace = if i == 0 { line.replace } else { None };
                         let row = Cluster::write_segment(tx, self.meeting, &input, Some(&cluster), replace)?;
-                        state(&seg, row, Some(cluster.cluster_key), cluster.speaker_id,
-                            input.start_ms, input.end_ms)
+                        state(&seg, row, Some(cluster.cluster_key))
                     }
                 };
                 rows.push((next.clone(), cluster.display_name));

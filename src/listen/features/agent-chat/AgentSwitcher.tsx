@@ -241,7 +241,8 @@ export function AgentSwitcher({
                     aria-pressed={selected}
                     className={cn(
                       "h-9 w-9 shrink-0",
-                      selected && "bg-kw-bg-hover text-kw-primary-600",
+                      selected &&
+                        "bg-kw-bg-hover text-kw-primary-600 dark:text-kw-primary-400",
                       !available && "opacity-50",
                     )}
                   >

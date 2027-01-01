@@ -138,7 +138,7 @@ function KiwordSettingsNav({
 
   return (
     <div
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       className="flex h-full min-w-0 flex-1 select-none items-center gap-1 overflow-x-auto px-4"
     >
       <h2 className="me-4 shrink-0 font-kw-display text-sm font-semibold text-kw-text-primary">
@@ -408,7 +408,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
       <nav
         aria-label={t("listen.app.navAriaLabel")}
         className={cn(
-          "relative flex shrink-0 select-none flex-col border-e border-kw-border bg-kw-bg-card",
+          "relative flex shrink-0 select-none flex-col bg-kw-bg-card",
           immersive && "hidden",
         )}
         style={{ width: navCollapsed ? NAV_COLLAPSED_WIDTH : navWidth }}
@@ -417,7 +417,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             the logo and toggle sit in the same bar as the page title and the
             agent drawer controls. */}
         <div
-          data-tauri-drag-region
+          data-tauri-drag-region="deep"
           className={cn(
             "flex h-14 shrink-0 items-center border-b border-kw-border",
             navCollapsed ? "justify-center px-2" : "justify-between px-3",
@@ -624,12 +624,12 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
             spaces={spaces}
           />
         ) : active === "agent-chat" ? (
-          <div className="flex h-full min-h-0 flex-col">
+          <div className="flex h-full min-h-0 flex-col bg-kw-bg-card">
             {/* Keeps the h-14 title row so the frameless window controls stay in
                 the same place as on the other modules. */}
             <div
-              data-tauri-drag-region
-              className="flex h-14 shrink-0 items-stretch justify-end border-b border-kw-border bg-kw-bg-card"
+              data-tauri-drag-region="deep"
+              className="flex h-14 shrink-0 items-stretch justify-end border-b border-kw-border"
             >
               <AppWindowControls />
             </div>
@@ -640,7 +640,7 @@ export function ListenApp({ renderSettingsContent }: ListenAppProps) {
         ) : active === "settings" ? (
           <div className="flex h-full min-h-0 flex-col">
             <div
-              data-tauri-drag-region
+              data-tauri-drag-region="deep"
               className="flex h-14 shrink-0 items-stretch border-b border-kw-border bg-kw-bg-card"
             >
               <KiwordSettingsNav

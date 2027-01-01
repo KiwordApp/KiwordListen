@@ -30,18 +30,14 @@ use super::correction::{run_agent_correction, run_byok_correction, CorrectionOut
 use super::storage::StorageManager;
 use super::session::ListenSegmentUpdated;
 
-/// One sealed paragraph waiting for correction: the full merge-state
-/// snapshot needed both to prompt the backend (`text`) and to commit
-/// conditionally later (row identity plus the expected current text).
-/// `speaker_id` mirrors the stored row exactly — `None` when the row
-/// belongs to an unnamed speaker cluster — and `start_ms`/`end_ms` are
-/// the row's stored wall-clock ms (not the session-relative merge span),
-/// so the conditional UPDATE can match the row as it is on disk.
+/// One sealed paragraph waiting for correction: the row identity, the text
+/// that prompts the backend, and that same text as the commit baseline. The
+/// conditional UPDATE matches on the text alone: speaker attribution and
+/// wall-clock spans may legitimately drift while the paragraph is in flight
+/// (late voice labels, cluster merges), and a correction based on a text
+/// that is still current must not be discarded because of them.
 pub struct SealedParagraph {
     pub row_id: i64,
-    pub speaker_id: Option<i64>,
-    pub start_ms: i64,
-    pub end_ms: i64,
     pub text: String,
 }
 
@@ -249,9 +245,6 @@ async fn run_worker(
         match storage.apply_meeting_segment_correction(
             meeting_id,
             job.row_id,
-            job.start_ms as i64,
-            job.end_ms as i64,
-            job.speaker_id,
             &job.text,
             &corrected,
         ) {
@@ -292,9 +285,6 @@ mod tests {
     fn sealed(text: &str) -> SealedParagraph {
         SealedParagraph {
             row_id: 1,
-            speaker_id: Some(1),
-            start_ms: 0,
-            end_ms: 1,
             text: text.to_string(),
         }
     }
@@ -534,9 +524,6 @@ mod tests {
         // Sealed snapshot matches the stored row, so the commit lands.
         assert!(queue.enqueue(SealedParagraph {
             row_id: row,
-            speaker_id: Some(speaker),
-            start_ms: 100,
-            end_ms: 200,
             text: "raw text".to_string(),
         }));
         // Poll with the conditional UPDATE itself: it only succeeds once
@@ -544,9 +531,7 @@ mod tests {
         let mut landed = false;
         for _ in 0..80 {
             if storage
-                .apply_meeting_segment_correction(
-                    meeting, row, 100, 200, Some(speaker), "better text", "probe",
-                )
+                .apply_meeting_segment_correction(meeting, row, "better text", "probe")
                 .unwrap()
             {
                 landed = true;
@@ -560,17 +545,12 @@ mod tests {
         // matches the row, so the stale answer is discarded.
         assert!(queue.enqueue(SealedParagraph {
             row_id: row,
-            speaker_id: Some(speaker),
-            start_ms: 100,
-            end_ms: 200,
             text: "raw text".to_string(),
         }));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
             storage
-                .apply_meeting_segment_correction(
-                    meeting, row, 100, 200, Some(speaker), "probe", "probe2",
-                )
+                .apply_meeting_segment_correction(meeting, row, "probe", "probe2")
                 .unwrap(),
             "late result must not overwrite the newer stored text"
         );

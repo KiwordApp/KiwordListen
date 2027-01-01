@@ -811,7 +811,7 @@ export function PeopleModule({
   return (
     <div className="flex h-full flex-col">
       <header
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className="flex h-14 shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card pl-6"
       >
         {companyDetail ? (

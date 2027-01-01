@@ -303,7 +303,7 @@ export function Composer({
   };
 
   return (
-    <div className="border-t border-kw-border bg-kw-bg-card px-4 py-3">
+    <div className="px-4 py-3">
       {dragging && (
         <div className="pointer-events-none fixed inset-0 z-50 bg-kw-bg-page/85 p-3">
           <div className="flex h-full w-full flex-col items-center justify-center gap-2 rounded-kw-lg border-2 border-dashed border-kw-primary-600 text-center">

@@ -25,6 +25,7 @@ import {
   CheckCircle2,
   ChevronFirst,
   ChevronLast,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Circle,
@@ -1088,7 +1089,7 @@ function DetailSegments({
   selected,
   onToggleSelect,
   onAssignLines,
-  speakerActions,
+  speakersOpen,
   focusSegmentId,
 }: {
   detail: MeetingDetail;
@@ -1114,9 +1115,9 @@ function DetailSegments({
   onToggleSelect: (id: number) => void;
   /** Open the assign dialog for one line (the per-line assign button). */
   onAssignLines: (ids: number[]) => void;
-  /** The batch-selection controls, owned by the detail view, shown on the
-   *  Speakers card because naming a line and picking lines are the same job. */
-  speakerActions?: ReactNode;
+  /** Whether the Speakers management panel (unfolded from the audio bar's
+   *  speaker chip) stays open above the lines. */
+  speakersOpen: boolean;
   /** Transcript line opened from a search hit: scrolled to and ringed briefly. */
   focusSegmentId?: number;
 }) {
@@ -1362,26 +1363,17 @@ function DetailSegments({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Fixed above the transcript: naming a line, or acting on a selection,
-          never means scrolling back up to the Speakers card. Only the lines
-          below this block scroll. */}
+      {/* Fixed above the transcript: the Speakers panel only while the audio
+          bar's chip keeps it open, and the review stepper only while a speaker
+          is under review. Only the lines below this block scroll. */}
       <div className="flex shrink-0 flex-col gap-3 pb-3">
-        {speakers.length > 0 ? (
+        {speakersOpen && speakers.length > 0 && (
           <MeetingSpeakers
             meetingId={detail.id}
             speakers={speakers}
             onReview={startReview}
             reviewingKey={reviewSpeaker?.cluster_key ?? null}
-            actions={speakerActions}
           />
-        ) : (
-          // No clusters to show, but lines may still be waiting for a name, so
-          // the selection controls (which the card would carry) stand alone.
-          speakerActions && (
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {speakerActions}
-            </div>
-          )
         )}
         {reviewSpeaker !== null && (
           <div className="flex flex-wrap items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
@@ -1703,9 +1695,22 @@ function RecordDetailView({
   focus?: DetailFocus | null;
 }) {
   const { t } = useTranslation();
-  // Owned here so the Speakers card and the transcript lines read the same list
-  // and a rename from either refreshes both through one event.
+  // Owned here so the speaker chip in the audio bar and the transcript lines
+  // read the same list, and a rename from either refreshes both through one event.
   const speakers = useMeetingSpeakers(detail.id, onChanged);
+  // Whether the Speakers management panel (toggled from the chip in the audio
+  // bar) is open; it costs no height while closed.
+  const [speakersOpen, setSpeakersOpen] = useState(false);
+  // Unfold on arrival while a speaker still needs naming (unnamed, or an
+  // automatic guess awaiting confirmation), so the naming/merge tools are
+  // visible right when there is work to do. Once everything is named only the
+  // compact chip remains. Closing keeps it closed until the list changes again.
+  const needsNaming = speakers.some(
+    (speaker) => speaker.name_source === "uia" || speaker.speaker_id === null,
+  );
+  useEffect(() => {
+    if (needsNaming) setSpeakersOpen(true);
+  }, [needsNaming]);
   // The player handle and playhead live here, above the panels, so the audio
   // bar docks under the tab row and only the Transcript tab mounts it.
   const playerRef = useRef<ListenAudioPlayerHandle>(null);
@@ -1748,8 +1753,8 @@ function RecordDetailView({
 
   // The transcript filters live next to what they act on instead of on their own
   // row above the lines: "Bookmarks only" on the audio bar (it narrows the
-  // timeline) and the line-selection controls on the Speakers card (they pin
-  // lines to a person). Both then cost no vertical room of their own.
+  // timeline) and the line-selection controls beside it (they pin lines to a
+  // person). Both then cost no vertical room of their own.
   const bookmarksButton =
     detail.segments.length > 0 ? (
       <KiwordButton
@@ -1848,30 +1853,65 @@ function RecordDetailView({
         toolbar={
           activeTab === "transcript" && (audioSrc || bookmarksButton) ? (
             <div className="flex items-center gap-2 rounded-kw-xl border border-kw-border bg-kw-bg-card px-3 py-2 shadow-kw-sm">
-              {audioSrc && (
-                <ListenAudioPlayer
-                  ref={playerRef}
-                  src={audioSrc}
-                  onTimeUpdate={setPlayhead}
-                  onPlayingChange={(playing) => {
-                    if (!playing) setPlayhead(null);
-                  }}
-                  className="min-w-0 flex-1"
-                />
-              )}
-              {bookmarksButton && (
-                <div className="ml-auto shrink-0">{bookmarksButton}</div>
-              )}
-              {audioSrc && (
-                <KiwordButton
-                  variant="ghost"
-                  size="icon"
-                  onClick={() => setDeleteOpen(true)}
-                  aria-label={t("listen.history.deleteRecording")}
-                >
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
-                </KiwordButton>
-              )}
+              {/* Left side: playback — the player and everything that acts on
+                  the recording itself. */}
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                {audioSrc && (
+                  <ListenAudioPlayer
+                    ref={playerRef}
+                    src={audioSrc}
+                    onTimeUpdate={setPlayhead}
+                    onPlayingChange={(playing) => {
+                      if (!playing) setPlayhead(null);
+                    }}
+                    className="min-w-0 flex-1"
+                  />
+                )}
+                {bookmarksButton}
+                {audioSrc && (
+                  <KiwordButton
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => setDeleteOpen(true)}
+                    aria-label={t("listen.history.deleteRecording")}
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  </KiwordButton>
+                )}
+              </div>
+              {/* Right side: speakers — naming people and pinning lines to
+                  them, kept apart from the playback controls. */}
+              <div className="flex items-center gap-2">
+                {/* Speaker chip: the names stand in for the row the Speakers
+                    card used to cost; clicking unfolds the panel below. */}
+                {speakers.length > 0 && (
+                  <KiwordButton
+                    variant={speakersOpen ? "default" : "outline"}
+                    size="sm"
+                    aria-pressed={speakersOpen}
+                    onClick={() => setSpeakersOpen((prev) => !prev)}
+                    className="min-w-0 max-w-52 shrink-0"
+                  >
+                    <Users
+                      className="mr-1 h-4 w-4 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 truncate">
+                      {speakers
+                        .map((speaker) => speaker.display_name)
+                        .join(" · ")}
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "ml-1 h-4 w-4 shrink-0 transition-transform",
+                        !speakersOpen && "-rotate-90",
+                      )}
+                      aria-hidden="true"
+                    />
+                  </KiwordButton>
+                )}
+                {selectControls}
+              </div>
             </div>
           ) : undefined
         }
@@ -1891,7 +1931,7 @@ function RecordDetailView({
               selected={selected}
               onToggleSelect={toggleSelect}
               onAssignLines={setAssignIds}
-              speakerActions={selectControls}
+              speakersOpen={speakersOpen}
               focusSegmentId={focus?.segmentId}
             />
           ),
@@ -2503,11 +2543,11 @@ export function HistoryModule({
           content starts right below the bar. The bar keeps a fixed height so
           it does not shrink when History is hidden behind a maximized pane. */}
       <div
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className="flex h-14 shrink-0 items-stretch border-b border-kw-border bg-kw-bg-card"
       >
         <header
-          data-tauri-drag-region
+          data-tauri-drag-region="deep"
           className={cn(
             "flex min-w-0 flex-1 items-center gap-3 px-6",
             sideMaximized && "hidden",
@@ -2638,7 +2678,7 @@ export function HistoryModule({
             </p>
           )}
           {detail ? (
-            <div className="mx-auto flex w-full max-w-3xl flex-1 min-h-0 flex-col">
+            <div className="flex w-full flex-1 min-h-0 flex-col">
               {/* Detail hero: meta line, large editable title, and a one-line
                 preview, so the page has a clear typographic anchor before the
                 tabbed content starts. */}

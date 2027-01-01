@@ -2337,21 +2337,12 @@ struct MergeState {
     /// Speaker identity used by `accepts` merge checks; `unknown` for
     /// unattributed rows.
     speaker_id: i64,
-    /// Speaker id as actually stored on the DB row (`None` for unnamed
-    /// clusters), mirrored into correction snapshots so their conditional
-    /// UPDATE can match the row.
-    row_speaker_id: Option<i64>,
     cluster_key: Option<String>,
     chapter_title: Option<String>,
     /// Session-relative span of the merged unit (the row keeps wall-clock
     /// ms; the live event and gap checks run on relative ms, P1).
     start_ms: u64,
     end_ms: u64,
-    /// Wall-clock span as stored on the DB row, mirrored into correction
-    /// snapshots so their conditional UPDATE can match the row as it is
-    /// on disk.
-    row_start_ms: i64,
-    row_end_ms: i64,
     /// Merged text so far, mirrored into the live event on every extension.
     text: String,
 }
@@ -2375,16 +2366,14 @@ impl MergeState {
 
 /// Hands the currently open paragraph to the background correction queue
 /// and closes the merge state. Only called where the breaker seals a
-/// paragraph, so the queue always exists with it. The snapshot mirrors the
-/// stored row exactly: the queue's conditional UPDATE can only land while
-/// nothing about the row changed since this moment (design decision 4).
+/// paragraph, so the queue always exists with it. The queue's commit
+/// baseline is the sealed text: speaker attribution and wall-clock spans
+/// may legitimately drift while the correction is in flight (late voice
+/// labels, cluster merges), and only a text conflict discards the result.
 fn seal_for_correction(queue: Option<&CorrectionQueue>, last: &mut Option<MergeState>) {
     if let (Some(queue), Some(state)) = (queue, last.take()) {
         queue.enqueue(SealedParagraph {
             row_id: state.row_id,
-            speaker_id: state.row_speaker_id,
-            start_ms: state.row_start_ms,
-            end_ms: state.row_end_ms,
             text: state.text.clone(),
         });
     }
@@ -2698,12 +2687,9 @@ fn spawn_collector(
                                             speaker_id: input
                                                 .speaker_id
                                                 .unwrap_or(unknown_id),
-                                            row_speaker_id: input.speaker_id,
                                             chapter_title: input.chapter_title.clone(),
                                             start_ms: segment.start_ms,
                                             end_ms: segment.end_ms,
-                                            row_start_ms: input.start_ms,
-                                            row_end_ms: input.end_ms,
                                             text: input.text,
                                         });
                                     }
@@ -4299,13 +4285,10 @@ mod tests {
                 row_id: 1,
                 track_id: TrackId::Loopback,
                 speaker_id: 3,
-                row_speaker_id: Some(3),
                 cluster_key: None,
                 chapter_title: None,
                 start_ms: 0,
                 end_ms: 10_000,
-                row_start_ms: 0,
-                row_end_ms: 10_000,
                 text: "first".into(),
             }
         }

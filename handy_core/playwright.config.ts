@@ -19,7 +19,7 @@ export default defineConfig({
   ],
   webServer: {
     command: "bunx vite dev",
-    url: "http://localhost:8500",
+    url: "http://localhost:9300",
     reuseExistingServer: !process.env.CI,
     timeout: 30000,
   },
