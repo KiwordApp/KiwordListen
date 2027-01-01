@@ -153,17 +153,6 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Remember which agent served the conversation last (design D6).
-    pub fn set_agent_session_last_agent(&self, id: &str, agent: &str) -> Result<()> {
-        let conn = self.lock_conn();
-        let changed = conn.execute(
-            "UPDATE agent_sessions SET last_agent = ?1 WHERE id = ?2",
-            params![agent, id],
-        )?;
-        anyhow::ensure!(changed == 1, "agent session {id} not found");
-        Ok(())
-    }
-
     /// Delete a conversation; messages and native handles cascade.
     pub fn delete_agent_session(&self, id: &str) -> Result<()> {
         let conn = self.lock_conn();
@@ -174,54 +163,26 @@ impl StorageManager {
     /// Append one message row, assigning the next `seq` for its conversation
     /// and bumping the conversation's `updated_at` to the message time.
     pub fn append_agent_message(&self, msg: NewAgentMessage) -> Result<StoredAgentMessage> {
-        let NewAgentMessage {
-            session_id,
-            turn_id,
-            agent,
-            role,
-            blocks,
-            status,
-            created_at,
-        } = msg;
-        let blocks_json =
-            serde_json::to_string(&blocks).context("serialize agent message blocks")?;
+        self.transaction(|tx| insert_agent_message(tx, msg))
+    }
+
+    /// Append an agent switch boundary and record `new_agent` as the
+    /// conversation's current agent in one transaction (design D6), so a crash
+    /// cannot leave a half-committed switch.
+    pub fn append_agent_switch(
+        &self,
+        msg: NewAgentMessage,
+        new_agent: &str,
+    ) -> Result<StoredAgentMessage> {
+        let created_at = msg.created_at;
         self.transaction(|tx| {
-            let seq: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_messages WHERE session_id = ?1",
-                [&session_id],
-                |row| row.get(0),
+            let stored = insert_agent_message(tx, msg)?;
+            let changed = tx.execute(
+                "UPDATE agent_sessions SET last_agent = ?1, updated_at = ?2 WHERE id = ?3",
+                params![new_agent, created_at, stored.session_id],
             )?;
-            tx.execute(
-                "INSERT INTO agent_messages
-                    (session_id, seq, turn_id, agent, role, blocks_json, status, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    session_id,
-                    seq,
-                    turn_id,
-                    agent,
-                    role.as_str(),
-                    blocks_json,
-                    status.as_str(),
-                    created_at,
-                ],
-            )?;
-            let id = tx.last_insert_rowid();
-            tx.execute(
-                "UPDATE agent_sessions SET updated_at = ?1 WHERE id = ?2",
-                params![created_at, session_id],
-            )?;
-            Ok(StoredAgentMessage {
-                id,
-                session_id,
-                seq,
-                turn_id,
-                agent,
-                role,
-                blocks,
-                status,
-                created_at,
-            })
+            anyhow::ensure!(changed == 1, "agent session {} not found", stored.session_id);
+            Ok(stored)
         })
     }
 
@@ -367,6 +328,60 @@ fn row_to_agent_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSessio
     })
 }
 
+/// Inserts one message row inside an open transaction, assigning the next
+/// `seq` for its conversation and bumping the conversation's `updated_at`.
+fn insert_agent_message(
+    conn: &rusqlite::Connection,
+    msg: NewAgentMessage,
+) -> Result<StoredAgentMessage> {
+    let NewAgentMessage {
+        session_id,
+        turn_id,
+        agent,
+        role,
+        blocks,
+        status,
+        created_at,
+    } = msg;
+    let blocks_json = serde_json::to_string(&blocks).context("serialize agent message blocks")?;
+    let seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_messages WHERE session_id = ?1",
+        [&session_id],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO agent_messages
+            (session_id, seq, turn_id, agent, role, blocks_json, status, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            session_id,
+            seq,
+            turn_id,
+            agent,
+            role.as_str(),
+            blocks_json,
+            status.as_str(),
+            created_at,
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    conn.execute(
+        "UPDATE agent_sessions SET updated_at = ?1 WHERE id = ?2",
+        params![created_at, session_id],
+    )?;
+    Ok(StoredAgentMessage {
+        id,
+        session_id,
+        seq,
+        turn_id,
+        agent,
+        role,
+        blocks,
+        status,
+        created_at,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +486,69 @@ mod tests {
         let last = mgr.list_agent_messages("s1").unwrap().pop().unwrap();
         assert_eq!(last.blocks, vec![text_block("Done")]);
         assert_eq!(last.status, MessageStatus::Complete);
+    }
+
+    #[test]
+    fn legacy_switch_boundary_decodes_without_handoff_flag() {
+        let (_dir, mgr) = open_temp();
+        mgr.create_agent_session("s1", "Hello", "/tmp", "claude", 100)
+            .unwrap();
+        {
+            let conn = mgr.lock_conn();
+            conn.execute(
+                "INSERT INTO agent_messages
+                    (session_id, seq, turn_id, agent, role, blocks_json, status, created_at)
+                 VALUES ('s1', 1, NULL, 'codex', 'assistant', ?1, 'complete', 101)",
+                [r#"[{"type":"switch","fromAgent":"claude","toAgent":"codex","resumed":false}]"#],
+            )
+            .unwrap();
+        }
+        let messages = mgr.list_agent_messages("s1").unwrap();
+        assert_eq!(
+            messages[0].blocks,
+            vec![MessageBlock::Switch {
+                from_agent: Some("claude".to_string()),
+                to_agent: "codex".to_string(),
+                resumed: false,
+                handoff: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn switch_commit_writes_boundary_and_updates_agent_atomically() {
+        let (_dir, mgr) = open_temp();
+        mgr.create_agent_session("s1", "Hello", "/tmp", "claude", 100)
+            .unwrap();
+        let stored = mgr
+            .append_agent_switch(
+                NewAgentMessage {
+                    session_id: "s1".into(),
+                    turn_id: None,
+                    agent: "codex".into(),
+                    role: MessageRole::Assistant,
+                    blocks: vec![MessageBlock::Switch {
+                        from_agent: Some("claude".to_string()),
+                        to_agent: "codex".to_string(),
+                        resumed: false,
+                        handoff: true,
+                    }],
+                    status: MessageStatus::Complete,
+                    created_at: 205,
+                },
+                "codex",
+            )
+            .unwrap();
+        assert_eq!(stored.seq, 1);
+        let session = mgr.agent_session("s1").unwrap().unwrap();
+        assert_eq!(session.last_agent, "codex");
+        assert_eq!(session.updated_at, 205);
+        let messages = mgr.list_agent_messages("s1").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(
+            &messages[0].blocks[0],
+            MessageBlock::Switch { handoff: true, .. }
+        ));
     }
 
     #[test]

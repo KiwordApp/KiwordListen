@@ -22,6 +22,7 @@ use super::event::{
     AdapterError, AgentAdapter, AgentEvent, ListenAgentChatEvent, MessageBlock, MessageRole,
     MessageStatus, TurnAttachment, TurnRequest, PERMISSION_DENY_OPTION,
 };
+use super::handoff;
 use super::store::{NewAgentMessage, StoredAgentMessage};
 use super::validate::{log_agent_error, validate_prompt, InputError};
 use crate::listen::storage::StorageManager;
@@ -229,7 +230,7 @@ impl AgentChatManager {
         if attachments.is_empty() || !prompt.trim().is_empty() {
             validate_prompt(prompt).map_err(ChatError::Input)?;
         }
-        let request_prompt = adapter_prompt(prompt, &attachments);
+        let mut request_prompt = adapter_prompt(prompt, &attachments);
         let session = self
             .inner
             .storage
@@ -286,20 +287,43 @@ impl AgentChatManager {
                 .and_then(|handle| handle.native_id);
 
             let switched = session.last_agent != agent_id;
+            let history = self
+                .inner
+                .storage
+                .list_agent_messages(session_id)
+                .map_err(ChatError::Storage)?;
+            let handoff_excerpt =
+                if needs_handoff(&history, &agent_id, switched, native_id.is_some()) {
+                    handoff::build_handoff_context(&history)
+                } else {
+                    None
+                };
+            if let Some(excerpt) = &handoff_excerpt {
+                request_prompt = format!("{excerpt}\n\n{request_prompt}");
+            }
             let switch_message = if switched {
-                Some(self.append_message(NewAgentMessage {
-                    session_id: session_id.to_string(),
-                    turn_id: None,
-                    agent: agent_id.clone(),
-                    role: MessageRole::Assistant,
-                    blocks: vec![MessageBlock::Switch {
-                        from_agent: Some(session.last_agent.clone()),
-                        to_agent: agent_id.clone(),
-                        resumed: native_id.is_some(),
-                    }],
-                    status: MessageStatus::Complete,
-                    created_at: now,
-                })?)
+                Some(
+                    self.inner
+                        .storage
+                        .append_agent_switch(
+                            NewAgentMessage {
+                                session_id: session_id.to_string(),
+                                turn_id: None,
+                                agent: agent_id.clone(),
+                                role: MessageRole::Assistant,
+                                blocks: vec![MessageBlock::Switch {
+                                    from_agent: Some(session.last_agent.clone()),
+                                    to_agent: agent_id.clone(),
+                                    resumed: native_id.is_some(),
+                                    handoff: handoff_excerpt.is_some(),
+                                }],
+                                status: MessageStatus::Complete,
+                                created_at: now,
+                            },
+                            &agent_id,
+                        )
+                        .map_err(ChatError::Storage)?,
+                )
             } else {
                 None
             };
@@ -339,12 +363,6 @@ impl AgentChatManager {
                 created_at: now,
             })?;
 
-            if switched {
-                self.inner
-                    .storage
-                    .set_agent_session_last_agent(session_id, &agent_id)
-                    .map_err(ChatError::Storage)?;
-            }
             // Design D5: an untitled conversation takes its title from the
             // first user message, or from the first attachment when the
             // message has only files. Best-effort: the turn still runs
@@ -1088,6 +1106,48 @@ fn derive_title(prompt: &str) -> String {
         title.push('…');
     }
     title
+}
+
+/// Whether the target agent should receive a prior-context handoff for this
+/// turn: the turn switches to an agent with no native session to resume, or the
+/// conversation still waits for the first completed reply of a fresh agent
+/// after an earlier switch.
+fn needs_handoff(
+    messages: &[StoredAgentMessage],
+    agent_id: &str,
+    switched: bool,
+    resumes_native: bool,
+) -> bool {
+    if switched {
+        return !resumes_native;
+    }
+    let Some((switch_seq, to_agent, resumed)) = last_switch(messages) else {
+        return false;
+    };
+    if resumed || to_agent != agent_id {
+        return false;
+    }
+    !messages.iter().any(|message| {
+        message.seq > switch_seq
+            && message.role == MessageRole::Assistant
+            && message.status == MessageStatus::Complete
+            && message
+                .blocks
+                .iter()
+                .any(|block| matches!(block, MessageBlock::Text { .. } | MessageBlock::ToolCall { .. }))
+    })
+}
+
+/// The most recent switch boundary as `(seq, to_agent, resumed)`.
+fn last_switch(messages: &[StoredAgentMessage]) -> Option<(i64, String, bool)> {
+    messages.iter().rev().find_map(|message| {
+        message.blocks.iter().find_map(|block| match block {
+            MessageBlock::Switch {
+                to_agent, resumed, ..
+            } => Some((message.seq, to_agent.clone(), *resumed)),
+            _ => None,
+        })
+    })
 }
 
 /// Builds the prompt handed to the agent: the user's text followed by the
@@ -2038,6 +2098,7 @@ mod tests {
                 from_agent: Some("codex".to_string()),
                 to_agent: "claude".to_string(),
                 resumed: false,
+                handoff: false,
             }]
         );
         rig.wait_idle().await;
@@ -2054,6 +2115,7 @@ mod tests {
                 from_agent: Some("claude".to_string()),
                 to_agent: "codex".to_string(),
                 resumed: false,
+                handoff: true,
             }]
         );
         rig.wait_idle().await;
@@ -2070,6 +2132,7 @@ mod tests {
                 from_agent: Some("codex".to_string()),
                 to_agent: "claude".to_string(),
                 resumed: true,
+                handoff: false,
             }]
         );
         rig.wait_idle().await;
@@ -2093,6 +2156,134 @@ mod tests {
         assert_eq!(requests[1].native_id, None);
         assert_eq!(requests[2].native_id.as_deref(), Some("claude-native"));
         assert_eq!(requests[3].native_id.as_deref(), Some("claude-native"));
+        // The fresh switch carries prior context; the resumed switch does not.
+        assert_eq!(requests[0].prompt, "first");
+        assert!(requests[1].prompt.contains("Conversation context carried over"));
+        assert!(requests[1].prompt.contains("first"));
+        assert!(requests[1].prompt.ends_with("second"));
+        assert_eq!(requests[2].prompt, "third");
+    }
+
+    #[tokio::test]
+    async fn fresh_switch_handoff_is_consumed_after_reply() {
+        let rig = rig(
+            "claude",
+            &[
+                (
+                    "claude",
+                    FakeMode::Script(vec![text("claude answer"), completed()]),
+                ),
+                (
+                    "codex",
+                    FakeMode::Script(vec![
+                        AgentEvent::SessionNativeId {
+                            native_id: "codex-native".to_string(),
+                        },
+                        text("codex answer"),
+                        completed(),
+                    ]),
+                ),
+            ],
+            AgentChatConfig::default(),
+        );
+
+        rig.manager
+            .send_message("s1", "first request", None)
+            .await
+            .unwrap();
+        rig.wait_idle().await;
+
+        let switched = rig
+            .manager
+            .send_message("s1", "continue on codex", Some("codex"))
+            .await
+            .unwrap();
+        let switch = switched.switch_message.unwrap();
+        assert!(matches!(
+            &switch.blocks[0],
+            MessageBlock::Switch {
+                resumed: false,
+                handoff: true,
+                ..
+            }
+        ));
+        rig.wait_idle().await;
+
+        rig.manager
+            .send_message("s1", "follow up", Some("codex"))
+            .await
+            .unwrap();
+        rig.wait_idle().await;
+
+        let requests = lock(&rig.factory.shared.calls).requests.clone();
+        assert!(requests[1].prompt.contains("Conversation context carried over"));
+        assert!(requests[1].prompt.contains("first request"));
+        assert!(requests[1].prompt.ends_with("continue on codex"));
+        assert_eq!(requests[2].prompt, "follow up");
+
+        // The stored user message keeps only what the user typed.
+        let stored = rig
+            .messages()
+            .into_iter()
+            .find(|message| {
+                message.role == MessageRole::User
+                    && matches!(
+                        message.blocks.as_slice(),
+                        [MessageBlock::Text { text }] if text == "continue on codex"
+                    )
+            })
+            .expect("stored switch user message");
+        assert_eq!(
+            stored.blocks,
+            vec![MessageBlock::Text {
+                text: "continue on codex".to_string()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fresh_switch_retries_handoff_on_next_send() {
+        let rig = rig(
+            "claude",
+            &[
+                (
+                    "claude",
+                    FakeMode::Script(vec![text("claude answer"), completed()]),
+                ),
+                (
+                    "codex",
+                    FakeMode::Script(vec![AgentEvent::TurnFailed {
+                        code: "protocolError".to_string(),
+                    }]),
+                ),
+            ],
+            AgentChatConfig::default(),
+        );
+
+        rig.manager
+            .send_message("s1", "first request", None)
+            .await
+            .unwrap();
+        rig.wait_idle().await;
+
+        rig.manager
+            .send_message("s1", "continue", Some("codex"))
+            .await
+            .unwrap();
+        rig.wait_idle().await;
+
+        let retry = rig
+            .manager
+            .send_message("s1", "retry", Some("codex"))
+            .await
+            .unwrap();
+        assert!(retry.switch_message.is_none());
+        rig.wait_idle().await;
+
+        let requests = lock(&rig.factory.shared.calls).requests.clone();
+        assert!(requests[1].prompt.contains("first request"));
+        assert!(requests[2].prompt.contains("first request"));
+        assert!(requests[2].prompt.ends_with("retry"));
     }
 
     #[tokio::test]

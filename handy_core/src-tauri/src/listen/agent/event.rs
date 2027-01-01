@@ -92,6 +92,9 @@ pub enum MessageBlock {
         to_agent: String,
         /// Whether the target agent resumed its own native session.
         resumed: bool,
+        /// Whether prior conversation context was handed to a fresh agent.
+        #[serde(default)]
+        handoff: bool,
     },
 }
 

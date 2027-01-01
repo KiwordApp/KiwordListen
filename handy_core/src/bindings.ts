@@ -3307,7 +3307,7 @@ export type MessageBlock =
 /**
  * Agent switch boundary placed before the next user prompt (design D6).
  */
-{ type: "switch"; fromAgent: string | null; toAgent: string; resumed: boolean }
+{ type: "switch"; fromAgent: string | null; toAgent: string; resumed: boolean; handoff?: boolean }
 /**
  * Role of one persisted message row.
  */

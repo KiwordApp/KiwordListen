@@ -1773,7 +1773,8 @@
         "switchBoundary": "已从 {{from}} 切换到 {{to}}",
         "switchTo": "已切换到 {{to}}",
         "switchResumed": "已继续此前的会话",
-        "switchFresh": "已开启新会话"
+        "switchFresh": "已开启新会话",
+        "switchHandoff": "已带入上文"
       },
       "permissionOptions": {
         "allowOnce": "允许一次",
