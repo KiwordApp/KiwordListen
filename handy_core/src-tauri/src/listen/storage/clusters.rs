@@ -3,7 +3,11 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use specta::Type;
 
-use super::{naming, SegmentInput, StorageManager};
+use super::{
+    bump_meeting_revision, ensure_live_meeting, is_live_meeting, naming, SegmentInput,
+    StorageManager,
+};
+use crate::listen::migrations;
 use crate::listen::voice::profiles;
 
 #[derive(Debug, Serialize, Type)]
@@ -48,9 +52,11 @@ impl Cluster {
     }
 
     pub(crate) fn ensure(conn: &Connection, meeting: i64, key: &str, index: usize) -> Result<MeetingSpeaker> {
-        conn.execute("INSERT INTO meeting_speakers (meeting_id, cluster_key, side, display_index)
-            VALUES (?1, ?2, 'far', ?3) ON CONFLICT(meeting_id, cluster_key) DO NOTHING",
-            params![meeting, key, index as i64])?;
+        let now = migrations::now_ms();
+        conn.execute("INSERT INTO meeting_speakers (meeting_id, cluster_key, side, display_index,
+                uuid, created_at, updated_at)
+            VALUES (?1, ?2, 'far', ?3, ?4, ?5, ?5) ON CONFLICT(meeting_id, cluster_key) DO NOTHING",
+            params![meeting, key, index as i64, uuid::Uuid::new_v4().to_string(), now])?;
         Self::lookup(conn, meeting, key)
     }
 
@@ -58,8 +64,9 @@ impl Cluster {
     pub(crate) fn bind(
         conn: &Connection, meeting: i64, key: &str, person: i64, source: &str, score: Option<f64>,
     ) -> Result<()> {
-        conn.execute("UPDATE meeting_speakers SET speaker_id=?3, name_source=?4, bound_score=?5
-            WHERE meeting_id=?1 AND cluster_key=?2", params![meeting, key, person, source, score])?;
+        conn.execute("UPDATE meeting_speakers SET speaker_id=?3, name_source=?4, bound_score=?5,
+            updated_at=?6 WHERE meeting_id=?1 AND cluster_key=?2",
+            params![meeting, key, person, source, score, migrations::now_ms()])?;
         sync_binding(conn, meeting, key)?;
         enroll_binding(conn, meeting, key, person, source)
     }
@@ -68,8 +75,8 @@ impl Cluster {
     /// automatic naming leaves the cluster unknown from then on.
     pub(crate) fn unbind(conn: &Connection, meeting: i64, key: &str, lock: bool) -> Result<()> {
         conn.execute("UPDATE meeting_speakers SET speaker_id=NULL, bound_score=NULL,
-            name_source=?3 WHERE meeting_id=?1 AND cluster_key=?2",
-            params![meeting, key, lock.then_some("manual")])?;
+            name_source=?3, updated_at=?4 WHERE meeting_id=?1 AND cluster_key=?2",
+            params![meeting, key, lock.then_some("manual"), migrations::now_ms()])?;
         sync_binding(conn, meeting, key)
     }
 
@@ -97,15 +104,21 @@ impl Cluster {
             input.text, input.chapter_title, input.is_overlapping];
         if let Some(id) = replace {
             ensure!(conn.execute("UPDATE segments SET speaker_id=?2, speaker_label=?3, cluster_key=?4,
-                start_ms=?5, end_ms=?6, text=?7, chapter_title=?8, is_overlapping=?9
-                WHERE meeting_id=?1 AND id=?10", rusqlite::params_from_iter(
-                    values.iter().copied().chain(std::iter::once(&id as &dyn rusqlite::ToSql))
+                start_ms=?5, end_ms=?6, text=?7, chapter_title=?8, is_overlapping=?9, updated_at=?10
+                WHERE meeting_id=?1 AND id=?11", rusqlite::params_from_iter(
+                    values.iter().copied()
+                        .chain(std::iter::once(&migrations::now_ms() as &dyn rusqlite::ToSql))
+                        .chain(std::iter::once(&id as &dyn rusqlite::ToSql))
                 ))? == 1, "segment {id} not found");
             Ok(id)
         } else {
+            let now = migrations::now_ms();
             conn.execute("INSERT INTO segments (meeting_id, speaker_id, speaker_label, cluster_key,
-                start_ms, end_ms, text, chapter_title, is_overlapping)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", values)?;
+                    start_ms, end_ms, text, chapter_title, is_overlapping, uuid, created_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                params![meeting, person, label, key, input.start_ms, input.end_ms,
+                    input.text, input.chapter_title, input.is_overlapping,
+                    uuid::Uuid::new_v4().to_string(), now])?;
             Ok(conn.last_insert_rowid())
         }
     }
@@ -185,13 +198,14 @@ impl StorageManager {
         let name = name.trim();
         ensure!(!name.is_empty() && name != super::UNKNOWN_SPEAKER, "choose a person's name");
         self.transaction(|tx| {
+            ensure_live_meeting(tx, meeting)?;
             let cluster = Cluster::lookup(tx, meeting, key)?;
             let person = target_person(tx, name, person_id)?;
             Cluster::bind(tx, meeting, &cluster.cluster_key, person, "manual", None)?;
             if let Some(uia) = uia_name {
                 naming::record_name(tx, person, uia, "uia")?;
             }
-            Ok(())
+            bump_meeting_revision(tx, meeting)
         })
     }
 
@@ -201,19 +215,29 @@ impl StorageManager {
     /// touches a confirmed cluster again.
     pub fn confirm_meeting_speaker(&self, meeting: i64, key: &str) -> Result<()> {
         self.transaction(|tx| {
+            ensure_live_meeting(tx, meeting)?;
             let cluster = Cluster::lookup(tx, meeting, key)?;
             let Some(person) = cluster.speaker_id else {
                 anyhow::bail!("{} has no name to confirm", cluster.display_name);
             };
-            Cluster::bind(tx, meeting, &cluster.cluster_key, person, "manual", None)
+            Cluster::bind(tx, meeting, &cluster.cluster_key, person, "manual", None)?;
+            // Confirming also re-enrolls the voice sample, so the revision moves.
+            bump_meeting_revision(tx, meeting)
         })
     }
 
     /// Set a cluster back to "Speaker N" and keep the automatic naming away from it.
     pub fn clear_meeting_speaker(&self, meeting: i64, key: &str) -> Result<()> {
         self.transaction(|tx| {
+            ensure_live_meeting(tx, meeting)?;
             let cluster = Cluster::lookup(tx, meeting, key)?;
-            Cluster::unbind(tx, meeting, &cluster.cluster_key, true)
+            let was_bound = cluster.speaker_id.is_some();
+            Cluster::unbind(tx, meeting, &cluster.cluster_key, true)?;
+            // Clearing an already-unknown cluster writes nothing.
+            if was_bound {
+                bump_meeting_revision(tx, meeting)?;
+            }
+            Ok(())
         })
     }
 
@@ -245,6 +269,7 @@ impl StorageManager {
         );
         ensure!(!segment_ids.is_empty(), "choose at least one line");
         self.transaction(|tx| {
+            ensure_live_meeting(tx, meeting)?;
             let person = target_person(tx, name, person_id)?;
             for &segment_id in segment_ids {
                 ensure!(
@@ -277,56 +302,80 @@ impl StorageManager {
             Cluster::bind(tx, meeting, &key, person, "manual", None)?;
             for &segment_id in segment_ids {
                 tx.execute(
-                    "UPDATE segments SET cluster_key=?3 WHERE id=?1 AND meeting_id=?2",
-                    params![segment_id, meeting, &key],
+                    "UPDATE segments SET cluster_key=?3, updated_at=?4 WHERE id=?1 AND meeting_id=?2",
+                    params![segment_id, meeting, &key, migrations::now_ms()],
                 )?;
             }
-            sync_binding(tx, meeting, &key)
+            sync_binding(tx, meeting, &key)?;
+            // One revision bump for the whole batch of reassigned lines.
+            bump_meeting_revision(tx, meeting)
         })
     }
 
     pub fn merge_meeting_speakers(&self, meeting: i64, from: &str, into: &str) -> Result<()> {
-        self.transaction(|tx| merge_keys(tx, meeting, from, into))
+        self.transaction(|tx| {
+            ensure_live_meeting(tx, meeting)?;
+            if merge_keys(tx, meeting, from, into)? {
+                bump_meeting_revision(tx, meeting)?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn rewrite_cluster_keys(&self, meeting: i64, rewrites: &[(String, String, usize)]) -> Result<()> {
         self.transaction(|tx| {
+            ensure_live_meeting(tx, meeting)?;
+            let mut changed = false;
             for (from, into, index) in rewrites {
                 // The engine may merge a key before it ever appeared in a final line.
                 let from_index = from.strip_prefix('s').context("invalid cluster key")?.parse::<usize>()? + 1;
                 Cluster::ensure(tx, meeting, from, from_index)?;
                 Cluster::ensure(tx, meeting, into, *index)?;
-                merge_keys(tx, meeting, from, into)?;
+                changed |= merge_keys(tx, meeting, from, into)?;
+            }
+            // One revision bump per batch transaction, not per merged key.
+            if changed {
+                bump_meeting_revision(tx, meeting)?;
             }
             Ok(())
         })
     }
 
     pub(crate) fn speaker_meetings(&self, id: i64) -> Result<Vec<i64>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT meeting_id FROM segments WHERE speaker_id=?1
-            UNION SELECT meeting_id FROM meeting_speakers WHERE speaker_id=?1")?;
-        let ids = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(ids)
+        super::person_meeting_ids(&self.lock_conn(), id)
     }
 
     pub fn merge_speakers(&self, from: i64, into: i64) -> Result<()> {
         ensure!(from != into && from != self.unknown_speaker_id && into != self.unknown_speaker_id,
             "choose two different people");
         self.transaction(|tx| {
+            // Collect before the rewrite; the fold can touch every meeting
+            // either person appeared in.
+            let mut meeting_ids = super::person_meeting_ids(tx, from)?;
+            meeting_ids.extend(super::person_meeting_ids(tx, into)?);
+            meeting_ids.sort_unstable();
+            meeting_ids.dedup();
             tx.query_row("SELECT id FROM people WHERE id=?1", [into], |_| Ok(()))?;
             let from_name: String = tx
                 .query_row("SELECT name FROM people WHERE id=?1", [from], |r| r.get(0))
                 .with_context(|| format!("speaker {from} not found"))?;
-            tx.execute("UPDATE segments SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
-            tx.execute("UPDATE meeting_speakers SET speaker_id=?2 WHERE speaker_id=?1", params![from, into])?;
+            let now = migrations::now_ms();
+            tx.execute("UPDATE segments SET speaker_id=?2, updated_at=?3 WHERE speaker_id=?1", params![from, into, now])?;
+            tx.execute("UPDATE meeting_speakers SET speaker_id=?2, updated_at=?3 WHERE speaker_id=?1", params![from, into, now])?;
             tx.execute("UPDATE person_identifiers SET person_id=?2 WHERE person_id=?1", params![from, into])?;
             // Participation moves too, so a meeting the folded person only sat in silently
             // still lists the survivor. A meeting both were in keeps one row (OR IGNORE).
-            tx.execute("UPDATE OR IGNORE meeting_participants SET person_id=?2 WHERE person_id=?1", params![from, into])?;
+            tx.execute("UPDATE OR IGNORE meeting_participants SET person_id=?2, updated_at=?3 WHERE person_id=?1",
+                params![from, into, now])?;
             ensure!(tx.execute("DELETE FROM people WHERE id=?1", [from])? == 1, "speaker {from} not found");
             // The merged name keeps resolving: a later meeting that shows it lands on the survivor.
             naming::record_name(tx, into, &from_name, "manual")?;
+            for meeting_id in meeting_ids {
+                // Tombstoned meetings keep their revision frozen for sync.
+                if is_live_meeting(tx, meeting_id)? {
+                    bump_meeting_revision(tx, meeting_id)?;
+                }
+            }
             Ok(())
         })
     }
@@ -356,16 +405,25 @@ fn target_person(conn: &Connection, name: &str, person_id: Option<i64>) -> Resul
 /// (design D7). `retro` bindings never enroll, so this cannot recurse.
 fn bind_or_merge(conn: &Connection, meeting: i64, key: &str, person: i64, source: &str) -> Result<()> {
     match Cluster::bound_key(conn, meeting, person)? {
-        Some(existing) if existing != key => merge_keys(conn, meeting, key, &existing),
-        _ => Cluster::bind(conn, meeting, key, person, source, None),
+        Some(existing) if existing != key => merge_keys(conn, meeting, key, &existing).map(|_| ())?,
+        _ => Cluster::bind(conn, meeting, key, person, source, None)?,
+    }
+    // The binding or fold rewrote this meeting's speaker attribution, whether
+    // it came from the live naming tick or the retroactive pass. Tombstoned
+    // meetings keep their revision frozen for sync.
+    if is_live_meeting(conn, meeting)? {
+        bump_meeting_revision(conn, meeting)
+    } else {
+        Ok(())
     }
 }
 
 fn sync_binding(conn: &Connection, meeting: i64, key: &str) -> Result<()> {
     let c = Cluster::lookup(conn, meeting, key)?;
     let label = c.speaker_id.is_none().then_some(&c.display_name);
-    conn.execute("UPDATE segments SET speaker_id=?3, speaker_label=?4
-        WHERE meeting_id=?1 AND cluster_key=?2", params![meeting, key, c.speaker_id, label])?;
+    conn.execute("UPDATE segments SET speaker_id=?3, speaker_label=?4, updated_at=?5
+        WHERE meeting_id=?1 AND cluster_key=?2",
+        params![meeting, key, c.speaker_id, label, migrations::now_ms()])?;
     Ok(())
 }
 
@@ -385,26 +443,31 @@ fn enroll_binding(conn: &Connection, meeting: i64, key: &str, person: i64, sourc
     Ok(())
 }
 
-fn merge_keys(conn: &Connection, meeting: i64, from: &str, into: &str) -> Result<()> {
+/// Returns `true` when the two keys actually folded into one; folding a key
+/// into itself is a no-op that reports `false` so callers leave the revision
+/// untouched.
+fn merge_keys(conn: &Connection, meeting: i64, from: &str, into: &str) -> Result<bool> {
     let from = Cluster::lookup(conn, meeting, from)?;
     let into = Cluster::lookup(conn, meeting, into)?;
     if from.cluster_key == into.cluster_key {
-        return Ok(());
+        return Ok(false);
     }
     // The survivor keeps its own person, except that a person's choice beats a guess.
     let takes_over = from.speaker_id.is_some()
         && (into.speaker_id.is_none()
             || (into.name_source.as_deref() == Some("uia") && from.name_source.as_deref() == Some("manual")));
     if takes_over {
-        conn.execute("UPDATE meeting_speakers SET speaker_id=?3, name_source=?4, bound_score=?5
-            WHERE meeting_id=?1 AND cluster_key=?2",
-            params![meeting, into.cluster_key, from.speaker_id, from.name_source, from.bound_score])?;
+        conn.execute("UPDATE meeting_speakers SET speaker_id=?3, name_source=?4, bound_score=?5,
+            updated_at=?6 WHERE meeting_id=?1 AND cluster_key=?2",
+            params![meeting, into.cluster_key, from.speaker_id, from.name_source, from.bound_score,
+                migrations::now_ms()])?;
     }
-    let keys = params![meeting, from.cluster_key, into.cluster_key];
+    let keys = params![meeting, from.cluster_key, into.cluster_key, migrations::now_ms()];
     conn.execute("UPDATE meeting_speakers SET merged_into=?3, speaker_id=NULL, name_source=NULL,
-        bound_score=NULL WHERE meeting_id=?1 AND (cluster_key=?2 OR merged_into=?2)", keys)?;
-    conn.execute("UPDATE segments SET cluster_key=?3 WHERE meeting_id=?1 AND cluster_key=?2", keys)?;
-    sync_binding(conn, meeting, &into.cluster_key)
+        bound_score=NULL, updated_at=?4 WHERE meeting_id=?1 AND (cluster_key=?2 OR merged_into=?2)", keys)?;
+    conn.execute("UPDATE segments SET cluster_key=?3, updated_at=?4 WHERE meeting_id=?1 AND cluster_key=?2", keys)?;
+    sync_binding(conn, meeting, &into.cluster_key)?;
+    Ok(true)
 }
 
 /// Bind every unbound cluster, in any meeting, whose stored voiceprint matches a
@@ -416,6 +479,7 @@ pub(crate) fn retro_bind(conn: &Connection) -> Result<()> {
         let mut stmt = conn.prepare(
             "SELECT c.meeting_id, c.cluster_key, c.centroid
              FROM meeting_speaker_centroids c
+             JOIN meetings m ON m.id = c.meeting_id AND m.deleted_at IS NULL
              JOIN meeting_speakers ms ON ms.meeting_id = c.meeting_id AND ms.cluster_key = c.cluster_key
              WHERE c.model_id = ?1 AND ms.speaker_id IS NULL AND ms.merged_into IS NULL
                AND (ms.name_source IS NULL OR ms.name_source = 'uia')",

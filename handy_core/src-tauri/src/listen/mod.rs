@@ -16,6 +16,7 @@ pub mod contacts;
 pub mod import;
 pub(crate) mod line_split;
 pub mod loopback_silence;
+pub(crate) mod migrations;
 pub mod mixer;
 pub mod processes;
 // Offline replay harness for speaker attribution (task 5.1); test-only so it
