@@ -417,7 +417,7 @@ export function SkillLibrary({
   return (
     <section className="skill-module flex h-full min-h-0 flex-col">
       <header
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className="flex h-14 shrink-0 items-center gap-3 border-b border-kw-border bg-kw-bg-card pl-6"
       >
         {(current || editing || settings) && btn("back", goBack)}

@@ -6,7 +6,7 @@
   "identifier": "app.kiword.listen",
   "build": {
     "beforeDevCommand": "bun run mcp:sync && bun run dev",
-    "devUrl": "http://localhost:8500",
+    "devUrl": "http://localhost:9300",
     "beforeBuildCommand": "bun run mcp:sync -- --release && bun run build",
     "frontendDist": "../dist"
   },

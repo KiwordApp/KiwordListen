@@ -28,9 +28,11 @@ pub const FIDELITY_RULES: &str = "Fidelity rules (non-negotiable, always apply):
 - Merge lines into natural sentences; you may re-split sentences and fix
   clear recognition errors when the lines themselves provide evidence.
 - Write in the language the speaker used.
-- If you cannot rewrite the lines with confidence, answer
-  {\"status\":\"uncertain\",\"covered\":[],\"text\":\"\"}; a partial rewrite
-  or a guess is never acceptable.";
+- Real transcripts contain garbled or fragmentary words; that alone is not
+  a reason to give up. When most of the lines are readable, rewrite the
+  readable text faithfully and copy any word you cannot interpret verbatim.
+  Answer {\"status\":\"uncertain\",\"covered\":[],\"text\":\"\"} only when nearly
+  every line is unreadable, and never guess content you cannot see.";
 
 /// A correction request split into two messages (design decision 3): the
 /// fixed rules plus the user template drive the system side, while the

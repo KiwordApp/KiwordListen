@@ -1070,37 +1070,33 @@ impl StorageManager {
 
     /// Conditionally replace one segment's text with a committed correction
     /// (design decision 2). The single UPDATE is atomic: it succeeds only
-    /// while the meeting, row, timestamps, speaker and expected current text
-    /// all still match, so a result that raced a user edit, a delete or a
-    /// reprocessed row is discarded instead of overwriting newer state.
-    /// Deletes are tombstones (meetings.deleted_at), so the meeting must
-    /// also still exist un-deleted for the result to land. A landed
-    /// correction bumps the meeting's sync revision like any other content
-    /// write, and the FTS index follows through the `segments_fts_update`
-    /// trigger (NFR-4). Returns whether the correction landed.
-    #[allow(clippy::too_many_arguments)]
+    /// while the meeting and row still exist, the meeting is not deleted,
+    /// and the row text still equals the sealed snapshot's text, so a result
+    /// that raced a user edit, a merge, a re-split or a delete is discarded
+    /// instead of overwriting newer state. Speaker attribution and wall-clock
+    /// spans are deliberately NOT matched: the voice pipeline legitimately
+    /// rewrites them while a correction is in flight (late labels re-
+    /// attribute provisional rows, cluster merges rename speakers), and a
+    /// correction whose baseline text is still current must land anyway.
+    /// A landed correction bumps the meeting's sync revision like any other
+    /// content write, and the FTS index follows through the
+    /// `segments_fts_update` trigger (NFR-4). Returns whether the correction
+    /// landed.
     pub fn apply_meeting_segment_correction(
         &self,
         meeting_id: i64,
         row_id: i64,
-        start_ms: i64,
-        end_ms: i64,
-        speaker_id: Option<i64>,
         expected_text: &str,
         corrected_text: &str,
     ) -> Result<bool> {
         self.transaction(|tx| {
             let updated = tx.execute(
-                "UPDATE segments SET text = ?7, updated_at = ?8
-                 WHERE id = ?2 AND meeting_id = ?1 AND start_ms = ?3
-                   AND end_ms = ?4 AND speaker_id IS ?5 AND text = ?6
+                "UPDATE segments SET text = ?4, updated_at = ?5
+                 WHERE id = ?2 AND meeting_id = ?1 AND text = ?3
                    AND EXISTS (SELECT 1 FROM meetings WHERE id = ?1 AND deleted_at IS NULL)",
                 rusqlite::params![
                     meeting_id,
                     row_id,
-                    start_ms,
-                    end_ms,
-                    speaker_id,
                     expected_text,
                     corrected_text,
                     migrations::now_ms(),
@@ -4505,14 +4501,16 @@ mod tests {
     }
 
     /// Conditional correction update (design decision 2): a result lands
-    /// only while the meeting, row, timestamps, speaker and expected text
-    /// all still match; duplicates, user edits, deletes and reopened
-    /// meetings all discard it, the FTS index follows the UPDATE trigger,
-    /// a landing advances the meeting's sync revision while a discard
-    /// leaves it untouched, and exactly one copy of the body text exists
+    /// only while the meeting exists un-deleted and the row text still
+    /// equals the sealed snapshot's text; duplicates, user edits, merges,
+    /// deletes and reopened meetings all discard it, while a drifted
+    /// speaker attribution or wall-clock span (late voice labels, cluster
+    /// merges) still lands. The FTS index follows the UPDATE trigger, a
+    /// landing advances the meeting's sync revision while a discard leaves
+    /// it untouched, and exactly one copy of the body text exists
     /// afterwards.
     #[test]
-    fn correction_updates_only_while_the_row_still_matches() {
+    fn correction_updates_only_while_the_text_still_matches() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
         let meeting = mgr.create_active_meeting("meeting", "t", 0).unwrap();
@@ -4528,8 +4526,7 @@ mod tests {
         let rev_before = revision(&mgr.conn(), meeting);
         let landed = mgr
             .apply_meeting_segment_correction(
-                meeting, row, 1000, 2000, Some(speaker),
-                "we use cloud code", "we use Claude Code.",
+                meeting, row, "we use cloud code", "we use Claude Code.",
             )
             .unwrap();
         assert!(landed);
@@ -4550,8 +4547,7 @@ mod tests {
         // matches, so the second apply reports false and changes nothing.
         let again = mgr
             .apply_meeting_segment_correction(
-                meeting, row, 1000, 2000, Some(speaker),
-                "we use cloud code", "we use Claude Code.",
+                meeting, row, "we use cloud code", "we use Claude Code.",
             )
             .unwrap();
         assert!(!again);
@@ -4560,14 +4556,35 @@ mod tests {
             "we use Claude Code."
         );
 
+        // A speaker/time drift on the row (late voice attribution reassigns
+        // the speaker and rewrites the wall-clock span) does NOT discard a
+        // result: its baseline text is still current, so the correction
+        // lands — this is the in-flight attribution race the old snapshot
+        // matching used to lose.
+        mgr.conn()
+            .execute(
+                "UPDATE segments SET speaker_id = NULL, start_ms = 55, end_ms = 66 WHERE id = ?1",
+                [row],
+            )
+            .unwrap();
+        let drifted = mgr
+            .apply_meeting_segment_correction(
+                meeting, row, "we use Claude Code.", "we use Claude Code, right?",
+            )
+            .unwrap();
+        assert!(drifted);
+        assert_eq!(
+            mgr.get_meeting(meeting).unwrap().unwrap().segments[0].text,
+            "we use Claude Code, right?"
+        );
+
         // A user edit between request and commit makes the stale result a
         // no-op; the edited text survives untouched.
         mgr.merge_meeting_segment(row, "user edited text", 2000)
             .unwrap();
         let stale = mgr
             .apply_meeting_segment_correction(
-                meeting, row, 1000, 2000, Some(speaker),
-                "we use Claude Code.", "late model text",
+                meeting, row, "we use Claude Code, right?", "late model text",
             )
             .unwrap();
         assert!(!stale);
@@ -4586,35 +4603,19 @@ mod tests {
         mgr.delete_meeting(other).unwrap();
         let other_rev = revision(&mgr.conn(), other);
         let resurrect = mgr
-            .apply_meeting_segment_correction(
-                other, doomed, 0, 1000, None, "doomed", "undead",
-            )
+            .apply_meeting_segment_correction(other, doomed, "doomed", "undead")
             .unwrap();
         assert!(!resurrect);
         // The discard leaves the tombstone's frozen revision untouched.
         assert_eq!(revision(&mgr.conn(), other), other_rev);
 
-        // A mismatched meeting, timestamps or speaker also refuse to land.
+        // A mismatched meeting also refuses to land.
         let wrong_meeting = mgr
             .apply_meeting_segment_correction(
-                meeting + 100, row, 1000, 2000, Some(speaker),
-                "user edited text", "x",
+                meeting + 100, row, "user edited text", "x",
             )
             .unwrap();
         assert!(!wrong_meeting);
-        let wrong_time = mgr
-            .apply_meeting_segment_correction(
-                meeting, row, 1000, 9999, Some(speaker),
-                "user edited text", "x",
-            )
-            .unwrap();
-        assert!(!wrong_time);
-        let wrong_speaker = mgr
-            .apply_meeting_segment_correction(
-                meeting, row, 1000, 2000, None, "user edited text", "x",
-            )
-            .unwrap();
-        assert!(!wrong_speaker);
 
         // An injected UPDATE failure aborts atomically: the stored text is
         // unchanged and no partial state exists.
@@ -4626,8 +4627,7 @@ mod tests {
             .unwrap();
         assert!(mgr
             .apply_meeting_segment_correction(
-                meeting, row, 1000, 2000, Some(speaker),
-                "user edited text", "never lands",
+                meeting, row, "user edited text", "never lands",
             )
             .is_err());
         mgr.conn()

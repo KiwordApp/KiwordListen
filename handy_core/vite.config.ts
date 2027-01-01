@@ -54,16 +54,17 @@ export default defineConfig(async () => ({
   clearScreen: false,
   // 2. tauri expects a fixed port, fail if that port is not available
   // Note: avoid Windows WinNAT/Hyper-V reserved port ranges (they drift across
-  // reboots: 1420/5173 got reserved once, then 5800/5801); 8500 sits mid-gap
+  // reboots: 1420/5173 got reserved once, then 5800/5801, then 8500/8501);
+  // 9300 sits mid-gap
   server: {
-    port: 8500,
+    port: 9300,
     strictPort: true,
     host: host || false,
     hmr: host
       ? {
           protocol: "ws",
           host,
-          port: 8501,
+          port: 9301,
         }
       : undefined,
     watch: {

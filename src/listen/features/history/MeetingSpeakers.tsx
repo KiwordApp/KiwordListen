@@ -9,11 +9,14 @@
 // rename dialog right where a line is read, instead of scrolling back to the card.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, ChevronDown, Merge, Pencil } from "lucide-react";
+import { Check, Merge, Pencil } from "lucide-react";
 import { commands, events } from "@/bindings";
-import type { ContactEntry, MeetingSpeaker, SpeakerCandidate } from "@/bindings";
+import type {
+  ContactEntry,
+  MeetingSpeaker,
+  SpeakerCandidate,
+} from "@/bindings";
 import { KiwordButton } from "@listen/ui/components/KiwordButton";
 import { KiwordCard } from "@listen/ui/components/KiwordCard";
 import { Modal } from "@listen/ui/components/Modal";
@@ -57,7 +60,9 @@ function duplicateNames(people: ContactEntry[]): Set<string> {
     const key = p.name.toLowerCase();
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k));
+  return new Set(
+    [...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k),
+  );
 }
 
 /**
@@ -454,9 +459,12 @@ export function SpeakerAssignDialog({
 }
 
 /**
- * The Speakers card: the meeting's clusters with a name, a confirm action for an
- * automatic guess and a merge action. The cluster list is owned by the caller so
- * the transcript lines share it; only merge stays here (it needs the other clusters).
+ * The Speakers panel: the meeting's clusters with a name, a confirm action for
+ * an automatic guess and a merge action. The cluster list is owned by the caller
+ * so the transcript lines share it; only merge stays here (it needs the other
+ * clusters). Rendered only while the caller keeps it open (the history detail
+ * toggles it from the speaker chip in its audio control bar), so it costs no
+ * persistent row above the lines.
  *
  * `onReview` (optional) makes the chip's name clickable: the caller then walks
  * the transcript through only that speaker's lines so the name can be checked
@@ -467,15 +475,11 @@ export function MeetingSpeakers({
   speakers,
   onReview,
   reviewingKey = null,
-  actions,
 }: {
   meetingId: number;
   speakers: MeetingSpeaker[];
   onReview?: (speaker: MeetingSpeaker) => void;
   reviewingKey?: string | null;
-  /** Controls about the speakers, shown at the right of the header (the history
-   *  detail puts its line-selection controls here). */
-  actions?: ReactNode;
 }) {
   const { t } = useTranslation();
   const [renameTarget, setRenameTarget] = useState<MeetingSpeaker | null>(null);
@@ -484,10 +488,6 @@ export function MeetingSpeakers({
     into: string;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Collapsed by default: the names alone are enough to recognise who spoke,
-  // and the naming/merging tools are one click away when they are needed, so
-  // the transcript above gets the height back.
-  const [expanded, setExpanded] = useState(false);
 
   const confirm = async (speaker: MeetingSpeaker) => {
     const res = await commands.listenConfirmMeetingSpeaker(
@@ -526,134 +526,101 @@ export function MeetingSpeakers({
   const mergeTargets =
     mergeDialog === null
       ? []
-      : speakers.filter((s) => s.cluster_key !== mergeDialog.target.cluster_key);
+      : speakers.filter(
+          (s) => s.cluster_key !== mergeDialog.target.cluster_key,
+        );
 
   return (
     <div>
       <KiwordCard className="p-4">
-        <div className="flex w-full items-center gap-2">
-          {/* The header toggles the body: it always shows who spoke, and reveals
-              the hint and the per-speaker tools only when opened. */}
-          <button
-            type="button"
-            onClick={() => setExpanded((prev) => !prev)}
-            aria-expanded={expanded}
-            className="flex min-w-0 flex-1 items-center gap-2 text-left"
-          >
-            <ChevronDown
+        <p className="text-xs text-kw-text-secondary">
+          {t("listen.history.speakers.hint")}
+        </p>
+        {error && (
+          <p role="alert" className="mt-2 text-xs text-kw-error">
+            {error}
+          </p>
+        )}
+        <ul className="mt-3 flex flex-wrap gap-2">
+          {speakers.map((speaker) => (
+            <li
+              key={speaker.cluster_key}
               className={cn(
-                "h-4 w-4 shrink-0 text-kw-text-secondary transition-transform",
-                !expanded && "-rotate-90",
+                "flex items-center gap-1 rounded-kw-full bg-kw-bg-hover py-1 pl-3 pr-1 text-sm text-kw-text-primary",
+                reviewingKey === speaker.cluster_key &&
+                  "ring-1 ring-kw-primary-500",
               )}
-              aria-hidden="true"
-            />
-            <span className="shrink-0 text-sm font-medium text-kw-text-primary">
-              {t("listen.history.speakers.title")}
-            </span>
-            <span className="min-w-0 flex-1 truncate text-xs text-kw-text-secondary">
-              {speakers.map((speaker) => speaker.display_name).join(" · ")}
-            </span>
-          </button>
-          {/* Controls that act on the speakers stay on the header (outside the
-              toggle), so they remain reachable while the body is collapsed. */}
-          {actions && (
-            <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-              {actions}
-            </div>
-          )}
-        </div>
-        {expanded && (
-          <>
-            <p className="mt-2 text-xs text-kw-text-secondary">
-              {t("listen.history.speakers.hint")}
-            </p>
-            {error && (
-              <p role="alert" className="mt-2 text-xs text-kw-error">
-                {error}
-              </p>
-            )}
-            <ul className="mt-3 flex flex-wrap gap-2">
-              {speakers.map((speaker) => (
-                <li
-                  key={speaker.cluster_key}
+            >
+              {onReview ? (
+                <button
+                  type="button"
+                  onClick={() => onReview(speaker)}
+                  title={t("listen.history.speakers.review")}
+                  aria-pressed={reviewingKey === speaker.cluster_key}
                   className={cn(
-                    "flex items-center gap-1 rounded-kw-full bg-kw-bg-hover py-1 pl-3 pr-1 text-sm text-kw-text-primary",
+                    "hover:underline",
+                    speaker.speaker_id === null
+                      ? "text-kw-text-secondary"
+                      : "font-medium",
                     reviewingKey === speaker.cluster_key &&
-                      "ring-1 ring-kw-primary-500",
+                      "text-kw-primary-600 dark:text-kw-primary-400",
                   )}
                 >
-                  {onReview ? (
-                    <button
-                      type="button"
-                      onClick={() => onReview(speaker)}
-                      title={t("listen.history.speakers.review")}
-                      aria-pressed={reviewingKey === speaker.cluster_key}
-                      className={cn(
-                        "hover:underline",
-                        speaker.speaker_id === null
-                          ? "text-kw-text-secondary"
-                          : "font-medium",
-                        reviewingKey === speaker.cluster_key &&
-                          "text-kw-primary-600 dark:text-kw-primary-400",
-                      )}
-                    >
-                      {speaker.display_name}
-                    </button>
-                  ) : (
-                    <span
-                      className={
-                        speaker.speaker_id === null
-                          ? "text-kw-text-secondary"
-                          : "font-medium"
-                      }
-                    >
-                      {speaker.display_name}
-                    </span>
-                  )}
-                  {speaker.name_source === "uia" && (
-                    <>
-                      <span
-                        className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-600 dark:bg-kw-primary-500/20 dark:text-kw-primary-400"
-                        title={t("listen.history.speakers.autoHint")}
-                      >
-                        {t("listen.history.speakers.auto")}
-                      </span>
-                      <KiwordButton
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 w-6 px-0"
-                        aria-label={t("listen.history.speakers.confirm")}
-                        onClick={() => void confirm(speaker)}
-                      >
-                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      </KiwordButton>
-                    </>
-                  )}
+                  {speaker.display_name}
+                </button>
+              ) : (
+                <span
+                  className={
+                    speaker.speaker_id === null
+                      ? "text-kw-text-secondary"
+                      : "font-medium"
+                  }
+                >
+                  {speaker.display_name}
+                </span>
+              )}
+              {speaker.name_source === "uia" && (
+                <>
+                  <span
+                    className="rounded-kw-full bg-kw-primary-500/10 px-2 text-xs text-kw-primary-600 dark:bg-kw-primary-500/20 dark:text-kw-primary-400"
+                    title={t("listen.history.speakers.autoHint")}
+                  >
+                    {t("listen.history.speakers.auto")}
+                  </span>
                   <KiwordButton
                     variant="ghost"
                     size="sm"
                     className="h-6 w-6 px-0"
-                    aria-label={t("listen.history.speakers.rename")}
-                    onClick={() => setRenameTarget(speaker)}
+                    aria-label={t("listen.history.speakers.confirm")}
+                    onClick={() => void confirm(speaker)}
                   >
-                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
                   </KiwordButton>
-                  {speakers.length > 1 && (
-                    <KiwordButton
-                      variant="ghost"
-                      size="sm"
-                      className="h-6 w-6 px-0"
-                      aria-label={t("listen.history.speakers.merge")}
-                      onClick={() => startMerge(speaker)}
-                    >
-                      <Merge className="h-3.5 w-3.5" aria-hidden="true" />
-                    </KiwordButton>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
+                </>
+              )}
+              <KiwordButton
+                variant="ghost"
+                size="sm"
+                className="h-6 w-6 px-0"
+                aria-label={t("listen.history.speakers.rename")}
+                onClick={() => setRenameTarget(speaker)}
+              >
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              </KiwordButton>
+              {speakers.length > 1 && (
+                <KiwordButton
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 w-6 px-0"
+                  aria-label={t("listen.history.speakers.merge")}
+                  onClick={() => startMerge(speaker)}
+                >
+                  <Merge className="h-3.5 w-3.5" aria-hidden="true" />
+                </KiwordButton>
+              )}
+            </li>
+          ))}
+        </ul>
       </KiwordCard>
 
       {renameTarget && (
@@ -690,7 +657,9 @@ export function MeetingSpeakers({
             value={mergeDialog?.into ?? ""}
             onChange={(e) =>
               setMergeDialog((current) =>
-                current === null ? current : { ...current, into: e.target.value },
+                current === null
+                  ? current
+                  : { ...current, into: e.target.value },
               )
             }
             className={FIELD_CLASS}
@@ -702,7 +671,10 @@ export function MeetingSpeakers({
             ))}
           </select>
           <div className="mt-6 flex items-center justify-end gap-2">
-            <KiwordButton variant="outline" onClick={() => setMergeDialog(null)}>
+            <KiwordButton
+              variant="outline"
+              onClick={() => setMergeDialog(null)}
+            >
               {t("listen.speakers.cancel")}
             </KiwordButton>
             <KiwordButton variant="danger" onClick={() => void submitMerge()}>
