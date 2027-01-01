@@ -2088,6 +2088,32 @@ export function HistoryModule({
     };
   }, []);
 
+  // Corrections committed while a detail page is open arrive as
+  // listen-segment-updated events (design decision 2). Patch the matching
+  // segment in place so the open page shows the corrected text without a
+  // refetch. Other meetings and rows that no longer exist are ignored, so
+  // a late result cannot overwrite newer content or resurrect deleted rows
+  // (spec: 迟到结果).
+  useEffect(() => {
+    const unlisten = events.listenSegmentUpdated.listen((event) => {
+      setDetail((prev) =>
+        prev === null || prev.id !== event.payload.meeting_id
+          ? prev
+          : {
+              ...prev,
+              segments: prev.segments.map((seg) =>
+                seg.id === event.payload.segment_id
+                  ? { ...seg, text: event.payload.text }
+                  : seg,
+              ),
+            },
+      );
+    });
+    return () => {
+      void unlisten.then((unlistenFn) => unlistenFn());
+    };
+  }, []);
+
   // Reload the list when the set of rows changes. Starting a session writes a
   // fresh row the moment it goes live, and a finished one is persisted before
   // the session broadcasts `done`; refreshing on just those two edges surfaces

@@ -59,6 +59,20 @@ pub async fn list_models(entry: &AgentCatalogEntry) -> Result<Vec<AgentModelOpti
     }
 }
 
+/// Runs one isolated correction turn (task 3.3) through the entry's
+/// transport. ACP agents are outside the first correction release.
+pub(in crate::listen) async fn run_correction_once(
+    entry: &AgentCatalogEntry,
+    prompt: &str,
+    cwd: &std::path::Path,
+) -> Result<String, AdapterError> {
+    match entry.transport {
+        AgentTransport::ClaudeSdk => claude::run_correction(entry, prompt, cwd).await,
+        AgentTransport::CodexAppServer => codex::run_correction(entry, prompt, cwd).await,
+        AgentTransport::Acp => Err(AdapterError::Unavailable),
+    }
+}
+
 /// Builds a protocol child command from a catalog launch spec. Extra args come
 /// after the catalog args; prompts never go on argv (design D10).
 pub(super) fn build_command(

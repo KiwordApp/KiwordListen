@@ -13,6 +13,8 @@ pub mod claude_bar;
 pub mod claude_connect;
 pub mod commands;
 pub mod contacts;
+pub mod correction;
+pub mod correction_queue;
 pub mod import;
 pub(crate) mod line_split;
 pub mod loopback_silence;

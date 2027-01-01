@@ -35,6 +35,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
 const PERMISSION_DETAIL_MAX_CHARS: usize = 2000;
 
+/// Whole-turn budget for one correction request; the queue treats a timeout
+/// like any other failure (KeepCurrent), so the loop never stalls on a CLI.
+const CORRECTION_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Approval decisions the app-server accepts in a response.
 const APPROVAL_DECISIONS: [(&str, &str); 4] = [
     ("accept", "Allow"),
@@ -199,6 +203,141 @@ fn mark_default_model(models: &mut [AgentModelOption]) {
         return;
     }
     models[0].is_default = true;
+}
+
+/// Runs one isolated correction turn (task 3.3): a throwaway connection with
+/// an ephemeral thread (no chat history), an empty MCP config, no approvals
+/// and a read-only offline sandbox. Mirrors [`list_models`]: the connection
+/// lives for this request only and is shut down afterwards.
+pub(super) async fn run_correction(
+    entry: &AgentCatalogEntry,
+    prompt: &str,
+    cwd: &Path,
+) -> Result<String, AdapterError> {
+    let mut command = build_command(entry, &[])?;
+    command.current_dir(cwd);
+    let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let deltas = Arc::new(Mutex::new(String::new()));
+    let handler_deltas = Arc::clone(&deltas);
+    let handler: RpcMessageHandler = Arc::new(move |message, responder| match message {
+        IncomingMessage::Notification { method, params } => match method.as_str() {
+            "item/agentMessage/delta" => {
+                if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                    lock(&handler_deltas).push_str(delta);
+                }
+            }
+            "turn/completed" => {
+                // The final agentMessage item is authoritative; accumulated
+                // deltas are the fallback for servers that omit the item.
+                let answer = correction_answer_text(&params).or_else(|| {
+                    let text = lock(&handler_deltas).clone();
+                    (!text.trim().is_empty()).then_some(text)
+                });
+                let _ = answer_tx.send(answer.ok_or(AdapterError::Protocol));
+            }
+            _ => {}
+        },
+        // The child died before settling the turn.
+        IncomingMessage::Closed => {
+            let _ = answer_tx.send(Err(AdapterError::Protocol));
+        }
+        IncomingMessage::Request { id, .. } => {
+            // Approvals cannot happen under `approvalPolicy: "never"`; decline
+            // anything that still arrives so the turn keeps moving.
+            responder.respond_error(id, -32601, "method not supported");
+        }
+    });
+    let connection = JsonRpcConnection::spawn(command, handler)?;
+
+    let result: Result<String, AdapterError> = async {
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            connection.request(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "kiword-listen",
+                        "title": "Listen",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| AdapterError::Protocol)?
+        .map_err(|_| AdapterError::Protocol)?;
+
+        let thread = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            connection.request(
+                "thread/start",
+                json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "ephemeral": true,
+                    "config": { "mcp_servers": {} },
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| AdapterError::Protocol)?
+        .map_err(|_| AdapterError::Protocol)?;
+        let thread_id = thread
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or(AdapterError::Protocol)?
+            .to_string();
+
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            connection.request("turn/start", correction_turn_params(&thread_id, prompt)),
+        )
+        .await
+        .map_err(|_| AdapterError::Protocol)?
+        .map_err(|_| AdapterError::Protocol)?;
+
+        // The answer arrives through the notification handler.
+        tokio::time::timeout(CORRECTION_TIMEOUT, answer_rx.recv())
+            .await
+            .map_err(|_| AdapterError::Protocol)?
+            .ok_or(AdapterError::Protocol)?
+    }
+    .await;
+    connection.shutdown().await;
+    result
+}
+
+/// Builds the locked-down `turn/start` params for one correction turn
+/// (task 3.3): no approvals, a read-only sandbox without network access and
+/// no plugins, on top of the ephemeral thread's empty MCP config.
+fn correction_turn_params(thread_id: &str, prompt: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": prompt }],
+        "approvalPolicy": "never",
+        "sandboxPolicy": { "type": "readOnly", "networkAccess": false },
+        "disabledPluginIds": [],
+    })
+}
+
+/// Extracts the final answer from a `turn/completed` notification: the last
+/// non-empty `agentMessage` item, from either the top-level or the embedded
+/// `turn` object.
+fn correction_answer_text(params: &Value) -> Option<String> {
+    let items = params
+        .get("items")
+        .or_else(|| params.pointer("/turn/items"))?
+        .as_array()?;
+    items
+        .iter()
+        .rev()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("agentMessage"))
+        .find_map(|item| {
+            item.get("text")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|text| !text.trim().is_empty())
+        })
 }
 
 /// Applies one turn's permission override (`approvalPolicy`,
@@ -1474,5 +1613,80 @@ mod tests {
             .expect("join");
         assert!(result.is_ok(), "start_turn failed: {result:?}");
         println!("codex smoke events: {events:?}");
+    }
+
+    #[test]
+    fn correction_params_lock_down_the_turn() {
+        // Task 3.3: the correction turn must run without approvals, tools,
+        // plugins, network or chat history.
+        let params = correction_turn_params("thread-1", "fix lines");
+        assert_eq!(params.get("threadId"), Some(&json!("thread-1")));
+        assert_eq!(
+            params.get("input"),
+            Some(&json!([{ "type": "text", "text": "fix lines" }]))
+        );
+        assert_eq!(params.get("approvalPolicy"), Some(&json!("never")));
+        assert_eq!(
+            params.get("sandboxPolicy"),
+            Some(&json!({ "type": "readOnly", "networkAccess": false }))
+        );
+        assert_eq!(params.get("disabledPluginIds"), Some(&json!([])));
+    }
+
+    #[test]
+    fn correction_answer_prefers_the_final_agent_message_item() {
+        // Observed codex-cli 0.175.x shape: items live at the top level.
+        let params = json!({
+            "turn": { "id": "t1", "status": "completed" },
+            "items": [
+                { "type": "reasoning", "text": "thinking" },
+                { "type": "agentMessage", "text": "{\"status\":\"corrected\"}" },
+            ],
+        });
+        assert_eq!(
+            correction_answer_text(&params),
+            Some("{\"status\":\"corrected\"}".to_string())
+        );
+
+        // Embedded `turn.items` shape still resolves.
+        let embedded = json!({
+            "turn": {
+                "status": "completed",
+                "items": [{ "type": "agentMessage", "text": "answer" }],
+            },
+        });
+        assert_eq!(correction_answer_text(&embedded), Some("answer".to_string()));
+
+        // Empty or missing agent messages yield nothing so the delta
+        // fallback gets a chance.
+        let empty = json!({ "items": [{ "type": "agentMessage", "text": "" }] });
+        assert_eq!(correction_answer_text(&empty), None);
+        assert_eq!(correction_answer_text(&json!({})), None);
+    }
+
+    /// Manual smoke for the correction path; run with
+    /// `cargo test listen::agent::adapters::codex::tests::manual_smoke_correction -- --ignored --nocapture`.
+    /// Note (task 3.3d): the read-only sandbox does not remove the shell tool
+    /// — a probe confirmed the model can still execute read-only commands.
+    /// That is the strongest isolation Codex offers and is accepted by the
+    /// spec (its story is sandboxing, not tool removal), so the prompt below
+    /// stays a plain text exchange instead of inviting tool use.
+    #[tokio::test]
+    #[ignore = "requires the installed codex CLI"]
+    async fn manual_smoke_correction_codex() {
+        let entry = crate::listen::agent::catalog::find("codex").expect("codex catalog entry");
+        let dir = tempfile::tempdir().unwrap();
+        // A plain reply keeps the smoke about the protocol round-trip, not
+        // about sandbox behavior.
+        let prompt = "Reply with the single word: pong";
+        let answer = tokio::time::timeout(
+            Duration::from_secs(90),
+            run_correction(&entry, prompt, dir.path()),
+        )
+        .await
+        .expect("correction smoke timed out")
+        .expect("correction turn failed");
+        println!("codex correction answer: {answer}");
+        assert!(answer.contains("pong"), "unexpected answer: {answer}");
     }
 }

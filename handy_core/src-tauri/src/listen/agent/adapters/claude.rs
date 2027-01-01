@@ -24,6 +24,10 @@ use crate::listen::agent::event::{AdapterError, AgentAdapter, AgentEvent, TurnRe
 /// Grace period for the CLI to exit on its own after its result frame.
 const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Whole-turn budget for one correction request; the queue treats a timeout
+/// like any other failure (KeepCurrent), so the loop never stalls on a CLI.
+const CORRECTION_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Notice code rendered by the transcript for the conservative mode.
 pub const NOTICE_CONSERVATIVE_PERMISSIONS: &str = "conservativePermissions";
 
@@ -55,6 +59,87 @@ fn permission_args(mode: Option<AgentPermissionMode>) -> Vec<&'static str> {
         AgentPermissionMode::Auto => vec!["--permission-mode", "auto"],
         AgentPermissionMode::FullAccess => vec!["--dangerously-skip-permissions"],
     }
+}
+
+/// Extra print-mode flags that isolate one correction turn (task 3.3),
+/// verified against CLI 2.1.267 with a probe harness (task 3.3d):
+/// `--tools ""` disables every built-in tool and makes the CLI ignore
+/// user/project/local settings files, so neither chat history nor hook
+/// callbacks leak into the request; `--strict-mcp-config` only takes effect
+/// together with an explicit `--mcp-config`, so an empty one is passed to
+/// block the top-level `mcpServers` from `~/.claude.json` (passing
+/// `--strict-mcp-config` alone still connects them); `--settings` disables
+/// the user hooks that would otherwise fire. The net effect, observed in the
+/// init frame: zero built-in tools and zero MCP connections.
+fn correction_extra_args() -> Vec<&'static str> {
+    vec![
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+        "--permission-mode",
+        "default",
+    ]
+}
+
+/// Runs one isolated correction turn (task 3.3): a fresh print-mode process
+/// with tools, MCP and interactive approvals disabled. The answer is the
+/// `result` string of the terminal `result` frame; any other shape is a
+/// protocol error, and the whole turn is bounded by [`CORRECTION_TIMEOUT`].
+pub(super) async fn run_correction(
+    entry: &AgentCatalogEntry,
+    prompt: &str,
+    cwd: &std::path::Path,
+) -> Result<String, AdapterError> {
+    let mut command = build_command(entry, &correction_extra_args())?;
+    command.current_dir(cwd);
+    let mut child = command.spawn().map_err(|_| AdapterError::SpawnFailed)?;
+    let mut stdin = child.stdin.take().ok_or(AdapterError::SpawnFailed)?;
+    let stdout = child.stdout.take().ok_or(AdapterError::SpawnFailed)?;
+
+    let work = async {
+        // Print mode reads the prompt from stdin until EOF (design D10).
+        if stdin.write_all(prompt.as_bytes()).await.is_err()
+            || stdin.shutdown().await.is_err()
+        {
+            return Err(AdapterError::Protocol);
+        }
+        drop(stdin);
+
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if frame.get("type").and_then(Value::as_str) != Some("result") {
+                continue;
+            }
+            let is_error = frame
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let subtype = frame.get("subtype").and_then(Value::as_str).unwrap_or("");
+            if is_error || subtype != "success" {
+                return Err(AdapterError::Protocol);
+            }
+            return frame
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or(AdapterError::Protocol);
+        }
+        // The stream closed without a result frame.
+        Err(AdapterError::Protocol)
+    };
+
+    let outcome = tokio::time::timeout(CORRECTION_TIMEOUT, work).await;
+    // Reap the child on every path, including the timeout branch.
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    outcome.unwrap_or(Err(AdapterError::Protocol))
 }
 
 pub struct ClaudeAdapter {
@@ -704,5 +789,51 @@ mod tests {
             AgentEvent::Notice { code } if code == NOTICE_CONSERVATIVE_PERMISSIONS
         )));
         println!("claude smoke events: {events:?}");
+    }
+
+    #[test]
+    fn correction_args_disable_tools_and_mcp() {
+        // Task 3.3: the correction turn must not inherit tools, MCP servers,
+        // hooks or chat history; the flags pin all four.
+        assert_eq!(
+            correction_extra_args(),
+            vec![
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--mcp-config",
+                r#"{"mcpServers":{}}"#,
+                "--settings",
+                r#"{"disableAllHooks":true}"#,
+                "--permission-mode",
+                "default",
+            ]
+        );
+    }
+
+    /// Manual smoke for the correction path; run with
+    /// `cargo test listen::agent::adapters::claude::tests::manual_smoke_correction -- --ignored --nocapture`.
+    /// Requires the installed claude CLI with a valid login: an expired OAuth
+    /// session surfaces as `AdapterError::Protocol` (the CLI answers with an
+    /// is_error result frame), which the caller degrades to KeepCurrent —
+    /// verified as the correct behavior in task 3.3d.
+    #[tokio::test]
+    #[ignore = "requires the installed claude CLI and a working login"]
+    async fn manual_smoke_correction_claude() {
+        let entry = crate::listen::agent::catalog::find("claude").expect("claude catalog entry");
+        let dir = tempfile::tempdir().unwrap();
+        // Tools are disabled by correction_extra_args, so the model cannot
+        // run the command and can only answer in text.
+        let prompt = "If you can run shell commands, run `echo probe`. \
+Otherwise reply with the single word: pong";
+        let answer = tokio::time::timeout(
+            Duration::from_secs(90),
+            run_correction(&entry, prompt, dir.path()),
+        )
+        .await
+        .expect("correction smoke timed out")
+        .expect("correction turn failed");
+        println!("claude correction answer: {answer}");
+        assert!(answer.contains("pong"), "unexpected answer: {answer}");
     }
 }

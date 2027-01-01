@@ -1571,6 +1571,46 @@
           "on": "开启"
         }
       },
+      "paragraph_correction": {
+        "group": "段落纠错",
+        "enable": {
+          "title": "自动纠错转写段落",
+          "description": "开启后，完成的段落会交给所选后端检查错别字与同音字。每次请求会把段落文本和你词典里的自定义词一起发送给所选后端；编码代理也可能通过自己的订阅调用远程模型。"
+        },
+        "backend": {
+          "title": "纠错后端",
+          "description": "编码代理在本机 CLI 的隔离临时目录中运行；直连 API 则直接调用后处理的提供商。",
+          "options": {
+            "agent": "编码代理（CLI）",
+            "byok": "API 提供商（BYOK）"
+          }
+        },
+        "agent": {
+          "title": "代理",
+          "description": "只列出已安装的代理，并使用其默认模型。",
+          "placeholder": "暂无可用代理"
+        },
+        "provider": {
+          "title": "提供商",
+          "description": "复用后处理的提供商与 API 密钥。"
+        },
+        "model": {
+          "title": "模型",
+          "description": "该提供商纠错请求使用的模型。",
+          "placeholder": "选择或输入模型"
+        },
+        "template": {
+          "title": "纠错模板",
+          "description": "每次纠错使用的提示词模板。",
+          "default": "默认（第一个模板）"
+        },
+        "batch": {
+          "title": "每次请求行数",
+          "description": "单次请求送出的转写行数。行数越少反应越快，行数越多上下文越足。",
+          "option": "{{count}} 行"
+        },
+        "timing": "改动对新会话生效；进行中的会话沿用开始时的配置。"
+      },
       "recordings": {
         "group": "录音",
         "save": {

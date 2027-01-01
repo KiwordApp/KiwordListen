@@ -34,6 +34,7 @@ import { KiwordAboutSettings } from "@listen/features/settings/KiwordAboutSettin
 import { MeetingDetectionSettings } from "@listen/features/settings/MeetingDetectionSettings";
 import { ListenRecordingsSettings } from "@listen/features/settings/ListenRecordingsSettings";
 import { SpeakerAttributionSettings } from "@listen/features/settings/SpeakerAttributionSettings";
+import { ParagraphCorrectionSettings } from "@listen/features/settings/ParagraphCorrectionSettings";
 
 // flow is first-run onboarding; the rest are single screens for returning users.
 type OnboardingStep =
@@ -84,6 +85,7 @@ const renderSettingsContent = (
         <MeetingDetectionSettings />
         <ListenRecordingsSettings />
         <SpeakerAttributionSettings />
+        <ParagraphCorrectionSettings />
       </div>
     );
   }

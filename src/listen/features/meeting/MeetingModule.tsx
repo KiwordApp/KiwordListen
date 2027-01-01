@@ -288,18 +288,22 @@ export function MeetingModule({
         // Same-speaker fragments are merged by the backend into the
         // previous row: the merged event reuses that row's start_ms and
         // speaker, so an exact match replaces the line in place instead of
-        // appending a fragmented twin.
-        const idx = prev.findIndex(
-          (tr) =>
-            tr.start_ms === event.payload.start_ms &&
-            (tr.speaker ?? "") === (event.payload.speaker ?? ""),
+        // appending a fragmented twin. Rows carry the stable segment id,
+        // which is the reliable key; start/speaker only serves rows that
+        // predate ids.
+        const payload = event.payload;
+        const idx = prev.findIndex((tr) =>
+          payload.segment_id != null && tr.segment_id != null
+            ? tr.segment_id === payload.segment_id
+            : tr.start_ms === payload.start_ms &&
+              (tr.speaker ?? "") === (payload.speaker ?? ""),
         );
         if (idx >= 0) {
           const copy = prev.slice();
-          copy[idx] = event.payload;
+          copy[idx] = payload;
           return copy;
         }
-        return [...prev.slice(-199), event.payload];
+        return [...prev.slice(-199), payload];
       });
     });
     return () => {
@@ -332,6 +336,9 @@ export function MeetingModule({
       if (loaded === null || cancelled) return;
       const lines = loaded.segments.map((seg) => ({
         meeting_id: loaded.id,
+        // Stable row id so a later listen-segment-updated patch can find
+        // this line without relying on start/speaker heuristics.
+        segment_id: seg.id,
         start_ms: seg.start_ms,
         end_ms: seg.end_ms,
         text: seg.text,
@@ -377,6 +384,28 @@ export function MeetingModule({
           }),
         );
       })();
+    });
+    return () => {
+      void unlisten.then((unlistenFn) => unlistenFn());
+    };
+  }, []);
+
+  // A committed correction replaces one persisted row's text (design
+  // decision 2). Patch the matching line in place; rows that no longer
+  // match (deleted, re-attributed or already replaced) are left alone,
+  // so a late result can never overwrite newer speech (spec: 迟到结果).
+  useEffect(() => {
+    const unlisten = events.listenSegmentUpdated.listen((event) => {
+      if (event.payload.meeting_id !== meetingIdRef.current) return;
+      setTranscripts((prev) => {
+        const idx = prev.findIndex(
+          (tr) => tr.segment_id === event.payload.segment_id,
+        );
+        if (idx < 0) return prev;
+        const copy = prev.slice();
+        copy[idx] = { ...copy[idx], text: event.payload.text };
+        return copy;
+      });
     });
     return () => {
       void unlisten.then((unlistenFn) => unlistenFn());
