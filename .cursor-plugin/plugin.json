@@ -1,0 +1,20 @@
+{
+  "name": "kiword-listen",
+  "displayName": "Kiword Listen",
+  "version": "0.1.10",
+  "description": "Local-first AI meeting transcription and dictation. Ships an MCP server so AI agents can capture meetings, search transcripts, and manage notes on-device.",
+  "author": {
+    "name": "Kiword",
+    "email": "kevin@kiword.app"
+  },
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "transcription",
+    "meeting-notes",
+    "dictation",
+    "speech-to-text",
+    "productivity"
+  ],
+  "logo": "handy_core/src-tauri/icons/128x128@2x.png"
+}
