@@ -424,10 +424,20 @@ mod tests {
                 user_identity: Some("user@example.com".to_string()),
             }
         );
-        assert!(registry
+        // The Zoom client is claimed by its own provider now: a title
+        // without the brand label routes there with a `NotMeeting`
+        // outcome instead of staying unclaimed.
+        let inspection = registry
             .inspect_all("zoom.exe", "anything | x | y | Microsoft Teams", 42)
+            .expect("zoom executable must be claimed");
+        assert_eq!(inspection.provider_id, "zoom");
+        assert_eq!(inspection.outcome, Outcome::NotMeeting);
+        // Executables no provider claims stay unclaimed.
+        assert!(registry
+            .inspect_all("notepad.exe", "anything | x | y | Microsoft Teams", 42)
             .is_none());
         assert!(registry.matches_any_executable("Teams.exe"));
+        assert!(registry.matches_any_executable("zoom.exe"));
         assert!(!registry.matches_any_executable("notepad.exe"));
     }
 

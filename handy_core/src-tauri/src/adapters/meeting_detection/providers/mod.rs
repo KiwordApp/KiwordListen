@@ -4,9 +4,15 @@
 
 use super::MeetingProvider;
 
+pub mod meet;
 pub mod teams;
+pub mod zoom;
 
-/// All providers shipped with the app (v1: Teams only).
+/// All providers shipped with the app.
 pub fn builtin_providers() -> Vec<Box<dyn MeetingProvider>> {
-    vec![Box::new(teams::TeamsProvider)]
+    vec![
+        Box::new(teams::TeamsProvider),
+        Box::new(meet::GoogleMeetProvider),
+        Box::new(zoom::ZoomProvider),
+    ]
 }
