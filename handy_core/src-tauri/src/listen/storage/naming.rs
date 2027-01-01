@@ -9,7 +9,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use specta::Type;
 
-use super::{Cluster, StorageManager};
+use super::{bump_meeting_revision, ensure_live_meeting, Cluster, StorageManager};
+use crate::listen::migrations;
 use crate::listen::voice::naming as scoring;
 use scoring::{ClusterSpeech, MicSpans, Span};
 
@@ -103,7 +104,11 @@ pub(crate) fn resolve_name(conn: &Connection, name: &str) -> Result<NameMatch> {
 /// Create a new person row with this display name (the explicit creation path).
 /// Creation never checks for an existing name: two people may share one.
 pub(crate) fn create_person(conn: &Connection, name: &str) -> Result<i64> {
-    conn.execute("INSERT INTO people (name) VALUES (?1)", [name])?;
+    let now = migrations::now_ms();
+    conn.execute(
+        "INSERT INTO people (name, uuid, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+        params![name, uuid::Uuid::new_v4().to_string(), now],
+    )?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -231,10 +236,10 @@ fn drop_shared_mics(conn: &Connection, mics: &mut MicSpans) -> Result<()> {
 /// people too. An ambiguous name is left unresolved: it attaches to no person and
 /// creates no third one (design). `spoke` is set for the people a cluster is bound to.
 /// Only new or changed rows are written, so an unchanged roster writes nothing (risk:
-/// write amplification).
-fn write_participants(conn: &Connection, meeting: i64, roster: &[RosterRow]) -> Result<()> {
+/// write amplification). Returns whether any row was inserted or updated.
+fn write_participants(conn: &Connection, meeting: i64, roster: &[RosterRow]) -> Result<bool> {
     if roster.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let spoke_people: BTreeSet<i64> = {
         let mut stmt = conn.prepare(
@@ -246,6 +251,7 @@ fn write_participants(conn: &Connection, meeting: i64, roster: &[RosterRow]) -> 
             .collect::<rusqlite::Result<_>>()?;
         rows
     };
+    let mut wrote = false;
     for row in roster {
         let person = match resolve_name(conn, &row.name)? {
             NameMatch::One(person) => person,
@@ -265,12 +271,16 @@ fn write_participants(conn: &Connection, meeting: i64, roster: &[RosterRow]) -> 
             .optional()?;
         match existing {
             None => {
+                let now = migrations::now_ms();
                 conn.execute(
                     "INSERT INTO meeting_participants
-                     (meeting_id, person_id, spoke, source, first_seen_ms, last_seen_ms)
-                     VALUES (?1, ?2, ?3, 'roster', ?4, ?5)",
-                    params![meeting, person, spoke, row.first_seen_ms, row.last_seen_ms],
+                     (meeting_id, person_id, spoke, source, first_seen_ms, last_seen_ms,
+                      uuid, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'roster', ?4, ?5, ?6, ?7, ?7)",
+                    params![meeting, person, spoke, row.first_seen_ms, row.last_seen_ms,
+                        uuid::Uuid::new_v4().to_string(), now],
                 )?;
+                wrote = true;
             }
             Some((stored_spoke, first, last)) => {
                 // The roster is a full replay, so `first` never moves; widen the window
@@ -279,15 +289,17 @@ fn write_participants(conn: &Connection, meeting: i64, roster: &[RosterRow]) -> 
                 let last = last.map_or(row.last_seen_ms, |v| v.max(row.last_seen_ms));
                 if stored_spoke != spoke || first != row.first_seen_ms || last != row.last_seen_ms {
                     conn.execute(
-                        "UPDATE meeting_participants SET spoke = ?3, first_seen_ms = ?4, last_seen_ms = ?5
+                        "UPDATE meeting_participants SET spoke = ?3, first_seen_ms = ?4, last_seen_ms = ?5,
+                            updated_at = ?6
                          WHERE meeting_id = ?1 AND person_id = ?2",
-                        params![meeting, person, spoke, first, last],
+                        params![meeting, person, spoke, first, last, migrations::now_ms()],
                     )?;
+                    wrote = true;
                 }
             }
         }
     }
-    Ok(())
+    Ok(wrote)
 }
 
 /// Who spoke where, and who had a mic open when, for one meeting.
@@ -392,8 +404,9 @@ fn apply_auto_names(conn: &Connection, meeting: i64) -> Result<bool> {
         match target {
             Some((person, score)) if automatic && bound == Some(person) => {
                 conn.execute(
-                    "UPDATE meeting_speakers SET bound_score = ?3 WHERE meeting_id = ?1 AND cluster_key = ?2",
-                    params![meeting, key, score],
+                    "UPDATE meeting_speakers SET bound_score = ?3, updated_at = ?4
+                     WHERE meeting_id = ?1 AND cluster_key = ?2",
+                    params![meeting, key, score, migrations::now_ms()],
                 )?;
             }
             Some((person, score)) => {
@@ -423,6 +436,7 @@ impl StorageManager {
         roster: &[RosterRow],
     ) -> Result<bool> {
         self.transaction(|tx| {
+            ensure_live_meeting(tx, meeting)?;
             let clusters: i64 = tx.query_row(
                 "SELECT count(*) FROM meeting_speakers WHERE meeting_id = ?1 AND side = 'far'",
                 [meeting],
@@ -433,18 +447,30 @@ impl StorageManager {
             } else {
                 tx.execute("DELETE FROM meeting_mic_spans WHERE meeting_id = ?1", [meeting])?;
                 {
+                    let now = migrations::now_ms();
                     let mut insert = tx.prepare(
-                        "INSERT INTO meeting_mic_spans (meeting_id, name, start_ms, end_ms, is_self)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT INTO meeting_mic_spans (meeting_id, name, start_ms, end_ms, is_self, uuid, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
                     )?;
                     for span in mic_spans {
-                        insert.execute(params![meeting, span.name, span.start_ms as i64, span.end_ms as i64, span.is_self])?;
+                        insert.execute(params![
+                            meeting,
+                            span.name,
+                            span.start_ms as i64,
+                            span.end_ms as i64,
+                            span.is_self,
+                            uuid::Uuid::new_v4().to_string(),
+                            now
+                        ])?;
                     }
                 }
                 apply_auto_names(tx, meeting)?
             };
             // After naming, so `spoke` sees this round's bindings.
-            write_participants(tx, meeting, roster)?;
+            let participants_changed = write_participants(tx, meeting, roster)?;
+            if changed || participants_changed {
+                bump_meeting_revision(tx, meeting)?;
+            }
             Ok(changed)
         })
     }
@@ -969,7 +995,11 @@ mod tests {
         let first = f.mgr.ensure_speaker("Kevin").unwrap();
         let conn = f.mgr.conn();
         // A second, distinct person with the same display name.
-        conn.execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+        conn.execute(
+            "INSERT INTO people (name, uuid, created_at, updated_at) VALUES ('Kevin', ?1, 1, 1)",
+            [uuid::Uuid::new_v4().to_string()],
+        )
+        .unwrap();
         let second = conn.last_insert_rowid();
         assert_ne!(first, second);
 
@@ -999,8 +1029,13 @@ mod tests {
         f.talks("s0", 1, 0);
         {
             let conn = f.mgr.conn();
-            conn.execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
-            conn.execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+            for _ in 0..2 {
+                conn.execute(
+                    "INSERT INTO people (name, uuid, created_at, updated_at) VALUES ('Kevin', ?1, 1, 1)",
+                    [uuid::Uuid::new_v4().to_string()],
+                )
+                .unwrap();
+            }
         }
         let before: i64 = f
             .mgr
@@ -1037,7 +1072,13 @@ mod tests {
         assert_eq!(f.speaker("s0").name_source.as_deref(), Some("uia"));
 
         // A second real person now shares the display label.
-        f.mgr.conn().execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+        f.mgr
+            .conn()
+            .execute(
+                "INSERT INTO people (name, uuid, created_at, updated_at) VALUES ('Kevin', ?1, 1, 1)",
+                [uuid::Uuid::new_v4().to_string()],
+            )
+            .unwrap();
 
         // Re-evaluating the same mic evidence must drop the now-ambiguous binding.
         assert!(f.run(&[open("Kevin", 0, 60)]));
@@ -1054,7 +1095,13 @@ mod tests {
         let f = fixture();
         f.talks("s0", 1, 0);
         let first = f.mgr.ensure_speaker("Kevin").unwrap();
-        f.mgr.conn().execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+        f.mgr
+            .conn()
+            .execute(
+                "INSERT INTO people (name, uuid, created_at, updated_at) VALUES ('Kevin', ?1, 1, 1)",
+                [uuid::Uuid::new_v4().to_string()],
+            )
+            .unwrap();
         f.mgr
             .transaction(|tx| Cluster::bind(tx, f.meeting, "s0", first, "profile", None))
             .unwrap();
@@ -1073,7 +1120,13 @@ mod tests {
         let f = fixture();
         f.talks("s0", 1, 0);
         let first = f.mgr.ensure_speaker("Kevin").unwrap();
-        f.mgr.conn().execute("INSERT INTO people (name) VALUES ('Kevin')", []).unwrap();
+        f.mgr
+            .conn()
+            .execute(
+                "INSERT INTO people (name, uuid, created_at, updated_at) VALUES ('Kevin', ?1, 1, 1)",
+                [uuid::Uuid::new_v4().to_string()],
+            )
+            .unwrap();
         // Manual rename that selects the first Kevin by id.
         f.mgr.rename_meeting_speaker(f.meeting, "s0", "Kevin", Some(first), None).unwrap();
 

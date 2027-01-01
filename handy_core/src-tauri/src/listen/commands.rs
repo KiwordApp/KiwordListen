@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use tauri::{AppHandle, Emitter, State};
 
 use super::attachments;
@@ -221,28 +222,58 @@ pub fn delete_listen_meeting(
     storage: State<'_, Arc<StorageManager>>,
     meeting_id: i64,
 ) -> Result<(), String> {
+    // The attachment directory is keyed by the meeting uuid, which must be
+    // resolved before the row is gone.
+    let meeting_uuid = storage.meeting_uuid(meeting_id).map_err(|e| e.to_string())?;
     storage.delete_meeting(meeting_id).map_err(|e| e.to_string())?;
     // Best-effort: leftover files must never fail the delete (design: a meeting
     // delete removes its attachment directory).
-    if let Ok(root) = attachments::root(&app) {
-        attachments::remove_meeting(&root, meeting_id);
+    if let (Some(meeting_uuid), Ok(root)) = (meeting_uuid, attachments::root(&app)) {
+        attachments::remove_meeting(&root, &meeting_uuid);
     }
     Ok(())
 }
 
 /// Copy an inserted image into the meeting's attachment directory and return
 /// the relative reference the note stores (change
-/// `add-listen-note-attachments`; design: the backend owns the path).
+/// `add-listen-note-attachments`; design: the backend owns the path). The
+/// same save generates the logical file manifest row (design: manifest rows
+/// are written on attachment save); a meeting that refuses the manifest
+/// leaves no orphan file.
 #[tauri::command]
 #[specta::specta]
 pub fn save_listen_note_attachment(
     app: AppHandle,
+    storage: State<'_, Arc<StorageManager>>,
     meeting_id: i64,
     file_name: String,
     bytes: Vec<u8>,
 ) -> Result<String, String> {
     let root = attachments::root(&app).map_err(|e| e.to_string())?;
-    attachments::save(&root, meeting_id, &file_name, &bytes).map_err(|e| e.to_string())
+    // The stored reference and directory are keyed by the meeting uuid, not
+    // the row id (spec: attachments/{meeting_uuid}/).
+    let meeting_uuid = storage
+        .meeting_uuid(meeting_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "meeting not found".to_string())?;
+    let reference =
+        attachments::save(&root, &meeting_uuid, &file_name, &bytes).map_err(|e| e.to_string())?;
+    let manifest = storage.save_attachment_manifest(
+        meeting_id,
+        &reference,
+        bytes.len() as i64,
+        &format!("{:x}", sha2::Sha256::digest(&bytes)),
+        attachments::mime_type(&reference),
+    );
+    if let Err(e) = manifest {
+        // The file must never exist without its manifest row: undo the
+        // copy, best-effort, and report the failure instead.
+        if let Ok(resolved) = attachments::resolve(&root, &reference) {
+            let _ = std::fs::remove_file(resolved);
+        }
+        return Err(e.to_string());
+    }
+    Ok(reference)
 }
 
 /// Absolute path for an `attachments/...` reference, rejected when it would

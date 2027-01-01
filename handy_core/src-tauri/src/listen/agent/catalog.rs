@@ -109,7 +109,20 @@ pub struct AgentModelOption {
 
 /// All supported agents in display order.
 pub fn catalog() -> Vec<AgentCatalogEntry> {
-    vec![claude(), codex(), gemini(), opencode(), qwen_code()]
+    vec![
+        claude(),
+        codex(),
+        gemini(),
+        opencode(),
+        qwen_code(),
+        copilot(),
+        cursor(),
+        kimi(),
+        kiro(),
+        qoder_cn(),
+        codebuddy(),
+        dsh(),
+    ]
 }
 
 /// Looks up one catalog entry by its stable id.
@@ -267,6 +280,154 @@ fn qwen_code() -> AgentCatalogEntry {
     }
 }
 
+fn copilot() -> AgentCatalogEntry {
+    AgentCatalogEntry {
+        id: "copilot".to_string(),
+        display_name: "GitHub Copilot".to_string(),
+        icon_key: "copilot".to_string(),
+        transport: AgentTransport::Acp,
+        // Adapted from Orca's `COPILOT_LAUNCH_SPEC` (MIT).
+        launch: launch("copilot", &["--acp"], &[]),
+        // Earlier ACP sessions ran without the enterprise's managed settings.
+        minimum_versions: vec!["1.0.88".to_string()],
+        install_guidance: "curl -fsSL https://gh.io/copilot-install | bash".to_string(),
+        login_guidance: "copilot login".to_string(),
+        permission_modes: vec![
+            AgentPermissionMode::Ask,
+            AgentPermissionMode::FullAccess,
+        ],
+    }
+}
+
+fn cursor() -> AgentCatalogEntry {
+    AgentCatalogEntry {
+        id: "cursor".to_string(),
+        display_name: "Cursor".to_string(),
+        icon_key: "cursor".to_string(),
+        transport: AgentTransport::Acp,
+        // Adapted from Orca's `CURSOR_LAUNCH_SPEC` (MIT).
+        launch: launch("cursor-agent", &["--disable-auto-update", "acp"], &[]),
+        // Legacy calendar builds (2026.x) and unified 2.x builds have separate
+        // floors, mirroring Orca's `cursorMinimumVersion`.
+        minimum_versions: vec!["2.0.13".to_string(), "2026.10.21".to_string()],
+        install_guidance: "curl https://cursor.com/install -fsS | bash".to_string(),
+        login_guidance: "cursor-agent login".to_string(),
+        permission_modes: vec![
+            AgentPermissionMode::Ask,
+            AgentPermissionMode::FullAccess,
+        ],
+    }
+}
+
+fn kimi() -> AgentCatalogEntry {
+    AgentCatalogEntry {
+        id: "kimi".to_string(),
+        display_name: "Kimi Code".to_string(),
+        icon_key: "kimi".to_string(),
+        transport: AgentTransport::Acp,
+        // Adapted from Orca's `KIMI_LAUNCH_SPEC` (MIT).
+        // A staged update would otherwise replace the binary when a turn starts.
+        launch: launch(
+            "kimi",
+            &["acp"],
+            &[("KIMI_CODE_NO_AUTO_UPDATE", "1")],
+        ),
+        // 2.5.0 stopped failing initialize during startup.
+        minimum_versions: vec!["2.5.0".to_string()],
+        install_guidance: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash"
+            .to_string(),
+        login_guidance: "kimi login".to_string(),
+        permission_modes: vec![
+            AgentPermissionMode::Ask,
+            AgentPermissionMode::FullAccess,
+        ],
+    }
+}
+
+fn kiro() -> AgentCatalogEntry {
+    AgentCatalogEntry {
+        id: "kiro".to_string(),
+        display_name: "Kiro".to_string(),
+        icon_key: "kiro".to_string(),
+        transport: AgentTransport::Acp,
+        // Adapted from Orca's `KIRO_LAUNCH_SPEC` (MIT). The v2 engine speaks
+        // another protocol, so Full access approves each permission request.
+        launch: launch(
+            "kiro-cli",
+            &["acp", "--agent-engine", "v3", "--auth-method", "cli"],
+            &[],
+        ),
+        // The oldest release checked live.
+        minimum_versions: vec!["3.1.0".to_string()],
+        install_guidance: "curl -fsSL https://cli.kiro.dev/install | bash".to_string(),
+        login_guidance: "kiro-cli login".to_string(),
+        permission_modes: vec![
+            AgentPermissionMode::Ask,
+            AgentPermissionMode::FullAccess,
+        ],
+    }
+}
+
+fn qoder_cn() -> AgentCatalogEntry {
+    AgentCatalogEntry {
+        id: "qoder-cn".to_string(),
+        display_name: "Qoder CLI China".to_string(),
+        icon_key: "qoder-cn".to_string(),
+        transport: AgentTransport::Acp,
+        // Adapted from Orca's `QODER_CN_LAUNCH_SPEC` (MIT).
+        launch: launch("qoderclicn", &["--acp"], &[]),
+        minimum_versions: Vec::new(),
+        install_guidance: install_line(
+            "https://qoder.com.cn/install.ps1",
+            "curl -fsSL https://qoder.com.cn/install | bash",
+        ),
+        login_guidance: "qoderclicn (then /login)".to_string(),
+        permission_modes: vec![
+            AgentPermissionMode::Ask,
+            AgentPermissionMode::FullAccess,
+        ],
+    }
+}
+
+fn codebuddy() -> AgentCatalogEntry {
+    AgentCatalogEntry {
+        id: "codebuddy".to_string(),
+        display_name: "CodeBuddy".to_string(),
+        icon_key: "codebuddy".to_string(),
+        transport: AgentTransport::Acp,
+        // Adapted from Orca's `CODEBUDDY_LAUNCH_SPEC` (MIT).
+        launch: launch("codebuddy", &["--acp"], &[]),
+        // 2.121.0 added the Full Access mode.
+        minimum_versions: vec!["2.121.0".to_string()],
+        install_guidance: "npm install -g @tencent-ai/codebuddy-code".to_string(),
+        login_guidance: "codebuddy (then /login)".to_string(),
+        permission_modes: vec![
+            AgentPermissionMode::Ask,
+            AgentPermissionMode::FullAccess,
+        ],
+    }
+}
+
+fn dsh() -> AgentCatalogEntry {
+    AgentCatalogEntry {
+        id: "dsh".to_string(),
+        display_name: "DeepSeek Harness".to_string(),
+        icon_key: "dsh".to_string(),
+        transport: AgentTransport::Acp,
+        // Adapted from Orca's `DSH_LAUNCH_SPEC` (MIT).
+        launch: launch("dsh", &["--profile", "acp"], &[]),
+        // The oldest release serving ACP chats.
+        minimum_versions: vec!["0.2.0".to_string()],
+        install_guidance: "npm install -g @deepseek-ai/dsh".to_string(),
+        // `dsh web` opens the local models & credentials UI; DEEPSEEK_API_KEY also works.
+        login_guidance: "dsh web (or set DEEPSEEK_API_KEY)".to_string(),
+        permission_modes: vec![
+            AgentPermissionMode::Ask,
+            AgentPermissionMode::FullAccess,
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,7 +482,18 @@ mod tests {
         let codex = find("codex").expect("codex entry");
         assert_eq!(codex.transport, AgentTransport::CodexAppServer);
 
-        for id in ["gemini", "opencode", "qwen-code"] {
+        for id in [
+            "gemini",
+            "opencode",
+            "qwen-code",
+            "copilot",
+            "cursor",
+            "kimi",
+            "kiro",
+            "qoder-cn",
+            "codebuddy",
+            "dsh",
+        ] {
             let entry = find(id).unwrap_or_else(|| panic!("missing {id}"));
             assert_eq!(entry.transport, AgentTransport::Acp);
             assert!(!entry.launch.args.is_empty(), "missing ACP args for {id}");
