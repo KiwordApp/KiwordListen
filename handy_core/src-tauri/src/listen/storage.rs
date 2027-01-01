@@ -14,10 +14,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use log::warn;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use specta::Type;
 use tauri::AppHandle;
+
+use super::migrations;
 
 mod clusters;
 mod naming;
@@ -36,11 +39,15 @@ const PERSON_COOCCURRENCE_LIMIT: usize = 10;
 /// items) one meeting returns, so a common word cannot flood the result list.
 const SEARCH_HITS_PER_KIND: usize = 3;
 
-/// The one schema `listen.db` is built from (D2/D10). Development builds do
-/// not migrate: fresh and existing databases take the same path here, there
-/// is no `user_version` and no upgrade script. Every object is created with
-/// `IF NOT EXISTS` so opening an existing database is a no-op.
-const BASELINE_SCHEMA_SQL: &str = r#"
+/// The schema `listen.db` is built from (D2/D10). A fresh database is
+/// created from this baseline in one transaction and stamped with the
+/// latest `user_version`; older databases are upgraded version by version
+/// (see [`migrations`]). The baseline must describe exactly the schema the
+/// migration chain ends at — the equivalence test in [`migrations`] locks
+/// every object, column, constraint and index against the migrated shape.
+/// Every object is created with `IF NOT EXISTS` so the baseline also
+/// tolerates partially created databases.
+pub(crate) const BASELINE_SCHEMA_SQL: &str = r#"
 -- folders (projects) only; the person/company entity types are legacy.
 CREATE TABLE IF NOT EXISTS entities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,8 +57,20 @@ CREATE TABLE IF NOT EXISTS entities (
     UNIQUE (entity_type, name)
 );
 
+-- devices: installs that have written to this database. Empty on a fresh
+-- database; the current install registers itself at startup.
+CREATE TABLE IF NOT EXISTS devices (
+    device_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+
+-- meetings: stable identity (uuid), revision tracking (sync_version /
+-- dirty / remote_version), device provenance, lifecycle and pipeline
+-- state. `deleted_at` marks a tombstoned meeting that every query hides.
 CREATE TABLE IF NOT EXISTS meetings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL UNIQUE,
     mode TEXT NOT NULL,
     title TEXT NOT NULL,
     started_at INTEGER NOT NULL,
@@ -59,7 +78,21 @@ CREATE TABLE IF NOT EXISTS meetings (
     user_scratchpad TEXT,
     enhanced_summary TEXT,
     calendar_event_id TEXT,
-    folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL
+    folder_id INTEGER REFERENCES entities(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    origin_device_id TEXT REFERENCES devices(device_id),
+    recording_device_id TEXT REFERENCES devices(device_id),
+    transcription_device_id TEXT REFERENCES devices(device_id),
+    lifecycle TEXT NOT NULL DEFAULT 'ended'
+        CHECK (lifecycle IN ('scheduled', 'recording', 'ended')),
+    pipeline_state TEXT NOT NULL DEFAULT 'none'
+        CHECK (pipeline_state IN ('none', 'audio_ready', 'transcribing', 'transcribed', 'agent_done')),
+    deleted_at INTEGER,
+    sync_version INTEGER NOT NULL DEFAULT 1,
+    dirty INTEGER NOT NULL DEFAULT 1 CHECK (dirty IN (0, 1)),
+    remote_version TEXT,
+    CHECK (pipeline_state <> 'transcribing' OR transcription_device_id IS NOT NULL)
 );
 
 -- people: one row per real person. `kind` tells a real person from a shared
@@ -70,10 +103,13 @@ CREATE TABLE IF NOT EXISTS meetings (
 -- real people can share a name, and the local `id` keeps them apart.
 CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'shared')),
     is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1)),
-    is_system INTEGER NOT NULL DEFAULT 0 CHECK (is_system IN (0, 1))
+    is_system INTEGER NOT NULL DEFAULT 0 CHECK (is_system IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_people_self ON people(is_self) WHERE is_self = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_people_system ON people(is_system) WHERE is_system = 1;
@@ -89,6 +125,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_people_system ON people(is_system) WHERE i
 -- only, never audio.
 CREATE TABLE IF NOT EXISTS voice_profile_prototypes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL UNIQUE,
     person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
     model_id TEXT NOT NULL,
     centroid BLOB NOT NULL,
@@ -100,6 +137,7 @@ CREATE INDEX IF NOT EXISTS idx_voice_profile_prototypes_person
 
 CREATE TABLE IF NOT EXISTS segments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL UNIQUE,
     meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
     speaker_id INTEGER REFERENCES people(id),
     speaker_label TEXT,
@@ -108,7 +146,9 @@ CREATE TABLE IF NOT EXISTS segments (
     text TEXT NOT NULL,
     chapter_title TEXT,
     is_overlapping BOOLEAN NOT NULL DEFAULT 0,
-    cluster_key TEXT
+    cluster_key TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_segments_cluster ON segments(meeting_id, cluster_key);
 CREATE INDEX IF NOT EXISTS idx_segments_speaker ON segments(speaker_id);
@@ -133,12 +173,15 @@ END;
 CREATE TABLE IF NOT EXISTS meeting_speakers (
     meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
     cluster_key TEXT NOT NULL,
+    uuid TEXT NOT NULL UNIQUE,
     side TEXT NOT NULL CHECK (side IN ('near', 'far')),
     display_index INTEGER NOT NULL CHECK (display_index > 0),
     speaker_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
     name_source TEXT CHECK (name_source IN ('manual', 'uia', 'profile', 'retro')),
     bound_score REAL,
     merged_into TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
     PRIMARY KEY (meeting_id, cluster_key),
     UNIQUE (meeting_id, display_index),
     FOREIGN KEY (meeting_id, merged_into) REFERENCES meeting_speakers(meeting_id, cluster_key)
@@ -176,7 +219,10 @@ CREATE TABLE IF NOT EXISTS meeting_mic_spans (
     name TEXT NOT NULL,
     start_ms INTEGER NOT NULL,
     end_ms INTEGER NOT NULL,
-    is_self INTEGER NOT NULL DEFAULT 0
+    is_self INTEGER NOT NULL DEFAULT 0,
+    uuid TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_meeting_mic_spans_meeting ON meeting_mic_spans(meeting_id);
 
@@ -216,6 +262,7 @@ WHERE i.kind = 'email'
 -- stored here.
 CREATE TABLE IF NOT EXISTS companies (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL UNIQUE,
     domain TEXT NOT NULL UNIQUE COLLATE NOCASE,
     name TEXT NOT NULL,
     notes TEXT,
@@ -228,11 +275,14 @@ CREATE TABLE IF NOT EXISTS companies (
 CREATE TABLE IF NOT EXISTS meeting_participants (
     meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
     person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    uuid TEXT NOT NULL UNIQUE,
     role TEXT CHECK (role IN ('organizer', 'attendee')),
     spoke INTEGER NOT NULL DEFAULT 0 CHECK (spoke IN (0, 1)),
     source TEXT NOT NULL CHECK (source IN ('roster', 'voice', 'calendar', 'manual')),
     first_seen_ms INTEGER,
     last_seen_ms INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
     PRIMARY KEY (meeting_id, person_id)
 );
 CREATE INDEX IF NOT EXISTS idx_meeting_participants_person ON meeting_participants(person_id);
@@ -243,6 +293,7 @@ CREATE INDEX IF NOT EXISTS idx_meeting_participants_person ON meeting_participan
 -- keeping the raw assignee text as a last-resort label.
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL UNIQUE,
     meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
     item_key TEXT NOT NULL,
     text TEXT NOT NULL,
@@ -255,6 +306,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
     due_at INTEGER,
     position INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
     UNIQUE (meeting_id, item_key)
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_id, status);
@@ -271,6 +324,8 @@ SELECT t.id, t.meeting_id, t.text, t.status, t.due_at, t.position, t.assignee_te
        COALESCE(t.requester_id, rc.speaker_id) AS requester_person_id,
        COALESCE(rp.name, rcp.name, 'Speaker ' || rc.display_index, t.requester_text) AS requester_name
 FROM tasks t
+-- Tombstoned meetings drop out of every task view (task 4.2).
+JOIN meetings m ON m.id = t.meeting_id AND m.deleted_at IS NULL
 LEFT JOIN people ap ON ap.id = t.assignee_id
 LEFT JOIN meeting_speakers ao ON ao.meeting_id = t.meeting_id AND ao.cluster_key = t.assignee_cluster_key
 LEFT JOIN meeting_speakers ac ON ac.meeting_id = ao.meeting_id AND ac.cluster_key = COALESCE(ao.merged_into, ao.cluster_key)
@@ -285,20 +340,50 @@ LEFT JOIN people rcp ON rcp.id = rc.speaker_id;
 -- removed by the storage layer, which owns the recording directory.
 CREATE TABLE IF NOT EXISTS listen_audio (
     meeting_id INTEGER PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+    uuid TEXT NOT NULL UNIQUE,
     path TEXT NOT NULL,
     codec TEXT NOT NULL,
     sample_rate INTEGER NOT NULL,
     channels INTEGER NOT NULL,
     duration_ms INTEGER NOT NULL,
     bytes INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 
 -- segment_highlights: user-marked key lines (D7). One row per marked segment;
 -- deleting the segment or its meeting clears the mark.
 CREATE TABLE IF NOT EXISTS segment_highlights (
     segment_id INTEGER PRIMARY KEY REFERENCES segments(id) ON DELETE CASCADE,
-    created_at INTEGER NOT NULL
+    uuid TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+-- meeting_files: the logical file manifest, one row per file the meeting
+-- owns regardless of whether a local copy is cached on this device.
+CREATE TABLE IF NOT EXISTS meeting_files (
+    uuid TEXT PRIMARY KEY,
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('recording', 'attachment')),
+    relative_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT,
+    duration_ms INTEGER,
+    mime_type TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (meeting_id, kind, relative_path)
+);
+
+-- pending_file_deletions: files queued for physical removal, scoped by the
+-- meeting's uuid and the deletion revision that queued them, so cleanup
+-- survives crashes and retries only what is still pending.
+CREATE TABLE IF NOT EXISTS pending_file_deletions (
+    meeting_uuid TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    relative_path TEXT NOT NULL,
+    PRIMARY KEY (meeting_uuid, revision, relative_path)
 );
 
 -- agent_sessions: one conversation of the Agent Chat module (add-listen-agent-chat D5).
@@ -658,12 +743,72 @@ fn reject_incompatible_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The install-private device configuration file, kept beside `listen.db`
+/// rather than inside it (design: install-private config stays separate
+/// from copyable meeting data).
+/// Copying the database to another install must not carry this install's
+/// identity along, so the id lives in its own file and is registered into
+/// the `devices` table at startup instead of being read back from it.
+const DEVICE_FILE: &str = "device.json";
+
+#[derive(Serialize, Deserialize)]
+struct DeviceConfig {
+    device_id: String,
+}
+
+/// Load this install's device id from its private config file, generating
+/// and persisting a fresh one on first launch.
+fn load_or_create_device_id(data_dir: &Path) -> Result<String> {
+    let path = data_dir.join(DEVICE_FILE);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let config: DeviceConfig =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+        anyhow::ensure!(
+            !config.device_id.trim().is_empty(),
+            "{} holds no device id",
+            path.display()
+        );
+        return Ok(config.device_id);
+    }
+    let config = DeviceConfig {
+        device_id: uuid::Uuid::new_v4().to_string(),
+    };
+    // Write through a temp file and rename so a crash mid-write can never
+    // leave a half-written config that would fail to parse on the next
+    // launch (design: atomic generation on first launch).
+    let tmp = data_dir.join(format!("{DEVICE_FILE}.tmp"));
+    std::fs::write(&tmp, serde_json::to_string(&config).context("encode device config")?)
+        .with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("create {}", path.display()))?;
+    Ok(config.device_id)
+}
+
+/// Register this install in the `devices` table: insert the row once, then
+/// only refresh `last_seen` on later starts (design: registered at startup).
+/// Rows for other installs are history and are never touched: the current
+/// device comes from the config file, never guessed from this table.
+fn register_device(conn: &Connection, device_id: &str) -> Result<()> {
+    let name = tauri_plugin_os::hostname();
+    conn.execute(
+        "INSERT INTO devices (device_id, name, last_seen) VALUES (?1, ?2, ?3)
+         ON CONFLICT(device_id) DO UPDATE SET last_seen = excluded.last_seen",
+        params![device_id, name, migrations::now_ms()],
+    )
+    .context("register device")?;
+    Ok(())
+}
+
 pub struct StorageManager {
     conn: Mutex<Connection>,
     /// Directory of the recorded audio files (D4): next to `listen.db`, so a
     /// test's tempdir keeps both together. The storage layer owns it because
     /// it also removes the files when a recording is deleted or pruned.
     audio_dir: PathBuf,
+    /// This install's stable identity (design: device ownership). Kept
+    /// outside the
+    /// database; new rows are stamped with it as their provenance.
+    #[allow(dead_code)] // consumed by provenance writes (tasks 2.x)
+    device_id: String,
     #[allow(dead_code)] // consumed by the speaker resolver (task 5.x)
     unknown_speaker_id: i64,
 }
@@ -690,24 +835,71 @@ impl StorageManager {
         // Stop on a database from before display names were allowed to repeat
         // instead of opening it under the old `UNIQUE(name)` rule.
         reject_incompatible_schema(&conn)?;
-        // One baseline schema for every database (D2/D10): a fresh file and an
-        // existing one take the same path and there is no versioned migration.
-        conn.execute_batch(BASELINE_SCHEMA_SQL).context("initialize listen db")?;
-        let unknown_speaker_id = ensure_unknown_speaker(&conn)?;
-        let audio_dir = db_path
+        // Versioned schema (add-sync-ready-data-model): a fresh file is
+        // initialized at the latest baseline in one transaction; an existing
+        // one is upgraded version by version and never re-baselined.
+        let data_dir = db_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
-            .join("listen_audio");
-        Ok(Self {
+            .to_path_buf();
+        migrations::run(&conn, &data_dir)?;
+        // Register this install once the schema is current (design:
+        // registered at startup). The identity itself comes from the private
+        // config file,
+        // never from the devices table.
+        let device_id = load_or_create_device_id(&data_dir)?;
+        register_device(&conn, &device_id)?;
+        let unknown_speaker_id = ensure_unknown_speaker(&conn)?;
+        let audio_dir = data_dir.join("listen_audio");
+        let store = Self {
             conn: Mutex::new(conn),
             audio_dir,
+            device_id,
             unknown_speaker_id,
-        })
+        };
+        // This install's rows left active by a dead process are reclaimed
+        // once the device identity is known; other devices' rows are kept.
+        store.recover_interrupted_sessions()?;
+        Ok(store)
     }
 
     /// Directory the session recorder writes a meeting's audio into.
     pub fn audio_dir(&self) -> &Path {
         &self.audio_dir
+    }
+
+    /// Stable uuid of a meeting by row id, used to derive file names that
+    /// survive sync (`meeting-{uuid}.flac`, `attachments/{meeting_uuid}/`).
+    /// Returns `None` for a missing meeting.
+    pub fn meeting_uuid(&self, meeting_id: i64) -> Result<Option<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("SELECT uuid FROM meetings WHERE id = ?1")?;
+        let mut rows = stmt.query(rusqlite::params![meeting_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// A recording reference relative to the data root (`listen_audio/<name>`),
+    /// the same convention as attachment references. A recording outside the
+    /// data root is refused: the manifest must stay portable across roots.
+    fn relative_recording_path(&self, path: &str) -> Result<String> {
+        let data_dir = self.audio_dir.parent().unwrap_or_else(|| Path::new(""));
+        let relative = Path::new(path)
+            .strip_prefix(data_dir)
+            .map_err(|_| anyhow::anyhow!("recording {path} lives outside the data dir"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        Ok(relative)
+    }
+
+    /// This install's device id (design: device ownership). Lives in the
+    /// private
+    /// config file, so a copied database never carries it along.
+    #[allow(dead_code)] // consumed by provenance writes (tasks 2.x)
+    pub fn device_id(&self) -> &str {
+        &self.device_id
     }
 
     /// Id of the Unknown Speaker row (P4); segments re-point here when
@@ -752,20 +944,34 @@ impl StorageManager {
     ) -> Result<i64> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        let now = migrations::now_ms();
+        // A saved meeting is a finished one by definition: it lands as
+        // `ended` with this install as origin and recording device.
         tx.execute(
-            "INSERT INTO meetings (mode, title, started_at, ended_at) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![mode, title, started_at, ended_at],
+            "INSERT INTO meetings (mode, title, started_at, ended_at, uuid, created_at,
+                updated_at, origin_device_id, recording_device_id, lifecycle)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7, 'ended')",
+            rusqlite::params![
+                mode,
+                title,
+                started_at,
+                ended_at,
+                uuid::Uuid::new_v4().to_string(),
+                now,
+                self.device_id,
+            ],
         )?;
         let meeting_id = tx.last_insert_rowid();
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO segments
-                    (meeting_id, speaker_id, speaker_label, start_ms, end_ms, text,
-                     chapter_title, is_overlapping)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (uuid, meeting_id, speaker_id, speaker_label, start_ms, end_ms, text,
+                     chapter_title, is_overlapping, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             )?;
             for segment in segments {
                 stmt.execute(rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
                     meeting_id,
                     segment.speaker_id,
                     None::<String>, // legacy speaker_label column
@@ -774,6 +980,7 @@ impl StorageManager {
                     segment.text,
                     segment.chapter_title,
                     segment.is_overlapping,
+                    now,
                 ])?;
             }
         }
@@ -782,13 +989,26 @@ impl StorageManager {
     }
 
     /// Insert the active row of a session that just started successfully:
-    /// `ended_at` stays NULL until `complete_meeting` finishes it, so the
-    /// MCP server can find the meeting in progress (FR-1, task 1.1).
+    /// lifecycle `recording` on this device, `ended_at` stays NULL until
+    /// `complete_meeting` finishes it, so the MCP server can find the
+    /// meeting in progress (FR-1, task 1.1; design: a locally started
+    /// recording is marked `recording`, and the new row is stamped with its
+    /// origin and recording device).
     pub fn create_active_meeting(&self, mode: &str, title: &str, started_at: i64) -> Result<i64> {
         let conn = self.lock_conn();
+        let now = migrations::now_ms();
         conn.execute(
-            "INSERT INTO meetings (mode, title, started_at, ended_at) VALUES (?1, ?2, ?3, NULL)",
-            rusqlite::params![mode, title, started_at],
+            "INSERT INTO meetings (mode, title, started_at, ended_at, uuid, created_at,
+                updated_at, origin_device_id, recording_device_id, lifecycle)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?5, ?6, ?6, 'recording')",
+            rusqlite::params![
+                mode,
+                title,
+                started_at,
+                uuid::Uuid::new_v4().to_string(),
+                now,
+                self.device_id,
+            ],
         )?;
         Ok(conn.last_insert_rowid())
     }
@@ -799,24 +1019,31 @@ impl StorageManager {
     /// `SegmentInput` is shared with stop-time retries (session.rs) so
     /// incremental and final writes cannot diverge.
     pub fn append_meeting_segment(&self, meeting_id: i64, segment: &SegmentInput) -> Result<i64> {
-        let conn = self.lock_conn();
-        conn.execute(
-            "INSERT INTO segments
-                (meeting_id, speaker_id, speaker_label, start_ms, end_ms, text,
-                 chapter_title, is_overlapping)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            rusqlite::params![
-                meeting_id,
-                segment.speaker_id,
-                None::<String>, // legacy speaker_label column
-                segment.start_ms,
-                segment.end_ms,
-                segment.text,
-                segment.chapter_title,
-                segment.is_overlapping,
-            ],
-        )?;
-        Ok(conn.last_insert_rowid())
+        self.transaction(|tx| {
+            ensure_live_meeting(tx, meeting_id)?;
+            let now = migrations::now_ms();
+            tx.execute(
+                "INSERT INTO segments
+                    (uuid, meeting_id, speaker_id, speaker_label, start_ms, end_ms, text,
+                     chapter_title, is_overlapping, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    meeting_id,
+                    segment.speaker_id,
+                    None::<String>, // legacy speaker_label column
+                    segment.start_ms,
+                    segment.end_ms,
+                    segment.text,
+                    segment.chapter_title,
+                    segment.is_overlapping,
+                    now,
+                ],
+            )?;
+            let row_id = tx.last_insert_rowid();
+            bump_meeting_revision(tx, meeting_id)?;
+            Ok(row_id)
+        })
     }
 
     /// Merge a same-speaker continuation into an existing row: the row takes
@@ -825,39 +1052,167 @@ impl StorageManager {
     /// continuation's end. The FTS index follows through the
     /// `segments_fts_update` trigger (NFR-4).
     pub fn merge_meeting_segment(&self, row_id: i64, merged_text: &str, end_ms: i64) -> Result<()> {
-        let conn = self.lock_conn();
-        let updated = conn.execute(
-            "UPDATE segments SET text = ?2, end_ms = ?3 WHERE id = ?1",
-            rusqlite::params![row_id, merged_text, end_ms],
-        )?;
-        anyhow::ensure!(updated == 1, "segment {row_id} not found");
-        Ok(())
+        self.transaction(|tx| {
+            let meeting_id: i64 = tx
+                .query_row("SELECT meeting_id FROM segments WHERE id = ?1", [row_id], |row| {
+                    row.get(0)
+                })
+                .context("segment {row_id} not found")?;
+            ensure_live_meeting(tx, meeting_id)?;
+            tx.execute(
+                "UPDATE segments SET text = ?2, end_ms = ?3, updated_at = ?4 WHERE id = ?1",
+                rusqlite::params![row_id, merged_text, end_ms, migrations::now_ms()],
+            )?;
+            bump_meeting_revision(tx, meeting_id)?;
+            Ok(())
+        })
     }
 
     /// Mark a meeting finished once every accepted segment is persisted
-    /// (task 1.1). The row must exist; completing an unknown id is an error
-    /// instead of a silent no-op.
+    /// (task 1.1): lifecycle drops to `ended` (design: normal completion
+    /// marks `ended`).
+    /// The row must exist; completing an unknown id is an error instead of
+    /// a silent no-op.
     pub fn complete_meeting(&self, meeting_id: i64, ended_at: i64) -> Result<()> {
         let conn = self.lock_conn();
         let updated = conn.execute(
-            "UPDATE meetings SET ended_at = ?1 WHERE id = ?2",
-            rusqlite::params![ended_at, meeting_id],
+            "UPDATE meetings SET ended_at = ?1, lifecycle = 'ended', updated_at = ?2
+             WHERE id = ?3 AND deleted_at IS NULL",
+            rusqlite::params![ended_at, migrations::now_ms(), meeting_id],
         )?;
-        anyhow::ensure!(updated == 1, "meeting {meeting_id} not found");
+        if updated == 0 {
+            // Distinguish an unknown id from a tombstoned one.
+            ensure_live_meeting(&conn, meeting_id)?;
+        }
+        Ok(())
+    }
+
+    /// Mark that the meeting has usable audio waiting to be transcribed
+    /// (design: usable audio waiting for processing is `audio_ready`). The
+    /// caller stores the
+    /// audio first; the row must exist.
+    pub fn mark_audio_ready(&self, meeting_id: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE meetings SET pipeline_state = 'audio_ready', updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![meeting_id, migrations::now_ms()],
+        )?;
+        if updated == 0 {
+            ensure_live_meeting(&conn, meeting_id)?;
+        }
+        Ok(())
+    }
+
+    /// Claim transcription for a device (design: claiming marks
+    /// `transcribing`, and transcribing must carry the responsible device).
+    /// The CHECK constraint rejects a NULL device at the DB layer as well.
+    pub fn start_transcription(&self, meeting_id: i64, transcription_device_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE meetings SET pipeline_state = 'transcribing',
+                transcription_device_id = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![meeting_id, transcription_device_id, migrations::now_ms()],
+        )?;
+        if updated == 0 {
+            ensure_live_meeting(&conn, meeting_id)?;
+        }
+        Ok(())
+    }
+
+    /// Mark transcription confirmed done (design: confirmed completion with
+    /// transcript rows is `transcribed`). A meeting without any transcript
+    /// rows cannot pass — partial results must not impersonate completion
+    /// (spec: partial results must not impersonate completion).
+    pub fn mark_transcribed(&self, meeting_id: i64, transcription_device_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE meetings SET pipeline_state = 'transcribed',
+                transcription_device_id = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND EXISTS (SELECT 1 FROM segments WHERE meeting_id = meetings.id)",
+            rusqlite::params![meeting_id, transcription_device_id, migrations::now_ms()],
+        )?;
+        if updated == 0 {
+            // Not-found and tombstoned take priority over the no-transcript
+            // error; both are impossible to confuse under the connection lock.
+            ensure_live_meeting(&conn, meeting_id)?;
+            anyhow::bail!("meeting {meeting_id} has no transcript to mark transcribed");
+        }
+        Ok(())
+    }
+
+    /// Transcription failed: fall back to `audio_ready` when retryable
+    /// audio exists, otherwise `none` (spec: a failure falls back to
+    /// `audio_ready` when retryable audio exists, else `none`). Partial
+    /// segments are kept, not dropped.
+    pub fn mark_transcription_failed(&self, meeting_id: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE meetings SET pipeline_state =
+                CASE WHEN EXISTS (SELECT 1 FROM listen_audio WHERE meeting_id = meetings.id)
+                     THEN 'audio_ready' ELSE 'none' END,
+                updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![meeting_id, migrations::now_ms()],
+        )?;
+        if updated == 0 {
+            ensure_live_meeting(&conn, meeting_id)?;
+        }
+        Ok(())
+    }
+
+    /// Reclaim rows this device left active when the previous process died
+    /// (design: on restart reclaim only this device's dead sessions, keep
+    /// partial results, and fall back by available audio). Runs once at open
+    /// before any session can exist, so
+    /// every still-active row of this install is stale by definition; rows
+    /// belonging to other devices are never touched.
+    pub fn recover_interrupted_sessions(&self) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = migrations::now_ms();
+        conn.execute(
+            "UPDATE meetings SET lifecycle = 'ended', updated_at = ?1
+             WHERE lifecycle = 'recording' AND origin_device_id = ?2
+               AND deleted_at IS NULL",
+            rusqlite::params![now, self.device_id],
+        )?;
+        conn.execute(
+            "UPDATE meetings SET pipeline_state =
+                CASE WHEN EXISTS (SELECT 1 FROM listen_audio WHERE meeting_id = meetings.id)
+                     THEN 'audio_ready' ELSE 'none' END,
+                updated_at = ?1
+             WHERE pipeline_state = 'transcribing' AND transcription_device_id = ?2
+               AND deleted_at IS NULL",
+            rusqlite::params![now, self.device_id],
+        )?;
         Ok(())
     }
 
     /// Rename one meeting (task 2.1). The caller owns normalization; the row
     /// must exist, so renaming an unknown id is an error instead of a silent
-    /// no-op (matching `complete_meeting`).
+    /// no-op (matching `complete_meeting`). Writing the same title again
+    /// leaves the revision untouched.
     pub fn set_meeting_title(&self, meeting_id: i64, title: &str) -> Result<()> {
-        let conn = self.lock_conn();
-        let updated = conn.execute(
-            "UPDATE meetings SET title = ?2 WHERE id = ?1",
-            rusqlite::params![meeting_id, title],
-        )?;
-        anyhow::ensure!(updated == 1, "meeting {meeting_id} not found");
-        Ok(())
+        self.transaction(|tx| {
+            // `title IS NOT ?2` keeps a same-value rewrite from bumping the
+            // revision; SQL NULL never compares equal, so clearing with NULL
+            // still counts as a change.
+            let changed = tx.execute(
+                "UPDATE meetings SET title = ?2
+                 WHERE id = ?1 AND title IS NOT ?2 AND deleted_at IS NULL",
+                rusqlite::params![meeting_id, title],
+            )?;
+            if changed == 0 {
+                // Same title is fine as long as the row is alive; not-found
+                // and tombstoned stay explicit errors.
+                ensure_live_meeting(tx, meeting_id)?;
+                return Ok(());
+            }
+            bump_meeting_revision(tx, meeting_id)?;
+            Ok(())
+        })
     }
 
     /// All finished sessions, newest first (FR-11 list view).
@@ -868,6 +1223,7 @@ impl StorageManager {
                     (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
                     m.folder_id
              FROM meetings m
+             WHERE m.deleted_at IS NULL
              ORDER BY m.started_at DESC",
         )?;
         let meetings = stmt
@@ -885,7 +1241,7 @@ impl StorageManager {
         let (mode, title, started_at, ended_at, user_scratchpad, enhanced_summary, calendar_event_id, folder_id) = match conn.query_row(
             "SELECT mode, title, started_at, ended_at, user_scratchpad, enhanced_summary,
                     calendar_event_id, folder_id
-             FROM meetings WHERE id = ?1",
+             FROM meetings WHERE id = ?1 AND deleted_at IS NULL",
             [id],
             |row| {
                 Ok((
@@ -941,7 +1297,7 @@ impl StorageManager {
             action_items: load_action_items(&conn, id)?,
             calendar_event_id,
             folder_id,
-            audio: load_audio(&conn, id)?,
+            audio: load_audio(&conn, id, self.audio_dir())?,
             segments,
         }))
     }
@@ -957,6 +1313,10 @@ impl StorageManager {
         limit: u32,
     ) -> Result<Vec<StoredSegment>> {
         let conn = self.lock_conn();
+        // Tombstoned meetings read as empty history (task 4.2).
+        if !is_live_meeting(&conn, id)? {
+            return Ok(Vec::new());
+        }
         let mut stmt = conn.prepare(
             "SELECT seg.id, seg.speaker_name, seg.legacy_label, seg.start_ms, seg.end_ms,
                     seg.text, seg.chapter_title, seg.is_overlapping, raw.cluster_key,
@@ -992,13 +1352,21 @@ impl StorageManager {
     /// weight semantic anchor typed live during the session. `None` clears
     /// it. Unknown meeting ids are an explicit error, never a silent no-op.
     pub fn set_meeting_scratchpad(&self, meeting_id: i64, scratchpad: Option<String>) -> Result<()> {
-        let conn = self.lock_conn();
-        let updated = conn.execute(
-            "UPDATE meetings SET user_scratchpad = ?1 WHERE id = ?2",
-            rusqlite::params![scratchpad, meeting_id],
-        )?;
-        anyhow::ensure!(updated == 1, "meeting {meeting_id} not found");
-        Ok(())
+        self.transaction(|tx| {
+            // A same-value rewrite leaves the revision untouched; the IS NOT
+            // comparison treats stored NULL vs `None` as unchanged too.
+            let changed = tx.execute(
+                "UPDATE meetings SET user_scratchpad = ?1
+                 WHERE id = ?2 AND user_scratchpad IS NOT ?1 AND deleted_at IS NULL",
+                rusqlite::params![scratchpad, meeting_id],
+            )?;
+            if changed == 0 {
+                ensure_live_meeting(tx, meeting_id)?;
+                return Ok(());
+            }
+            bump_meeting_revision(tx, meeting_id)?;
+            Ok(())
+        })
     }
 
     /// Compare-and-swap write of the AI-enhanced summary (FR-3): the
@@ -1018,14 +1386,17 @@ impl StorageManager {
     ) -> Result<bool> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let raw: Option<String> = tx
+        let (raw, deleted): (Option<String>, bool) = tx
             .query_row(
-                "SELECT enhanced_summary FROM meetings WHERE id = ?1",
+                "SELECT enhanced_summary, deleted_at IS NOT NULL FROM meetings WHERE id = ?1",
                 [meeting_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("meeting {meeting_id} not found"))?;
+        // A late summary write to a tombstoned meeting fails without
+        // touching the row (spec: a late write to a tombstoned meeting fails).
+        anyhow::ensure!(!deleted, "meeting {meeting_id} is deleted");
         // NULL and empty strings compare as the empty list; corrupted JSON
         // parses to `None`, which never equals any base.
         let stored: Option<Vec<SummarySection>> = match &raw {
@@ -1035,12 +1406,18 @@ impl StorageManager {
         if !stored.as_deref().is_some_and(|stored| stored == base) {
             return Ok(false);
         }
+        // Saving identical sections writes nothing and does not bump the
+        // revision (spec: no change writes nothing).
+        if sections == base {
+            return Ok(false);
+        }
         let value =
             if sections.is_empty() { None } else { Some(serde_json::to_string(sections)?) };
         tx.execute(
             "UPDATE meetings SET enhanced_summary = ?1 WHERE id = ?2",
             rusqlite::params![value, meeting_id],
         )?;
+        bump_meeting_revision(&tx, meeting_id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1051,26 +1428,49 @@ impl StorageManager {
     /// by `item_key` and keeps the change. Unknown task ids are an explicit
     /// error, never a silent no-op.
     pub fn set_task_status(&self, task_id: i64, done: bool) -> Result<()> {
-        let conn = self.lock_conn();
-        let updated = conn.execute(
-            "UPDATE tasks SET status = ?1 WHERE id = ?2",
-            rusqlite::params![if done { "done" } else { "open" }, task_id],
-        )?;
-        anyhow::ensure!(updated == 1, "task {task_id} not found");
-        Ok(())
+        self.transaction(|tx| {
+            let meeting_id: i64 = tx
+                .query_row("SELECT meeting_id FROM tasks WHERE id = ?1", [task_id], |row| {
+                    row.get(0)
+                })
+                .context("task {task_id} not found")?;
+            ensure_live_meeting(tx, meeting_id)?;
+            let status = if done { "done" } else { "open" };
+            let updated = tx.execute(
+                "UPDATE tasks SET status = ?1, updated_at = ?3 WHERE id = ?2 AND status IS NOT ?1",
+                rusqlite::params![status, task_id, migrations::now_ms()],
+            )?;
+            if updated == 0 {
+                // Same status: fine, as long as the row exists.
+                tx.query_row("SELECT 1 FROM tasks WHERE id = ?1", [task_id], |_| Ok(()))
+                    .optional()?
+                    .context("task {task_id} not found")?;
+                return Ok(());
+            }
+            bump_meeting_revision(tx, meeting_id)?;
+            Ok(())
+        })
     }
 
     /// Edit the text of one action item (FR-9). The AI-owned `item_key` stays
     /// put, so the row keeps its MCP identity across the edit. Unknown task ids
     /// are an explicit error.
     pub fn set_task_text(&self, task_id: i64, text: &str) -> Result<()> {
-        let conn = self.lock_conn();
-        let updated = conn.execute(
-            "UPDATE tasks SET text = ?1 WHERE id = ?2",
-            rusqlite::params![text, task_id],
-        )?;
-        anyhow::ensure!(updated == 1, "task {task_id} not found");
-        Ok(())
+        self.transaction(|tx| {
+            let meeting_id: i64 = tx
+                .query_row("SELECT meeting_id FROM tasks WHERE id = ?1", [task_id], |row| {
+                    row.get(0)
+                })
+                .context("task {task_id} not found")?;
+            ensure_live_meeting(tx, meeting_id)?;
+            let updated = tx.execute(
+                "UPDATE tasks SET text = ?1, updated_at = ?3 WHERE id = ?2",
+                rusqlite::params![text, task_id, migrations::now_ms()],
+            )?;
+            anyhow::ensure!(updated == 1, "task {task_id} not found");
+            bump_meeting_revision(tx, meeting_id)?;
+            Ok(())
+        })
     }
 
     /// Assign (or clear, with `None`) one action item's assignee as a person
@@ -1078,14 +1478,23 @@ impl StorageManager {
     /// cluster key and the raw label are cleared and `resolved_tasks` reads the
     /// person. Unknown task ids are an explicit error.
     pub fn set_task_assignee(&self, task_id: i64, person_id: Option<i64>) -> Result<()> {
-        let conn = self.lock_conn();
-        let updated = conn.execute(
-            "UPDATE tasks SET assignee_id = ?1, assignee_cluster_key = NULL, assignee_text = NULL
-             WHERE id = ?2",
-            rusqlite::params![person_id, task_id],
-        )?;
-        anyhow::ensure!(updated == 1, "task {task_id} not found");
-        Ok(())
+        self.transaction(|tx| {
+            let meeting_id: i64 = tx
+                .query_row("SELECT meeting_id FROM tasks WHERE id = ?1", [task_id], |row| {
+                    row.get(0)
+                })
+                .context("task {task_id} not found")?;
+            ensure_live_meeting(tx, meeting_id)?;
+            let updated = tx.execute(
+                "UPDATE tasks SET assignee_id = ?1, assignee_cluster_key = NULL, assignee_text = NULL,
+                    updated_at = ?3
+                 WHERE id = ?2",
+                rusqlite::params![person_id, task_id, migrations::now_ms()],
+            )?;
+            anyhow::ensure!(updated == 1, "task {task_id} not found");
+            bump_meeting_revision(tx, meeting_id)?;
+            Ok(())
+        })
     }
 
     /// Search the transcript and the meeting titles, returned as meeting
@@ -1139,7 +1548,7 @@ impl StorageManager {
                     (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
                     m.folder_id
              FROM meetings m
-             WHERE {term_clauses}
+             WHERE m.deleted_at IS NULL AND ({term_clauses})
              ORDER BY m.started_at DESC"
         );
 
@@ -1161,79 +1570,203 @@ impl StorageManager {
         Ok(results)
     }
 
-    /// Delete a meeting; its segments are removed by the foreign key
-    /// cascade and the FTS index by the delete trigger (NFR-4). Its recording
-    /// file is removed too: the cascade only drops the metadata row, and the
-    /// file is not part of the database (FR-1 of the audio change).
+    /// Tombstone a meeting (design: deletion is a tombstone). The transaction
+    /// stamps
+    /// `deleted_at`, refreshes `updated_at`, bumps the local revision and
+    /// queues every manifest file for deferred removal under that revision
+    /// (design: cleanup retries under the revision). Children — segments, FTS
+    /// rows, highlights,
+    /// the file manifest — stay for sync; only the local audio cache row is
+    /// evicted, because its file goes with the meeting. Deleting an
+    /// already-deleted meeting is a no-op; an unknown id stays an error.
     pub fn delete_meeting(&self, id: i64) -> Result<()> {
-        // Read the path before the delete: the cascade takes the row with it.
-        let path = {
-            let conn = self.lock_conn();
-            let path = conn
-                .query_row("SELECT path FROM listen_audio WHERE meeting_id = ?1", [id], |row| {
-                    row.get::<_, String>(0)
-                })
-                .optional()?;
-            conn.execute("DELETE FROM meetings WHERE id = ?1", [id])?;
-            path
-        };
-        if let Some(path) = path {
-            remove_recording_file(&path);
-        }
+        self.transaction(|tx| {
+            let (uuid, deleted): (String, bool) = tx
+                .query_row(
+                    "SELECT uuid, deleted_at IS NOT NULL FROM meetings WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow::anyhow!("meeting {id} not found"))?;
+            if deleted {
+                return Ok(());
+            }
+            let mut stmt =
+                tx.prepare("SELECT relative_path FROM meeting_files WHERE meeting_id = ?1")?;
+            let relatives = stmt
+                .query_map([id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            tx.execute(
+                "UPDATE meetings SET deleted_at = ?2, updated_at = ?2
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                rusqlite::params![id, migrations::now_ms()],
+            )?;
+            bump_meeting_revision(tx, id)?;
+            let revision: i64 =
+                tx.query_row("SELECT sync_version FROM meetings WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })?;
+            for relative in &relatives {
+                tx.execute(
+                    "INSERT OR IGNORE INTO pending_file_deletions
+                        (meeting_uuid, revision, relative_path)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![uuid, revision, relative],
+                )?;
+            }
+            // The file behind the cache row is removed with the meeting, so
+            // the local cache row goes while children stay for sync.
+            tx.execute("DELETE FROM listen_audio WHERE meeting_id = ?1", [id])?;
+            Ok(())
+        })?;
+        // Best-effort removal of the queued files right away; a failure keeps
+        // its pending row for the next launch's retry pass.
+        migrations::remove_pending_deletions(
+            &self.lock_conn(),
+            self.audio_dir().parent().expect("audio dir is never the root"),
+        );
         Ok(())
     }
 
     /// Store (or replace) a meeting's recording metadata after the recorder
-    /// finalized its file. One row per meeting (D4).
+    /// finalized its file. One row per meeting (D4). Replacing keeps the
+    /// row's original uuid identity and refreshes `updated_at`. The same
+    /// transaction generates the logical file manifest (design: the manifest
+    /// is written when a new recording completes); re-recording keeps the
+    /// manifest's uuid, so a re-attached
+    /// cache reuses one file identity.
     pub fn save_audio(&self, audio: &AudioRecording) -> Result<()> {
-        let conn = self.lock_conn();
-        conn.execute(
-            "INSERT INTO listen_audio
-                (meeting_id, path, codec, sample_rate, channels, duration_ms, bytes, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(meeting_id) DO UPDATE SET
-                path = excluded.path,
-                codec = excluded.codec,
-                sample_rate = excluded.sample_rate,
-                channels = excluded.channels,
-                duration_ms = excluded.duration_ms,
-                bytes = excluded.bytes,
-                created_at = excluded.created_at",
-            rusqlite::params![
-                audio.meeting_id,
-                audio.path,
-                audio.codec,
-                audio.sample_rate,
-                audio.channels,
-                audio.duration_ms,
-                audio.bytes,
-                audio.created_at,
-            ],
-        )?;
-        Ok(())
+        // Hashing reads the whole file, so it runs outside the write lock
+        // (design: the manifest carries size and SHA-256).
+        let sha256 = file_sha256(Path::new(&audio.path))?;
+        let relative_path = self.relative_recording_path(&audio.path)?;
+        let mime_type = format!("audio/{}", audio.codec);
+        self.transaction(|tx| {
+            ensure_live_meeting(tx, audio.meeting_id)?;
+            let now = migrations::now_ms();
+            tx.execute(
+                "INSERT INTO listen_audio
+                    (uuid, meeting_id, path, codec, sample_rate, channels, duration_ms, bytes,
+                     created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(meeting_id) DO UPDATE SET
+                    path = excluded.path,
+                    codec = excluded.codec,
+                    sample_rate = excluded.sample_rate,
+                    channels = excluded.channels,
+                    duration_ms = excluded.duration_ms,
+                    bytes = excluded.bytes,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    audio.meeting_id,
+                    audio.path,
+                    audio.codec,
+                    audio.sample_rate,
+                    audio.channels,
+                    audio.duration_ms,
+                    audio.bytes,
+                    audio.created_at,
+                    now,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO meeting_files
+                    (uuid, meeting_id, kind, relative_path, size_bytes, sha256, duration_ms,
+                     mime_type, created_at, updated_at)
+                 VALUES (?1, ?2, 'recording', ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+                 ON CONFLICT(meeting_id, kind, relative_path) DO UPDATE SET
+                    size_bytes = excluded.size_bytes,
+                    sha256 = excluded.sha256,
+                    duration_ms = excluded.duration_ms,
+                    mime_type = excluded.mime_type,
+                    updated_at = excluded.updated_at",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    audio.meeting_id,
+                    relative_path,
+                    audio.bytes,
+                    sha256,
+                    audio.duration_ms,
+                    mime_type,
+                    now,
+                ],
+            )?;
+            // A finalized (or replaced) recording is always a sync-worthy change.
+            bump_meeting_revision(tx, audio.meeting_id)?;
+            Ok(())
+        })
+    }
+
+    /// Record a saved note attachment in the logical file manifest and mark
+    /// the meeting changed (design: manifest rows are written on attachment
+    /// save). The foreign key
+    /// refuses a meeting that no longer exists.
+    pub fn save_attachment_manifest(
+        &self,
+        meeting_id: i64,
+        reference: &str,
+        size_bytes: i64,
+        sha256: &str,
+        mime_type: &str,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            ensure_live_meeting(tx, meeting_id)?;
+            let now = migrations::now_ms();
+            tx.execute(
+                "INSERT INTO meeting_files
+                    (uuid, meeting_id, kind, relative_path, size_bytes, sha256, mime_type,
+                     created_at, updated_at)
+                 VALUES (?1, ?2, 'attachment', ?3, ?4, ?5, ?6, ?7, ?7)
+                 ON CONFLICT(meeting_id, kind, relative_path) DO UPDATE SET
+                    size_bytes = excluded.size_bytes,
+                    sha256 = excluded.sha256,
+                    mime_type = excluded.mime_type,
+                    updated_at = excluded.updated_at",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    meeting_id,
+                    reference,
+                    size_bytes,
+                    sha256,
+                    mime_type,
+                    now,
+                ],
+            )?;
+            bump_meeting_revision(tx, meeting_id)?;
+            Ok(())
+        })
     }
 
     /// A meeting's recording metadata, or `None` when it has none.
     pub fn get_audio(&self, meeting_id: i64) -> Result<Option<AudioRecording>> {
-        load_audio(&self.lock_conn(), meeting_id)
+        load_audio(&self.lock_conn(), meeting_id, self.audio_dir())
     }
 
     /// Drop a meeting's recording on its own (FR: independent deletion): the
     /// file and its metadata row go, while the meeting, its segments and its
-    /// highlights stay untouched. Unknown ids are a no-op.
+    /// highlights stay untouched. Unknown ids are a no-op. Only the local
+    /// cache is evicted (design: audio-only deletion evicts the cache only):
+    /// the logical manifest
+    /// row survives, so the recording stays part of the meeting's inventory.
     pub fn delete_audio(&self, meeting_id: i64) -> Result<()> {
-        let path = {
-            let conn = self.lock_conn();
-            let path = conn
+        let path = self.transaction(|tx| {
+            let path = tx
                 .query_row(
                     "SELECT path FROM listen_audio WHERE meeting_id = ?1",
                     [meeting_id],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
-            conn.execute("DELETE FROM listen_audio WHERE meeting_id = ?1", [meeting_id])?;
-            path
-        };
+            // Cache-only eviction: neither the revision nor `dirty` moves,
+            // the logical inventory is unchanged (design: audio-only eviction
+            // keeps revision, dirty and deleted_at untouched).
+            tx.execute("DELETE FROM listen_audio WHERE meeting_id = ?1", [meeting_id])?;
+            Ok(path)
+        })?;
         if let Some(path) = path {
             remove_recording_file(&path);
         }
@@ -1266,20 +1799,32 @@ impl StorageManager {
     /// Mark or unmark one stored line as a highlight (D7). Marking an already
     /// marked line and unmarking an unmarked one are both no-ops.
     pub fn set_segment_highlight(&self, segment_id: i64, highlighted: bool, now_ms: i64) -> Result<()> {
-        let conn = self.lock_conn();
-        if highlighted {
-            conn.execute(
-                "INSERT INTO segment_highlights (segment_id, created_at) VALUES (?1, ?2)
-                 ON CONFLICT(segment_id) DO NOTHING",
-                rusqlite::params![segment_id, now_ms],
-            )?;
-        } else {
-            conn.execute(
-                "DELETE FROM segment_highlights WHERE segment_id = ?1",
-                [segment_id],
-            )?;
-        }
-        Ok(())
+        self.transaction(|tx| {
+            let meeting_id: i64 = tx
+                .query_row(
+                    "SELECT meeting_id FROM segments WHERE id = ?1",
+                    [segment_id],
+                    |row| row.get(0),
+                )
+                .context("segment {segment_id} not found")?;
+            ensure_live_meeting(tx, meeting_id)?;
+            let changed = if highlighted {
+                tx.execute(
+                    "INSERT INTO segment_highlights (uuid, segment_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?3)
+                     ON CONFLICT(segment_id) DO NOTHING",
+                    rusqlite::params![uuid::Uuid::new_v4().to_string(), segment_id, now_ms],
+                )? == 1
+            } else {
+                tx.execute("DELETE FROM segment_highlights WHERE segment_id = ?1", [segment_id])? > 0
+            };
+            // Highlighting an already-highlighted (or unhighlighted) segment
+            // writes nothing and leaves the revision untouched.
+            if changed {
+                bump_meeting_revision(tx, meeting_id)?;
+            }
+            Ok(())
+        })
     }
 
     /// All ordinary people rows. The reserved Unknown Speaker system row is
@@ -1351,7 +1896,9 @@ impl StorageManager {
         }
         let mut stmt = conn.prepare(
             "SELECT p.id, p.name, p.kind, p.is_self,
-                    (SELECT count(*) FROM meeting_participants mp WHERE mp.person_id = p.id),
+                    (SELECT count(*) FROM meeting_participants mp
+                      JOIN meetings m ON m.id = mp.meeting_id AND m.deleted_at IS NULL
+                      WHERE mp.person_id = p.id),
                     (SELECT count(*) FROM resolved_tasks t
                       WHERE t.status = 'open'
                         AND (t.assignee_person_id = p.id OR t.requester_person_id = p.id))
@@ -1411,7 +1958,9 @@ impl StorageManager {
             .query_row("SELECT name FROM people WHERE id = ?1", [into], |r| r.get(0))
             .with_context(|| format!("person {into} not found"))?;
         let meetings: i64 = conn.query_row(
-            "SELECT count(DISTINCT meeting_id) FROM meeting_participants WHERE person_id = ?1",
+            "SELECT count(DISTINCT mp.meeting_id) FROM meeting_participants mp
+             JOIN meetings m ON m.id = mp.meeting_id AND m.deleted_at IS NULL
+             WHERE mp.person_id = ?1",
             [from],
             |row| row.get(0),
         )?;
@@ -1580,24 +2129,31 @@ impl StorageManager {
     /// (`None`). The target must be an existing Space so a stale id from the
     /// UI is rejected instead of silently unfiling the meeting.
     pub fn set_meeting_folder(&self, meeting_id: i64, folder_id: Option<i64>) -> Result<()> {
-        let conn = self.lock_conn();
-        if let Some(folder_id) = folder_id {
-            let exists = conn
-                .query_row(
-                    "SELECT 1 FROM entities WHERE id = ?1 AND entity_type = 'folder'",
-                    [folder_id],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
-            anyhow::ensure!(exists, "space {folder_id} not found");
-        }
-        let changed = conn.execute(
-            "UPDATE meetings SET folder_id = ?2 WHERE id = ?1",
-            rusqlite::params![meeting_id, folder_id],
-        )?;
-        anyhow::ensure!(changed == 1, "meeting {meeting_id} not found");
-        Ok(())
+        self.transaction(|tx| {
+            if let Some(folder_id) = folder_id {
+                let exists = tx
+                    .query_row(
+                        "SELECT 1 FROM entities WHERE id = ?1 AND entity_type = 'folder'",
+                        [folder_id],
+                        |_| Ok(()),
+                    )
+                    .optional()?;
+                anyhow::ensure!(exists.is_some(), "space {folder_id} not found");
+            }
+            // `folder_id IS NOT ?2` keeps a same-value rewrite from bumping the
+            // revision; SQL NULL never compares equal, so clearing still counts.
+            let changed = tx.execute(
+                "UPDATE meetings SET folder_id = ?2
+                 WHERE id = ?1 AND folder_id IS NOT ?2 AND deleted_at IS NULL",
+                rusqlite::params![meeting_id, folder_id],
+            )?;
+            if changed == 0 {
+                ensure_live_meeting(tx, meeting_id)?;
+                return Ok(());
+            }
+            bump_meeting_revision(tx, meeting_id)?;
+            Ok(())
+        })
     }
 
     /// People who share meetings with `person` (D5): most meetings first, most
@@ -1656,11 +2212,20 @@ impl StorageManager {
             let old: String = tx
                 .query_row("SELECT name FROM people WHERE id=?1", [id], |r| r.get(0))
                 .with_context(|| format!("speaker {id} not found"))?;
-            tx.execute("UPDATE people SET name=?1 WHERE id=?2", rusqlite::params![name, id])?;
+            tx.execute("UPDATE people SET name=?1, updated_at=?2 WHERE id=?3",
+                rusqlite::params![name, migrations::now_ms(), id])?;
             // The new name may have been one of this person's name identifiers; it is the name now.
             tx.execute("DELETE FROM person_identifiers WHERE person_id=?1 AND kind='name' AND value=?2", rusqlite::params![id, name])?;
             // The old name stays resolvable: a later meeting that shows it lands on the same person.
             naming::record_name(tx, id, &old, "manual")?;
+            // Every meeting the person spoke in carries the new display name.
+            let meeting_ids = person_meeting_ids(tx, id)?;
+            for meeting_id in meeting_ids {
+                // Tombstoned meetings keep their revision frozen for sync.
+                if is_live_meeting(tx, meeting_id)? {
+                    bump_meeting_revision(tx, meeting_id)?;
+                }
+            }
             Ok(())
         })
     }
@@ -1672,23 +2237,30 @@ impl StorageManager {
             id != self.unknown_speaker_id,
             "cannot delete the Unknown Speaker"
         );
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        tx.execute("UPDATE segments AS s SET speaker_id=NULL,
-            speaker_label=(SELECT 'Speaker ' || c.display_index FROM meeting_speakers c
-                WHERE c.meeting_id=s.meeting_id AND c.cluster_key=s.cluster_key)
-            WHERE speaker_id=?1 AND cluster_key IS NOT NULL", [id])?;
-        // A deleted person must not come back through the automatic naming, so the cluster
-        // stays unknown but locked.
-        tx.execute("UPDATE meeting_speakers SET speaker_id=NULL, name_source='manual', bound_score=NULL
-            WHERE speaker_id=?1", [id])?;
-        tx.execute(
-            "UPDATE segments SET speaker_id = ?1 WHERE speaker_id = ?2",
-            rusqlite::params![self.unknown_speaker_id, id],
-        )?;
-        tx.execute("DELETE FROM people WHERE id = ?1", [id])?;
-        tx.commit()?;
-        Ok(())
+        self.transaction(|tx| {
+            // Collect the meetings before the rows are rewritten.
+            let meeting_ids = person_meeting_ids(tx, id)?;
+            tx.execute("UPDATE segments AS s SET speaker_id=NULL, updated_at=?2,
+                speaker_label=(SELECT 'Speaker ' || c.display_index FROM meeting_speakers c
+                    WHERE c.meeting_id=s.meeting_id AND c.cluster_key=s.cluster_key)
+                WHERE speaker_id=?1 AND cluster_key IS NOT NULL", [id, migrations::now_ms()])?;
+            // A deleted person must not come back through the automatic naming, so the cluster
+            // stays unknown but locked.
+            tx.execute("UPDATE meeting_speakers SET speaker_id=NULL, name_source='manual', bound_score=NULL,
+                updated_at=?2 WHERE speaker_id=?1", [id, migrations::now_ms()])?;
+            tx.execute(
+                "UPDATE segments SET speaker_id = ?1, updated_at = ?3 WHERE speaker_id = ?2",
+                rusqlite::params![self.unknown_speaker_id, id, migrations::now_ms()],
+            )?;
+            tx.execute("DELETE FROM people WHERE id = ?1", [id])?;
+            for meeting_id in meeting_ids {
+                // Tombstoned meetings keep their revision frozen for sync.
+                if is_live_meeting(tx, meeting_id)? {
+                    bump_meeting_revision(tx, meeting_id)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Mark a person as a real person or a shared account (D3): a meeting-room
@@ -1705,8 +2277,8 @@ impl StorageManager {
         );
         let conn = self.lock_conn();
         let changed = conn.execute(
-            "UPDATE people SET kind = ?1 WHERE id = ?2",
-            rusqlite::params![kind, id],
+            "UPDATE people SET kind = ?1, updated_at = ?3 WHERE id = ?2",
+            rusqlite::params![kind, id, migrations::now_ms()],
         )?;
         anyhow::ensure!(changed == 1, "person {id} not found");
         Ok(())
@@ -1723,9 +2295,13 @@ impl StorageManager {
             );
         }
         self.transaction(|tx| {
-            tx.execute("UPDATE people SET is_self = 0 WHERE is_self = 1", [])?;
+            let now = migrations::now_ms();
+            tx.execute("UPDATE people SET is_self = 0, updated_at = ?1 WHERE is_self = 1", [now])?;
             if let Some(id) = id {
-                let changed = tx.execute("UPDATE people SET is_self = 1 WHERE id = ?1", [id])?;
+                let changed = tx.execute(
+                    "UPDATE people SET is_self = 1, updated_at = ?2 WHERE id = ?1",
+                    [id, now],
+                )?;
                 anyhow::ensure!(changed == 1, "person {id} not found");
             }
             Ok(())
@@ -1740,6 +2316,64 @@ impl StorageManager {
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.lock_conn()
     }
+}
+
+/// Record that a meeting's local content changed: bump `sync_version`, mark
+/// the row dirty for the sync queue and refresh `updated_at`. Callers invoke
+/// this inside their write transaction, so a rollback keeps all three fields
+/// untouched; `remote_version` and `created_at` are never written here.
+pub(crate) fn bump_meeting_revision(conn: &Connection, meeting_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE meetings SET sync_version = sync_version + 1, dirty = 1, updated_at = ?2
+         WHERE id = ?1",
+        rusqlite::params![meeting_id, migrations::now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Whether the meeting still exists and is not tombstoned. Person-wide
+/// rewrites use this to keep a tombstone's revision frozen (spec: a
+/// tombstone's revision never changes from a late write).
+pub(crate) fn is_live_meeting(conn: &Connection, meeting_id: i64) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT deleted_at IS NULL FROM meetings WHERE id = ?1",
+            [meeting_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Reject a late write to a tombstoned meeting (spec: a late write fails and
+/// adds no children, never touching the tombstone's revision). Not-found and
+/// deleted are distinct errors;
+/// an alive meeting passes silently.
+pub(crate) fn ensure_live_meeting(conn: &Connection, meeting_id: i64) -> Result<()> {
+    let deleted: Option<bool> = conn
+        .query_row(
+            "SELECT deleted_at IS NOT NULL FROM meetings WHERE id = ?1",
+            [meeting_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match deleted {
+        None => anyhow::bail!("meeting {meeting_id} not found"),
+        Some(true) => anyhow::bail!("meeting {meeting_id} is deleted"),
+        Some(false) => Ok(()),
+    }
+}
+
+/// Every meeting a person appears in, through segments or speaker clusters —
+/// the cross-meeting collection that rename/delete must bump before the rows
+/// are rewritten.
+pub(crate) fn person_meeting_ids(conn: &Connection, person_id: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT meeting_id FROM segments WHERE speaker_id = ?1
+         UNION SELECT meeting_id FROM meeting_speakers WHERE speaker_id = ?1",
+    )?;
+    let ids = stmt.query_map([person_id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
 }
 
 fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingSummary> {
@@ -2034,9 +2668,16 @@ fn load_action_items(conn: &Connection, meeting_id: i64) -> Result<Option<Vec<Ac
 }
 
 /// Read a meeting's recording metadata (D4); `None` when the meeting has no
-/// row. A row whose file is gone or unreadable reports `None` too, so the
-/// detail view hides playback instead of offering a dead source.
-fn load_audio(conn: &Connection, meeting_id: i64) -> Result<Option<AudioRecording>> {
+/// row. A row whose file is gone reports `None` too — after probing the
+/// legacy `meeting-{id}.flac` name (design: the legacy recording name stays
+/// playable), so a recording
+/// whose stored path went stale stays playable. The probe is read-only: the
+/// stored path wins once its file exists again.
+fn load_audio(
+    conn: &Connection,
+    meeting_id: i64,
+    audio_dir: &Path,
+) -> Result<Option<AudioRecording>> {
     let audio = conn
         .query_row(
             "SELECT meeting_id, path, codec, sample_rate, channels, duration_ms, bytes, created_at
@@ -2056,16 +2697,36 @@ fn load_audio(conn: &Connection, meeting_id: i64) -> Result<Option<AudioRecordin
             },
         )
         .optional()?;
-    if let Some(audio) = &audio {
-        if !Path::new(&audio.path).is_file() {
-            warn!(
-                "meeting {meeting_id}: recording {} is missing; reporting no audio",
-                audio.path
-            );
-            return Ok(None);
+    match audio {
+        Some(audio) if Path::new(&audio.path).is_file() => Ok(Some(audio)),
+        Some(mut audio) => {
+            let legacy = audio_dir.join(format!("meeting-{meeting_id}.flac"));
+            if legacy.is_file() {
+                warn!(
+                    "meeting {meeting_id}: stored recording {} is missing; using legacy name {}",
+                    audio.path,
+                    legacy.display()
+                );
+                audio.path = legacy.to_string_lossy().into_owned();
+                Ok(Some(audio))
+            } else {
+                warn!(
+                    "meeting {meeting_id}: recording {} is missing; reporting no audio",
+                    audio.path
+                );
+                Ok(None)
+            }
         }
+        None => Ok(None),
     }
-    Ok(audio)
+}
+
+/// Streaming SHA-256 of a file, hex-encoded (design: the manifest carries it).
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Remove a recording file, ignoring a file that is already gone; a real
@@ -2128,9 +2789,14 @@ fn identifiers_of(conn: &Connection, person_id: i64) -> Result<Vec<PersonIdentif
 pub(crate) fn ensure_companies_for_person(conn: &Connection, person_id: i64) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     conn.execute(
-        "INSERT INTO companies (domain, name, created_at, updated_at)
-         SELECT DISTINCT pc.domain, pc.domain, ?2, ?2 FROM person_companies pc
-         WHERE pc.person_id = ?1 AND pc.domain NOT IN (SELECT domain FROM companies)",
+        // UUID_V4_SQL is a constant SQL expression spliced into the statement,
+        // so every inserted row gets its own fresh uuid.
+        &format!(
+            "INSERT INTO companies (domain, name, uuid, created_at, updated_at)
+             SELECT DISTINCT pc.domain, pc.domain, {uuid}, ?2, ?2 FROM person_companies pc
+             WHERE pc.person_id = ?1 AND pc.domain NOT IN (SELECT domain FROM companies)",
+            uuid = migrations::UUID_V4_SQL,
+        ),
         rusqlite::params![person_id, now],
     )?;
     Ok(())
@@ -2142,9 +2808,12 @@ pub(crate) fn ensure_companies_for_person(conn: &Connection, person_id: i64) -> 
 fn ensure_companies(conn: &Connection) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
     conn.execute(
-        "INSERT INTO companies (domain, name, created_at, updated_at)
-         SELECT DISTINCT domain, domain, ?1, ?1 FROM person_companies
-         WHERE domain NOT IN (SELECT domain FROM companies)",
+        &format!(
+            "INSERT INTO companies (domain, name, uuid, created_at, updated_at)
+             SELECT DISTINCT domain, domain, {uuid}, ?1, ?1 FROM person_companies
+             WHERE domain NOT IN (SELECT domain FROM companies)",
+            uuid = migrations::UUID_V4_SQL,
+        ),
         rusqlite::params![now],
     )?;
     Ok(())
@@ -2193,7 +2862,8 @@ fn company_meetings_of(conn: &Connection, domain: &str) -> Result<Vec<MeetingSum
                 (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
                 m.folder_id
          FROM meetings m
-         WHERE m.id IN (SELECT mp.meeting_id FROM person_companies pc
+         WHERE m.deleted_at IS NULL
+           AND m.id IN (SELECT mp.meeting_id FROM person_companies pc
                         JOIN meeting_participants mp ON mp.person_id = pc.person_id
                         WHERE pc.domain = ?1)
          ORDER BY m.started_at DESC",
@@ -2224,7 +2894,7 @@ fn meetings_of(conn: &Connection, person_id: i64) -> Result<Vec<MeetingSummary>>
                 (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id),
                 m.folder_id
          FROM meeting_participants mp
-         JOIN meetings m ON m.id = mp.meeting_id
+         JOIN meetings m ON m.id = mp.meeting_id AND m.deleted_at IS NULL
          WHERE mp.person_id = ?1
          ORDER BY m.started_at DESC",
     )?;
@@ -2254,7 +2924,7 @@ fn cooccurrences_of(conn: &Connection, person_id: i64, limit: usize) -> Result<V
         "SELECT b.person_id, p.name, count(*) AS meetings, max(m.started_at) AS last_met
          FROM meeting_participants a
          JOIN meeting_participants b ON b.meeting_id = a.meeting_id AND b.person_id <> a.person_id
-         JOIN meetings m ON m.id = a.meeting_id
+         JOIN meetings m ON m.id = a.meeting_id AND m.deleted_at IS NULL
          JOIN people p ON p.id = b.person_id AND p.kind = 'person' AND p.is_self = 0
          WHERE a.person_id = ?1
          GROUP BY b.person_id ORDER BY meetings DESC, last_met DESC LIMIT ?2",
@@ -2282,8 +2952,13 @@ fn ensure_unknown_speaker(conn: &Connection) -> Result<i64> {
         return Ok(id);
     }
     conn.execute(
-        "INSERT INTO people (name, is_system) VALUES (?1, 1)",
-        [UNKNOWN_SPEAKER],
+        "INSERT INTO people (uuid, name, is_system, created_at, updated_at)
+         VALUES (?1, ?2, 1, ?3, ?3)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            UNKNOWN_SPEAKER,
+            migrations::now_ms()
+        ],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -2294,8 +2969,9 @@ mod tests {
 
     fn insert_meeting(conn: &Connection, mode: &str) -> i64 {
         conn.execute(
-            "INSERT INTO meetings (mode, title, started_at) VALUES (?1, 't', 1)",
-            [mode],
+            "INSERT INTO meetings (uuid, mode, title, started_at, created_at, updated_at)
+             VALUES (?2, ?1, 't', 1, 1, 1)",
+            rusqlite::params![mode, uuid::Uuid::new_v4().to_string()],
         )
         .unwrap();
         conn.last_insert_rowid()
@@ -2303,9 +2979,9 @@ mod tests {
 
     fn insert_segment(conn: &Connection, meeting_id: i64, speaker_id: i64, text: &str) -> i64 {
         conn.execute(
-            "INSERT INTO segments (meeting_id, speaker_id, start_ms, end_ms, text)
-             VALUES (?1, ?2, 0, 1, ?3)",
-            rusqlite::params![meeting_id, speaker_id, text],
+            "INSERT INTO segments (uuid, meeting_id, speaker_id, start_ms, end_ms, text, created_at, updated_at)
+             VALUES (?2, ?1, ?3, 0, 1, ?4, 1, 1)",
+            rusqlite::params![meeting_id, uuid::Uuid::new_v4().to_string(), speaker_id, text],
         )
         .unwrap();
         conn.last_insert_rowid()
@@ -2318,6 +2994,31 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    /// Seed one roster participant row directly.
+    fn insert_participant(conn: &Connection, meeting: i64, person: i64) {
+        conn.execute(
+            "INSERT INTO meeting_participants (meeting_id, person_id, source, uuid, created_at, updated_at)
+             VALUES (?1, ?2, 'roster', ?3, 1, 1)",
+            rusqlite::params![meeting, person, uuid::Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fresh_database_is_stamped_with_the_latest_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("listen.db");
+        StorageManager::open_at(&db_path).unwrap();
+
+        // Read the stamp through a separate connection, the way the MCP
+        // server would see it.
+        let conn = Connection::open(&db_path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::listen::migrations::LATEST_VERSION);
     }
 
     #[test]
@@ -2371,6 +3072,177 @@ mod tests {
                 .unwrap();
             assert_eq!(n, 1, "trigger {name} missing");
         }
+    }
+
+    /// Insert a meeting the way a legacy upgrade leaves it: an identity but
+    /// no device provenance, because history predates device tracking.
+    fn insert_legacy_meeting(conn: &Connection) -> i64 {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO meetings (uuid, mode, title, started_at, created_at, updated_at)
+             VALUES (?1, 'meeting', 'Legacy', 1000, 1000, 1000)",
+            [&uuid],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// Same install, second startup: the id comes back from the private
+    /// config file, the `devices` row is refreshed in place, no second row.
+    #[test]
+    fn device_registration_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        let first = StorageManager::open_at(&path).unwrap();
+        let id = first.device_id().to_string();
+        let seen: i64 = first
+            .conn()
+            .query_row(
+                "SELECT last_seen FROM devices WHERE device_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(first);
+
+        let second = StorageManager::open_at(&path).unwrap();
+        assert_eq!(second.device_id(), id);
+        let rows: i64 = second
+            .conn()
+            .query_row("SELECT count(*) FROM devices", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let (last_seen, name): (i64, String) = second
+            .conn()
+            .query_row(
+                "SELECT last_seen, name FROM devices WHERE device_id = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(last_seen >= seen);
+        assert_eq!(name, tauri_plugin_os::hostname());
+        // The identity lives in its own file next to the database.
+        let raw = std::fs::read_to_string(dir.path().join("device.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(config["device_id"], serde_json::json!(id));
+    }
+
+    /// Several devices registered in one database is normal history (design:
+    /// multi-device registration is history). The current install must keep
+    /// the id from its config
+    /// file, never adopt one of the table's rows.
+    #[test]
+    fn device_identity_is_not_guessed_from_registered_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        let mgr = StorageManager::open_at(&path).unwrap();
+        let mine = mgr.device_id().to_string();
+        // Two other installs registered in the same database.
+        mgr.conn()
+            .execute_batch(
+                "INSERT INTO devices (device_id, name, last_seen) VALUES
+                     ('old-laptop', 'Old Laptop', 1),
+                     ('desk-pc', 'Desk PC', 2);",
+            )
+            .unwrap();
+        drop(mgr);
+
+        let reopened = StorageManager::open_at(&path).unwrap();
+        assert_eq!(reopened.device_id(), mine);
+        let rows: i64 = reopened
+            .conn()
+            .query_row("SELECT count(*) FROM devices", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 3);
+    }
+
+    /// Copying `listen.db` to another install must not carry the identity
+    /// (spec: restarts and copies). The copy has no device.json, so the new
+    /// install
+    /// generates its own id; the original keeps its own across restarts and
+    /// the copied history keeps its unknown provenance.
+    #[test]
+    fn a_copied_database_gets_a_fresh_identity() {
+        let source = tempfile::tempdir().unwrap();
+        let source_path = source.path().join("listen.db");
+        let original = StorageManager::open_at(&source_path).unwrap();
+        let original_id = original.device_id().to_string();
+        // A historical meeting with no known origin rides along in the copy.
+        let meeting_id = insert_legacy_meeting(&original.conn());
+        // Checkpoint so the copied file alone carries every committed row.
+        original
+            .conn()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(original);
+
+        let copy = tempfile::tempdir().unwrap();
+        std::fs::copy(&source_path, copy.path().join("listen.db")).unwrap();
+
+        let adopted = StorageManager::open_at(&copy.path().join("listen.db")).unwrap();
+        assert_ne!(adopted.device_id(), original_id);
+        // The copied registration rides along as history and the new install
+        // adds its own row on top; neither is guessed as "current".
+        let rows: i64 = adopted
+            .conn()
+            .query_row("SELECT count(*) FROM devices", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        let registered: i64 = adopted
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM devices WHERE device_id = ?1",
+                [adopted.device_id()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registered, 1);
+        let (origin, recording, transcription): (Option<String>, Option<String>, Option<String>) =
+            adopted
+                .conn()
+                .query_row(
+                    "SELECT origin_device_id, recording_device_id, transcription_device_id
+                     FROM meetings WHERE id = ?1",
+                    [meeting_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(origin, None);
+        assert_eq!(recording, None);
+        assert_eq!(transcription, None);
+        drop(adopted);
+
+        // The original install keeps its own identity across restarts.
+        let restarted = StorageManager::open_at(&source_path).unwrap();
+        assert_eq!(restarted.device_id(), original_id);
+    }
+
+    /// Registration never backfills provenance: rows that predate device
+    /// tracking keep their unknown origin across startups (design: historical
+    /// unknown provenance stays NULL).
+    #[test]
+    fn registration_never_backfills_unknown_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        let first = StorageManager::open_at(&path).unwrap();
+        insert_legacy_meeting(&first.conn());
+        insert_legacy_meeting(&first.conn());
+        drop(first);
+
+        let second = StorageManager::open_at(&path).unwrap();
+        let claimed: i64 = second
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM meetings
+                 WHERE origin_device_id IS NOT NULL
+                    OR recording_device_id IS NOT NULL
+                    OR transcription_device_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(claimed, 0);
     }
 
     #[test]
@@ -2560,20 +3432,14 @@ mod tests {
         mgr.add_person_email(ben, "ben@corp.com").unwrap();
         let meeting = mgr.create_active_meeting("meeting", "sync", 1_000).unwrap();
         for person in [ada, ben] {
-            mgr.conn()
-                .execute(
-                    "INSERT INTO meeting_participants (meeting_id, person_id, source)
-                     VALUES (?1, ?2, 'roster')",
-                    rusqlite::params![meeting, person],
-                )
-                .unwrap();
+            insert_participant(&mgr.conn(), meeting, person);
         }
         for (key, text, status) in [("k0", "send recap", "open"), ("k1", "old thing", "done")] {
             mgr.conn()
                 .execute(
-                    "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-                    rusqlite::params![meeting, key, text, ada, status],
+                    "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position, uuid, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 1, 1)",
+                    rusqlite::params![meeting, key, text, ada, status, uuid::Uuid::new_v4().to_string()],
                 )
                 .unwrap();
         }
@@ -2601,13 +3467,7 @@ mod tests {
         let ada = mgr.ensure_speaker("Ada").unwrap();
         mgr.add_person_email(ada, "ada@corp.com").unwrap();
         let meeting = mgr.create_active_meeting("meeting", "sync", 1_000).unwrap();
-        mgr.conn()
-            .execute(
-                "INSERT INTO meeting_participants (meeting_id, person_id, source)
-                 VALUES (?1, ?2, 'roster')",
-                rusqlite::params![meeting, ada],
-            )
-            .unwrap();
+        insert_participant(&mgr.conn(), meeting, ada);
 
         mgr.update_company("corp.com", "Acme Corp", Some("key account")).unwrap();
         let detail = mgr.company_detail("corp.com").unwrap();
@@ -2651,8 +3511,11 @@ mod tests {
         let unknown = mgr.unknown_speaker_id();
         let (alice, meeting) = {
             let conn = mgr.conn();
-            conn.execute("INSERT INTO people (name) VALUES ('Alice')", [])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO people (name, uuid, created_at, updated_at) VALUES ('Alice', ?1, 1, 1)",
+                rusqlite::params![uuid::Uuid::new_v4().to_string()],
+            )
+            .unwrap();
             let alice = conn.last_insert_rowid();
             let meeting = insert_meeting(&conn, "meeting");
             insert_segment(&conn, meeting, alice, "from alice");
@@ -2680,10 +3543,20 @@ mod tests {
         );
         mgr.delete_meeting(meeting).unwrap();
         let conn = mgr.conn();
+        // Tombstone semantics: children survive their meeting's delete and
+        // only the lifecycle stamp marks it gone (task 4.1).
         let n: i64 = conn
             .query_row("SELECT count(*) FROM segments", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(n, 0);
+        assert_eq!(n, 2, "segments survive their meeting's tombstone");
+        let deleted: bool = conn
+            .query_row(
+                "SELECT deleted_at IS NOT NULL FROM meetings WHERE id = ?1",
+                [meeting],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(deleted);
     }
 
     fn kind_of(mgr: &StorageManager, id: i64) -> String {
@@ -2814,13 +3687,7 @@ mod tests {
         let second = mgr.create_active_meeting("meeting", "two", 2_000).unwrap();
         for (meeting, attendees) in [(first, vec![me, alice, room]), (second, vec![me, alice, bob, room])] {
             for person in attendees {
-                mgr.conn()
-                    .execute(
-                        "INSERT INTO meeting_participants (meeting_id, person_id, source)
-                         VALUES (?1, ?2, 'roster')",
-                        rusqlite::params![meeting, person],
-                    )
-                    .unwrap();
+                insert_participant(&mgr.conn(), meeting, person);
             }
         }
 
@@ -2854,27 +3721,21 @@ mod tests {
             (third, vec![ben]),
         ] {
             for person in attendees {
-                mgr.conn()
-                    .execute(
-                        "INSERT INTO meeting_participants (meeting_id, person_id, source)
-                         VALUES (?1, ?2, 'roster')",
-                        rusqlite::params![meeting, person],
-                    )
-                    .unwrap();
+                insert_participant(&mgr.conn(), meeting, person);
             }
         }
         {
             let conn = mgr.conn();
             conn.execute(
-                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position)
-                 VALUES (?1, 'k0', 'send recap', ?2, 'open', 0)",
-                rusqlite::params![first, ada],
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position, uuid, created_at, updated_at)
+                 VALUES (?1, 'k0', 'send recap', ?2, 'open', 0, ?3, 1, 1)",
+                rusqlite::params![first, ada, uuid::Uuid::new_v4().to_string()],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position)
-                 VALUES (?1, 'k1', 'old thing', ?2, 'done', 1)",
-                rusqlite::params![first, ada],
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position, uuid, created_at, updated_at)
+                 VALUES (?1, 'k1', 'old thing', ?2, 'done', 1, ?3, 1, 1)",
+                rusqlite::params![first, ada, uuid::Uuid::new_v4().to_string()],
             )
             .unwrap();
         }
@@ -2909,19 +3770,13 @@ mod tests {
         let meeting = mgr.create_active_meeting("meeting", "silent", 1_000).unwrap();
         // Ada is a participant but has no segment: she stayed silent the whole meeting.
         for person in [ada, ben] {
-            mgr.conn()
-                .execute(
-                    "INSERT INTO meeting_participants (meeting_id, person_id, source)
-                     VALUES (?1, ?2, 'roster')",
-                    rusqlite::params![meeting, person],
-                )
-                .unwrap();
+            insert_participant(&mgr.conn(), meeting, person);
         }
         mgr.conn()
             .execute(
-                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, requester_id, status, position)
-                 VALUES (?1, 'k0', 'ada owes', ?2, ?3, 'open', 0)",
-                rusqlite::params![meeting, ada, ben],
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, requester_id, status, position, uuid, created_at, updated_at)
+                 VALUES (?1, 'k0', 'ada owes', ?2, ?3, 'open', 0, ?4, 1, 1)",
+                rusqlite::params![meeting, ada, ben, uuid::Uuid::new_v4().to_string()],
             )
             .unwrap();
 
@@ -2962,13 +3817,7 @@ mod tests {
         let ben = mgr.ensure_speaker("Ben").unwrap();
         mgr.add_person_email(ben, "ben@corp.com").unwrap();
         let meeting = mgr.create_active_meeting("meeting", "one", 1_000).unwrap();
-        mgr.conn()
-            .execute(
-                "INSERT INTO meeting_participants (meeting_id, person_id, source)
-                 VALUES (?1, ?2, 'roster')",
-                rusqlite::params![meeting, ben],
-            )
-            .unwrap();
+        insert_participant(&mgr.conn(), meeting, ben);
 
         let preview = mgr.merge_preview(ben, ada).unwrap();
         assert_eq!(preview.from_name, "Ben");
@@ -3079,8 +3928,64 @@ mod tests {
         mgr.delete_meeting(id).unwrap();
         assert!(
             mgr.search_meetings("budget").unwrap().is_empty(),
-            "FTS index must be cleaned on delete (NFR-4)"
+            "search excludes the tombstoned meeting (task 4.2)"
         );
+        // FTS rows survive the tombstone for sync; only the search query
+        // excludes them, so check the index directly here.
+        let conn = mgr.conn();
+        assert_eq!(
+            fts_count(&conn, "budget"),
+            1,
+            "FTS index survives the tombstone for sync"
+        );
+    }
+
+    /// After a delete, every business read path drops the tombstoned meeting:
+    /// the list, the detail, search, segment history, the action-item view,
+    /// person/company aggregates (task 4.2).
+    #[test]
+    fn deleted_meeting_disappears_from_every_business_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        mgr.add_person_email(ada, "ada@corp.com").unwrap();
+        let id = mgr
+            .save_meeting(
+                "meeting",
+                "budget planning",
+                0,
+                1,
+                &[segment("budget talk", 0)],
+            )
+            .unwrap();
+        insert_participant(&mgr.conn(), id, ada);
+        mgr.conn()
+            .execute(
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_id, status, position, uuid, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', 0, ?5, 1, 1)",
+                rusqlite::params![id, "k0", "send recap", ada, uuid::Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+
+        // Sanity: the live meeting is visible on every path first.
+        assert_eq!(mgr.list_meetings().unwrap().len(), 1);
+        assert!(mgr.get_meeting(id).unwrap().is_some());
+        assert_eq!(mgr.search_meetings("budget").unwrap().len(), 1);
+        assert!(load_action_items(&mgr.conn(), id).unwrap().is_some());
+
+        mgr.delete_meeting(id).unwrap();
+
+        assert!(mgr.list_meetings().unwrap().is_empty());
+        assert!(mgr.get_meeting(id).unwrap().is_none());
+        assert!(mgr.search_meetings("budget").unwrap().is_empty());
+        assert!(mgr.meeting_segments_before(id, i64::MAX, 10).unwrap().is_empty());
+        assert!(load_action_items(&mgr.conn(), id).unwrap().is_none());
+        let person = mgr.person_detail(ada).unwrap();
+        assert!(person.meetings.is_empty(), "person meetings drop the tombstone");
+        assert!(person.tasks.is_empty(), "person tasks drop the tombstone");
+        let company = mgr.company_detail("corp.com").unwrap();
+        assert!(company.meetings.is_empty(), "company meetings drop the tombstone");
+        assert!(company.tasks.is_empty(), "company tasks drop the tombstone");
     }
 
     /// Renaming persists the caller's title and refuses an unknown id instead
@@ -3184,9 +4089,9 @@ mod tests {
         {
             let conn = mgr.conn();
             conn.execute(
-                "INSERT INTO tasks (meeting_id, item_key, text, status, position)
-                 VALUES (?1, 'k0', 'send comet recap', 'open', 0)",
-                [id],
+                "INSERT INTO tasks (meeting_id, item_key, text, status, position, uuid, created_at, updated_at)
+                 VALUES (?1, 'k0', 'send comet recap', 'open', 0, ?2, 1, 1)",
+                rusqlite::params![id, uuid::Uuid::new_v4().to_string()],
             )
             .unwrap();
         }
@@ -3299,6 +4204,236 @@ mod tests {
         assert!(mgr.complete_meeting(999, 1).is_err());
     }
 
+    // ---- Task 2.1: meeting lifecycle & transcription pipeline state ----
+
+    /// (lifecycle, pipeline_state) of one meeting row.
+    fn meeting_state(mgr: &StorageManager, id: i64) -> (String, String) {
+        mgr.conn()
+            .query_row(
+                "SELECT lifecycle, pipeline_state FROM meetings WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// An empty meeting runs recording -> ended and its pipeline state stays
+    /// `none`; creation fills identity, provenance and timestamps.
+    #[test]
+    fn empty_meeting_keeps_pipeline_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "empty", 0).unwrap();
+        assert_eq!(meeting_state(&mgr, id), ("recording".into(), "none".into()));
+        mgr.complete_meeting(id, 1_000).unwrap();
+        assert_eq!(meeting_state(&mgr, id), ("ended".into(), "none".into()));
+
+        let (uuid, origin, recording, updated): (String, String, String, i64) = mgr
+            .conn()
+            .query_row(
+                "SELECT uuid, origin_device_id, recording_device_id, updated_at
+                 FROM meetings WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert!(!uuid.is_empty());
+        assert_eq!(origin, mgr.device_id());
+        assert_eq!(recording, mgr.device_id());
+        assert!(updated > 0);
+    }
+
+    /// A meeting with only audio (no transcript) is `audio_ready` once its
+    /// recording is stored and pending; the audio row itself carries the v1
+    /// identity columns.
+    #[test]
+    fn audio_only_meeting_becomes_audio_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "audio", 0).unwrap();
+        mgr.complete_meeting(id, 1_000).unwrap();
+        write_recording(&mgr, id, 1_000);
+        mgr.mark_audio_ready(id).unwrap();
+        assert_eq!(meeting_state(&mgr, id), ("ended".into(), "audio_ready".into()));
+
+        let (uuid, updated): (String, i64) = mgr
+            .conn()
+            .query_row(
+                "SELECT uuid, updated_at FROM listen_audio WHERE meeting_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(!uuid.is_empty());
+        assert!(updated > 0);
+        assert!(mgr.mark_audio_ready(999).is_err());
+    }
+
+    /// A partial transcript is kept but never impersonates completion:
+    /// failure falls back to `audio_ready` (retryable audio) or `none`
+    /// (without), and a meeting with no transcript cannot be marked
+    /// transcribed at all.
+    #[test]
+    fn partial_transcript_never_passes_as_transcribed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "partial", 0).unwrap();
+        mgr.complete_meeting(id, 1_000).unwrap();
+        write_recording(&mgr, id, 1_000);
+        mgr.start_transcription(id, mgr.device_id()).unwrap();
+        assert_eq!(meeting_state(&mgr, id), ("ended".into(), "transcribing".into()));
+        mgr.append_meeting_segment(id, &segment("half of it", 0)).unwrap();
+        mgr.mark_transcription_failed(id).unwrap();
+        assert_eq!(meeting_state(&mgr, id), ("ended".into(), "audio_ready".into()));
+        let count: i64 = mgr
+            .conn()
+            .query_row("SELECT count(*) FROM segments WHERE meeting_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Without retryable audio the same failure falls back to `none`.
+        let bare = mgr.create_active_meeting("meeting", "bare", 0).unwrap();
+        mgr.complete_meeting(bare, 1_000).unwrap();
+        mgr.start_transcription(bare, mgr.device_id()).unwrap();
+        mgr.mark_transcription_failed(bare).unwrap();
+        assert_eq!(meeting_state(&mgr, bare), ("ended".into(), "none".into()));
+        assert!(mgr.mark_transcribed(bare, mgr.device_id()).is_err());
+    }
+
+    /// The full live flow: recording -> ended, audio -> transcribing ->
+    /// transcribed, with the transcription device recorded.
+    #[test]
+    fn live_flow_ends_and_transcribes_with_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "flow", 0).unwrap();
+        mgr.append_meeting_segment(id, &segment("hello", 0)).unwrap();
+        mgr.complete_meeting(id, 5_000).unwrap();
+        write_recording(&mgr, id, 5_000);
+        mgr.mark_audio_ready(id).unwrap();
+        mgr.start_transcription(id, mgr.device_id()).unwrap();
+        mgr.mark_transcribed(id, mgr.device_id()).unwrap();
+        assert_eq!(meeting_state(&mgr, id), ("ended".into(), "transcribed".into()));
+        let device: String = mgr
+            .conn()
+            .query_row(
+                "SELECT transcription_device_id FROM meetings WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(device, mgr.device_id());
+    }
+
+    /// `save_meeting` lands as a finished meeting with identity and
+    /// provenance, and every segment row gets its own uuid.
+    #[test]
+    fn save_meeting_writes_identity_and_ended_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr
+            .save_meeting("meeting", "batch", 0, 9_000, &[segment("s1", 0), segment("s2", 2_000)])
+            .unwrap();
+        assert_eq!(meeting_state(&mgr, id), ("ended".into(), "none".into()));
+        let (uuid, origin): (String, String) = mgr
+            .conn()
+            .query_row(
+                "SELECT uuid, origin_device_id FROM meetings WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(!uuid.is_empty());
+        assert_eq!(origin, mgr.device_id());
+        let missing: i64 = mgr
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM segments WHERE meeting_id = ?1 AND uuid IS NULL",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(missing, 0);
+    }
+
+    /// The DB layer rejects a transcribing row without a responsible device
+    /// (CHECK on the meetings table), on INSERT and UPDATE alike.
+    #[test]
+    fn transcribing_without_device_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let id = mgr.create_active_meeting("meeting", "guard", 0).unwrap();
+        let update = mgr.conn().execute(
+            "UPDATE meetings SET pipeline_state = 'transcribing' WHERE id = ?1",
+            [id],
+        );
+        assert!(update.is_err());
+        let insert = mgr.conn().execute(
+            "INSERT INTO meetings (mode, title, started_at, uuid, created_at, updated_at,
+                lifecycle, pipeline_state)
+             VALUES ('meeting', 'bad', 0, 'bad-uuid', 0, 0, 'ended', 'transcribing')",
+            [],
+        );
+        assert!(insert.is_err());
+    }
+
+    /// Reopening the database reclaims only this device's stale active rows:
+    /// recording falls back to ended (pipeline `none`), transcribing falls
+    /// back by available audio while keeping partial results, and another
+    /// device's active rows are untouched.
+    #[test]
+    fn restart_reclaims_only_this_devices_active_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listen.db");
+        let mgr = StorageManager::open_at(&path).unwrap();
+
+        // Recording, no audio: ends up ended/none.
+        let rec = mgr.create_active_meeting("meeting", "rec", 0).unwrap();
+        // Transcribing with audio and a partial segment: audio_ready, partial kept.
+        let tr = mgr.create_active_meeting("meeting", "tr", 0).unwrap();
+        mgr.complete_meeting(tr, 1_000).unwrap();
+        write_recording(&mgr, tr, 1_000);
+        mgr.start_transcription(tr, mgr.device_id()).unwrap();
+        mgr.append_meeting_segment(tr, &segment("partial", 0)).unwrap();
+        // Another device's active row must survive the reopen untouched.
+        mgr.conn()
+            .execute(
+                "INSERT INTO devices (device_id, name, last_seen)
+                 VALUES ('other-device', 'Other Device', 0)",
+                [],
+            )
+            .unwrap();
+        mgr.conn()
+            .execute(
+                "INSERT INTO meetings (mode, title, started_at, uuid, created_at, updated_at,
+                    origin_device_id, recording_device_id, lifecycle, pipeline_state,
+                    transcription_device_id)
+                 VALUES ('meeting', 'other', 0, 'other-uuid', 0, 0, 'other-device',
+                    'other-device', 'recording', 'transcribing', 'other-device')",
+                [],
+            )
+            .unwrap();
+        let other = mgr.conn().last_insert_rowid();
+        drop(mgr);
+
+        let mgr = StorageManager::open_at(&path).unwrap();
+        assert_eq!(meeting_state(&mgr, rec), ("ended".into(), "none".into()));
+        assert_eq!(meeting_state(&mgr, tr), ("ended".into(), "audio_ready".into()));
+        let kept: i64 = mgr
+            .conn()
+            .query_row("SELECT count(*) FROM segments WHERE meeting_id = ?1", [tr], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, 1);
+        assert_eq!(
+            meeting_state(&mgr, other),
+            ("recording".into(), "transcribing".into())
+        );
+    }
+
     /// Same-speaker continuations merge into the existing row: the row takes
     /// the caller's joined text, end_ms is extended, and the FTS index
     /// follows the UPDATE trigger (NFR-4).
@@ -3324,10 +4459,10 @@ mod tests {
         assert!(mgr.merge_meeting_segment(9999, "x", 1).is_err());
     }
 
-    /// Cancelling discards the active row and every segment written for it
-    /// (task 1.4) through the existing cascade delete.
+    /// Cancelling tombstones the active row; everything already persisted
+    /// for it stays behind for sync (task 4.1).
     #[test]
-    fn cancel_delete_removes_active_row_and_segments() {
+    fn cancel_delete_tombstones_the_active_row_and_keeps_segments() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
         let id = mgr
@@ -3336,13 +4471,18 @@ mod tests {
         mgr.append_meeting_segment(id, &segment("doomed words", 10))
             .unwrap();
         mgr.delete_meeting(id).unwrap();
-        assert!(mgr.get_meeting(id).unwrap().is_none());
-        assert!(mgr.search_meetings("doomed").unwrap().is_empty());
         let conn = mgr.conn();
-        let segments: i64 = conn
-            .query_row("SELECT count(*) FROM segments", [], |row| row.get(0))
+        let (deleted, segments): (bool, i64) = conn
+            .query_row(
+                "SELECT deleted_at IS NOT NULL,
+                        (SELECT count(*) FROM segments WHERE meeting_id = meetings.id)
+                 FROM meetings WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .unwrap();
-        assert_eq!(segments, 0, "cancel must leave no orphaned segments");
+        assert!(deleted, "cancel must tombstone the active row");
+        assert_eq!(segments, 1, "persisted segments stay for sync");
     }
 
     /// A fresh database is built straight from the baseline (D2/D10): the
@@ -3419,28 +4559,34 @@ mod tests {
         }
     }
 
-    /// Reopening an existing populated database is a no-op on its objects: the
-    /// history survives a second open (D2/D10, no versioned migration).
+    /// Reopening an existing populated database is a no-op on its objects:
+    /// the history survives a second open (D2/D10).
     #[test]
     fn existing_database_opens_without_rebuilding() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("listen.db");
         let meeting_id = {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+            migrations::run(&conn, dir.path()).unwrap();
             conn.execute(
-                "INSERT INTO meetings (mode, title, started_at, ended_at)
-                 VALUES ('meeting', 'legacy', 111, 222)",
+                "INSERT INTO meetings (uuid, mode, title, started_at, ended_at,
+                     created_at, updated_at)
+                 VALUES ('m-legacy', 'meeting', 'legacy', 111, 222, 111, 111)",
                 [],
             )
             .unwrap();
             let meeting_id = conn.last_insert_rowid();
-            conn.execute("INSERT INTO people (name) VALUES ('Alice')", [])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO people (uuid, name, created_at, updated_at)
+                 VALUES ('p-alice', 'Alice', 111, 111)",
+                [],
+            )
+            .unwrap();
             let person_id = conn.last_insert_rowid();
             conn.execute(
-                "INSERT INTO segments (meeting_id, speaker_id, start_ms, end_ms, text)
-                 VALUES (?1, ?2, 5, 9, 'legacy words')",
+                "INSERT INTO segments (uuid, meeting_id, speaker_id, start_ms, end_ms,
+                     text, created_at, updated_at)
+                 VALUES ('s-legacy', ?1, ?2, 5, 9, 'legacy words', 111, 111)",
                 rusqlite::params![meeting_id, person_id],
             )
             .unwrap();
@@ -3486,9 +4632,9 @@ mod tests {
         let insert = |item_key: &str, key: &str, position: i64| {
             mgr.conn()
                 .execute(
-                    "INSERT INTO tasks (meeting_id, item_key, text, assignee_cluster_key, position)
-                     VALUES (?1, ?2, 'do the thing', ?3, ?4)",
-                    rusqlite::params![id, item_key, key, position],
+                    "INSERT INTO tasks (meeting_id, item_key, text, assignee_cluster_key, position, uuid, created_at, updated_at)
+                     VALUES (?1, ?2, 'do the thing', ?3, ?4, ?5, 1, 1)",
+                    rusqlite::params![id, item_key, key, position, uuid::Uuid::new_v4().to_string()],
                 )
                 .unwrap();
         };
@@ -3524,9 +4670,9 @@ mod tests {
             let conn = mgr.conn();
             conn.execute(
                 "INSERT INTO tasks
-                    (meeting_id, item_key, text, assignee_cluster_key, status, position)
-                 VALUES (?1, 'k0', 'send recap', 's0', 'open', 0)",
-                [id],
+                    (meeting_id, item_key, text, assignee_cluster_key, status, position, uuid, created_at, updated_at)
+                 VALUES (?1, 'k0', 'send recap', 's0', 'open', 0, ?2, 1, 1)",
+                rusqlite::params![id, uuid::Uuid::new_v4().to_string()],
             )
             .unwrap();
             conn.last_insert_rowid()
@@ -3571,9 +4717,10 @@ mod tests {
             mgr.conn()
                 .execute(
                     "INSERT INTO tasks
-                        (meeting_id, item_key, text, assignee_id, requester_id, status, position)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![id, item_key, text, assignee, requester, status, position],
+                        (meeting_id, item_key, text, assignee_id, requester_id, status, position, uuid, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1)",
+                    rusqlite::params![id, item_key, text, assignee, requester, status, position,
+                        uuid::Uuid::new_v4().to_string()],
                 )
                 .unwrap();
         };
@@ -3810,9 +4957,9 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO tasks (meeting_id, item_key, text, assignee_text, status, position)
-                 VALUES (?1, 'k0', 'send recap', 'Alice', 'open', 0)",
-                [id],
+                "INSERT INTO tasks (meeting_id, item_key, text, assignee_text, status, position, uuid, created_at, updated_at)
+                 VALUES (?1, 'k0', 'send recap', 'Alice', 'open', 0, ?2, 1, 1)",
+                rusqlite::params![id, uuid::Uuid::new_v4().to_string()],
             )
             .unwrap();
             conn.last_insert_rowid()
@@ -4015,13 +5162,7 @@ mod tests {
         // A meeting Ada joined shows under the company, read through the same
         // path `get_listen_company` uses.
         let meeting = mgr.create_active_meeting("meeting", "Kickoff", 1_000).unwrap();
-        mgr.conn()
-            .execute(
-                "INSERT INTO meeting_participants (meeting_id, person_id, source)
-                 VALUES (?1, ?2, 'roster')",
-                rusqlite::params![meeting, ada],
-            )
-            .unwrap();
+        insert_participant(&mgr.conn(), meeting, ada);
         let detail = mgr.company_detail("acme.io").unwrap();
         assert_eq!(detail.people.iter().map(|p| p.id).collect::<Vec<_>>(), [ada]);
         assert_eq!(detail.meetings.iter().map(|m| m.id).collect::<Vec<_>>(), [meeting]);
@@ -4071,7 +5212,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_meeting_removes_the_audio_row_and_file() {
+    fn delete_meeting_tombstones_children_and_removes_the_audio_file() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
         let unknown = mgr.unknown_speaker_id();
@@ -4083,19 +5224,202 @@ mod tests {
         };
         mgr.set_segment_highlight(segment, true, 1).unwrap();
         let path = write_recording(&mgr, meeting, 1);
+        let revision_before: i64 = mgr
+            .conn()
+            .query_row("SELECT sync_version FROM meetings WHERE id = ?1", [meeting], |row| {
+                row.get(0)
+            })
+            .unwrap();
 
         mgr.delete_meeting(meeting).unwrap();
 
+        // The recording file and its local cache row go with the meeting…
         assert!(!path.exists(), "the recording file must go with its meeting");
         assert!(mgr.get_audio(meeting).unwrap().is_none());
         let conn = mgr.conn();
+        // …while every synced child and the manifest stay, under a stamped
+        // tombstone with a bumped revision (task 4.1).
+        let (deleted, dirty, revision): (bool, bool, i64) = conn
+            .query_row(
+                "SELECT deleted_at IS NOT NULL, dirty, sync_version FROM meetings WHERE id = ?1",
+                [meeting],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(deleted);
+        assert!(dirty);
+        assert_eq!(revision, revision_before + 1);
         let segments: i64 = conn
             .query_row("SELECT count(*) FROM segments", [], |row| row.get(0))
             .unwrap();
         let highlights: i64 = conn
             .query_row("SELECT count(*) FROM segment_highlights", [], |row| row.get(0))
             .unwrap();
-        assert_eq!((segments, highlights), (0, 0));
+        let files: i64 = conn
+            .query_row("SELECT count(*) FROM meeting_files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((segments, highlights, files), (1, 1, 1));
+        // The queued removal is consumed as soon as the file is gone.
+        let pending: i64 = conn
+            .query_row("SELECT count(*) FROM pending_file_deletions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn delete_meeting_is_idempotent_and_freezes_other_meetings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let unknown = mgr.unknown_speaker_id();
+        let (victim, bystander) = {
+            let conn = mgr.conn();
+            let victim = insert_meeting(&conn, "meeting");
+            let bystander = insert_meeting(&conn, "meeting");
+            insert_segment(&conn, victim, unknown, "gone");
+            insert_segment(&conn, bystander, unknown, "kept");
+            (victim, bystander)
+        };
+        let bystander_before: (i64, bool) = mgr
+            .conn()
+            .query_row(
+                "SELECT sync_version, dirty FROM meetings WHERE id = ?1",
+                [bystander],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+
+        mgr.delete_meeting(victim).unwrap();
+        let frozen: i64 = mgr
+            .conn()
+            .query_row("SELECT sync_version FROM meetings WHERE id = ?1", [victim], |row| {
+                row.get(0)
+            })
+            .unwrap();
+
+        // Deleting an already-tombstoned meeting is a no-op: the revision
+        // the first delete stamped must not move again.
+        mgr.delete_meeting(victim).unwrap();
+        let (revision, dirty): (i64, bool) = mgr
+            .conn()
+            .query_row(
+                "SELECT sync_version, dirty FROM meetings WHERE id = ?1",
+                [victim],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(revision, frozen);
+        assert!(dirty, "the tombstone itself stays dirty for sync");
+
+        // An unrelated live meeting keeps its untouched revision.
+        let bystander_after: (i64, bool) = mgr
+            .conn()
+            .query_row(
+                "SELECT sync_version, dirty FROM meetings WHERE id = ?1",
+                [bystander],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bystander_after, bystander_before);
+        assert!(mgr.get_meeting(bystander).unwrap().is_some());
+    }
+
+    #[test]
+    fn late_writes_fail_after_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = {
+            let conn = mgr.conn();
+            insert_meeting(&conn, "meeting")
+        };
+        mgr.delete_meeting(meeting).unwrap();
+        let frozen: (i64, bool) = mgr
+            .conn()
+            .query_row(
+                "SELECT sync_version, dirty FROM meetings WHERE id = ?1",
+                [meeting],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+
+        // Lifecycle writes fail without touching the tombstone…
+        assert!(mgr.set_meeting_title(meeting, "late title").is_err());
+        assert!(mgr.complete_meeting(meeting, 2).is_err());
+        // …and so do child writes (task 4.1).
+        assert!(mgr.append_meeting_segment(meeting, &segment("late", 5)).is_err());
+
+        let after: (i64, bool) = mgr
+            .conn()
+            .query_row(
+                "SELECT sync_version, dirty FROM meetings WHERE id = ?1",
+                [meeting],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(after, frozen, "failed writes leave the tombstone frozen");
+        let segments: i64 = mgr
+            .conn()
+            .query_row("SELECT count(*) FROM segments WHERE meeting_id = ?1", [meeting], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(segments, 0, "a failed late write must not add children");
+    }
+
+    /// A removal row left behind by a crash between commit and cleanup is
+    /// retried on the next open (task 4.1: cleanup retries under the
+    /// revision).
+    #[test]
+    fn pending_file_deletions_retry_on_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("listen.db");
+        let mgr = StorageManager::open_at(&db_path).unwrap();
+        let unknown = mgr.unknown_speaker_id();
+        let (meeting, uuid) = {
+            let conn = mgr.conn();
+            let meeting = insert_meeting(&conn, "meeting");
+            insert_segment(&conn, meeting, unknown, "kept");
+            let uuid: String = conn
+                .query_row("SELECT uuid FROM meetings WHERE id = ?1", [meeting], |row| row.get(0))
+                .unwrap();
+            (meeting, uuid)
+        };
+        let revision: i64 = mgr
+            .conn()
+            .query_row("SELECT sync_version FROM meetings WHERE id = ?1", [meeting], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let path = write_recording(&mgr, meeting, 1);
+        let relative: String = mgr
+            .conn()
+            .query_row(
+                "SELECT relative_path FROM meeting_files WHERE meeting_id = ?1",
+                [meeting],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        // Queue a removal for a file that still exists, the way a crash
+        // between the committing transaction and the cleanup pass would.
+        mgr.conn()
+            .execute(
+                "INSERT INTO pending_file_deletions (meeting_uuid, revision, relative_path)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![uuid, revision, relative],
+            )
+            .unwrap();
+        assert!(path.exists());
+
+        // Reopening the same database runs the retry pass: the file goes and
+        // the consumed row does not linger.
+        drop(mgr);
+        let mgr = StorageManager::open_at(&db_path).unwrap();
+        assert!(!path.exists(), "the queued removal must be retried on open");
+        let pending: i64 = mgr
+            .conn()
+            .query_row("SELECT count(*) FROM pending_file_deletions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending, 0);
     }
 
     #[test]
@@ -4165,6 +5489,7 @@ mod tests {
         };
         let old_path = write_recording(&mgr, old, 100);
         let recent_path = write_recording(&mgr, recent, 1_000);
+        let old_baseline = revision(&mgr.conn(), old);
 
         let pruned = mgr.prune_audio_before(500).unwrap();
 
@@ -4177,6 +5502,22 @@ mod tests {
         let detail = mgr.get_meeting(old).unwrap().expect("meeting kept");
         assert_eq!(detail.segments.len(), 1);
         assert!(detail.audio.is_none());
+        // Retention is a cache sweep too (task 3.4): the pruned meeting's
+        // logical manifest, revision triple and visibility stay untouched.
+        assert_eq!(
+            manifest_rows(&mgr.conn(), old).len(),
+            1,
+            "the manifest row survives the retention sweep",
+        );
+        assert_eq!(
+            revision(&mgr.conn(), old),
+            old_baseline,
+            "retention never bumps the revision or dirty flag",
+        );
+        assert!(
+            mgr.list_meetings().unwrap().iter().any(|m| m.id == old),
+            "the pruned meeting stays visible",
+        );
     }
 
     #[test]
@@ -4192,5 +5533,420 @@ mod tests {
 
         assert!(mgr.get_audio(meeting).unwrap().is_none());
         assert!(mgr.get_meeting(meeting).unwrap().unwrap().audio.is_none());
+    }
+
+    // --- Task 3.1: the logical file manifest and local availability ---
+
+    /// One manifest row as (uuid, kind, relative_path, size_bytes, sha256).
+    fn manifest_rows(conn: &Connection, meeting: i64) -> Vec<(String, String, String, i64, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT uuid, kind, relative_path, size_bytes, sha256
+                 FROM meeting_files WHERE meeting_id = ?1 ORDER BY kind",
+            )
+            .unwrap();
+        stmt.query_map([meeting], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    /// Saving a recording files it in the logical manifest with a data-root
+    /// relative path and the file's SHA-256 (design: the manifest is written
+    /// when a new recording completes).
+    /// Re-recording the same meeting updates the row in place, keeping the
+    /// manifest UUID stable across re-recordings.
+    #[test]
+    fn saving_a_recording_writes_and_reuses_its_manifest_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = {
+            let conn = mgr.conn();
+            insert_meeting(&conn, "meeting")
+        };
+        let path = write_recording(&mgr, meeting, 1);
+
+        let expected_sha = format!("{:x}", sha2::Sha256::digest(b"fLaC"));
+        let rows = manifest_rows(&mgr.conn(), meeting);
+        assert_eq!(rows.len(), 1, "one recording, one manifest row");
+        assert_eq!(
+            rows[0].1,
+            "recording",
+            "the row is tagged as the playable recording",
+        );
+        assert_eq!(
+            rows[0].2,
+            format!("listen_audio/meeting-{meeting}.flac"),
+            "the manifest stores the data-root relative reference",
+        );
+        assert_eq!((rows[0].3, rows[0].4.as_str()), (4, expected_sha.as_str()));
+
+        // Re-recording keeps the manifest identity: only the file facts move.
+        let uuid = rows[0].0.clone();
+        std::fs::write(&path, b"fLaCfLaC").unwrap();
+        mgr.save_audio(&AudioRecording {
+            meeting_id: meeting,
+            path: path.to_string_lossy().into_owned(),
+            codec: "flac".to_string(),
+            sample_rate: 16_000,
+            channels: 1,
+            duration_ms: 2_000,
+            bytes: 8,
+            created_at: 1,
+        })
+        .unwrap();
+        let rows = manifest_rows(&mgr.conn(), meeting);
+        assert_eq!(rows.len(), 1, "no duplicate row on re-recording");
+        assert_eq!(rows[0].0, uuid, "the manifest UUID survives re-recording");
+        assert_eq!(rows[0].3, 8, "size tracks the new file");
+    }
+
+    /// An attachment save is recorded in the manifest with its relative
+    /// reference and MIME type, and marks the meeting changed (design:
+    /// manifest rows are written on attachment save).
+    #[test]
+    fn saving_an_attachment_writes_its_manifest_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = {
+            let conn = mgr.conn();
+            insert_meeting(&conn, "meeting")
+        };
+
+        mgr.save_attachment_manifest(
+            meeting,
+            "attachments/meeting-1/uuid.png",
+            64,
+            "abc123",
+            "image/png",
+        )
+        .unwrap();
+
+        let rows = manifest_rows(&mgr.conn(), meeting);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].1.as_str(), rows[0].2.as_str()),
+            ("attachment", "attachments/meeting-1/uuid.png"),
+        );
+        assert_eq!((rows[0].3, rows[0].4.as_str()), (64, "abc123"));
+        assert!(
+            revision(&mgr.conn(), meeting).1,
+            "the attachment save marks the meeting dirty",
+        );
+        // A meeting that no longer exists is refused, not silently dropped.
+        assert!(mgr.save_attachment_manifest(9999, "x.png", 1, "h", "image/png").is_err());
+    }
+
+    /// Evicting a recording (delete_audio) is a cache-only operation: the
+    /// local file and its playback entry go, while the logical manifest row,
+    /// the revision triple, `dirty` and the meeting's visibility all stay
+    /// untouched (design: audio-only eviction never clears the logical file,
+    /// task 3.4).
+    #[test]
+    fn deleting_audio_keeps_the_manifest_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = {
+            let conn = mgr.conn();
+            insert_meeting(&conn, "meeting")
+        };
+        write_recording(&mgr, meeting, 1);
+        assert_eq!(manifest_rows(&mgr.conn(), meeting).len(), 1);
+        let baseline = revision(&mgr.conn(), meeting);
+
+        mgr.delete_audio(meeting).unwrap();
+
+        assert!(
+            mgr.get_audio(meeting).unwrap().is_none(),
+            "the cache row is gone",
+        );
+        assert_eq!(
+            manifest_rows(&mgr.conn(), meeting).len(),
+            1,
+            "the manifest row survives the eviction",
+        );
+        assert_eq!(
+            revision(&mgr.conn(), meeting),
+            baseline,
+            "a cache eviction never bumps the revision or dirty flag",
+        );
+        assert!(
+            mgr.list_meetings().unwrap().iter().any(|m| m.id == meeting),
+            "the meeting stays visible",
+        );
+        let deleted_at: Option<i64> = mgr
+            .conn()
+            .query_row("SELECT deleted_at FROM meetings WHERE id = ?1", [meeting], |r| r.get(0))
+            .unwrap();
+        assert!(deleted_at.is_none(), "no tombstone for a cache eviction");
+    }
+
+    /// Deleting a meeting keeps its manifest rows for sync; the tombstone,
+    /// not a cascade, is what marks the meeting gone (task 4.1).
+    #[test]
+    fn deleting_a_meeting_keeps_its_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = {
+            let conn = mgr.conn();
+            insert_meeting(&conn, "meeting")
+        };
+        write_recording(&mgr, meeting, 1);
+        mgr.save_attachment_manifest(meeting, "attachments/meeting-1/uuid.png", 64, "abc123", "image/png")
+            .unwrap();
+        assert_eq!(manifest_rows(&mgr.conn(), meeting).len(), 2);
+
+        mgr.delete_meeting(meeting).unwrap();
+
+        assert_eq!(
+            manifest_rows(&mgr.conn(), meeting).len(),
+            2,
+            "the meeting's manifest rows stay for sync",
+        );
+    }
+
+    /// A stored path that went stale (e.g. a moved data dir) falls back to
+    /// the legacy `meeting-{id}.flac` name for playback (design: the legacy
+    /// recording name stays playable), without rewriting the stored row.
+    #[test]
+    fn a_stale_stored_path_falls_back_to_the_legacy_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = {
+            let conn = mgr.conn();
+            insert_meeting(&conn, "meeting")
+        };
+        let path = write_recording(&mgr, meeting, 1);
+        // The row still points where the file no longer is.
+        mgr.conn()
+            .execute(
+                "UPDATE listen_audio SET path = ?1",
+                rusqlite::params![
+                    dir.path()
+                        .join("gone")
+                        .join(format!("meeting-{meeting}.flac"))
+                        .to_string_lossy()
+                ],
+            )
+            .unwrap();
+
+        let audio = mgr.get_audio(meeting).unwrap().expect("the legacy file plays");
+        assert_eq!(audio.path, path.to_string_lossy().into_owned());
+        // The probe is read-only: the stored (stale) path stays in the DB.
+        let stored: String = mgr
+            .conn()
+            .query_row("SELECT path FROM listen_audio WHERE meeting_id = ?1", [meeting], |r| r.get(0))
+            .unwrap();
+        assert!(stored.contains("gone"), "the stale stored path stays untouched");
+    }
+
+    // --- Task 2.2: transactional revision tracking on every write path ---
+
+    /// Read one meeting's revision triple: (sync_version, dirty, remote_version).
+    fn revision(conn: &Connection, id: i64) -> (i64, bool, Option<String>) {
+        conn.query_row(
+            "SELECT sync_version, dirty, remote_version FROM meetings WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// Seed one AI-owned action item directly; tasks arrive through the
+    /// pipeline, never through an app-side create API.
+    fn insert_task(conn: &Connection, meeting: i64, key: &str, text: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO tasks (meeting_id, item_key, text, status, position, uuid, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'open', 0, ?4, 1, 1)",
+            rusqlite::params![meeting, key, text, uuid::Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// Every content write — title, notes, summary, tasks, transcript, merge,
+    /// highlight, attachment and speaker — bumps the revision exactly once,
+    /// marks the row dirty and never touches `remote_version` (task 2.2).
+    #[test]
+    fn content_writes_bump_the_revision_once_and_keep_remote_version_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let row = mgr.append_meeting_segment(meeting, &segment("hello", 0)).unwrap();
+        {
+            let conn = mgr.conn();
+            insert_segment(&conn, meeting, ada, "ada speaks");
+            insert_task(&conn, meeting, "k0", "send recap");
+        }
+        let task = mgr
+            .get_meeting(meeting)
+            .unwrap()
+            .unwrap()
+            .action_items
+            .expect("seeded task")
+            [0]
+            .id;
+
+        // Setup already bumped once (the segment append); each write below
+        // must raise the version by exactly one from there.
+        let mut version = revision(&mgr.conn(), meeting).0;
+        let bump = |version: &mut i64, mgr: &StorageManager, meeting: i64| {
+            *version += 1;
+            let (sync, dirty, remote) = revision(&mgr.conn(), meeting);
+            assert_eq!(sync, *version, "exactly one bump per write");
+            assert!(dirty, "every write marks the row for the sync queue");
+            assert_eq!(remote, None, "remote_version is only written by a sync engine");
+        };
+
+        mgr.set_meeting_title(meeting, "Sprint").unwrap();
+        bump(&mut version, &mgr, meeting);
+        mgr.set_meeting_scratchpad(meeting, Some("notes".to_string())).unwrap();
+        bump(&mut version, &mgr, meeting);
+        assert!(mgr
+            .set_meeting_summary(
+                meeting,
+                &[],
+                &[SummarySection { title: "Decisions".into(), content: "Ship".into() }],
+            )
+            .unwrap());
+        bump(&mut version, &mgr, meeting);
+        mgr.set_task_text(task, "send the recap").unwrap();
+        bump(&mut version, &mgr, meeting);
+        mgr.set_task_status(task, true).unwrap();
+        bump(&mut version, &mgr, meeting);
+        mgr.set_task_assignee(task, Some(ada)).unwrap();
+        bump(&mut version, &mgr, meeting);
+        mgr.merge_meeting_segment(row, "hello there", 2_000).unwrap();
+        bump(&mut version, &mgr, meeting);
+        mgr.set_segment_highlight(row, true, 1).unwrap();
+        bump(&mut version, &mgr, meeting);
+        write_recording(&mgr, meeting, 1);
+        bump(&mut version, &mgr, meeting);
+        mgr.rename_speaker(ada, "Ada Lovelace").unwrap();
+        bump(&mut version, &mgr, meeting);
+        mgr.delete_speaker(ada).unwrap();
+        bump(&mut version, &mgr, meeting);
+    }
+
+    /// Replaying a value that is already stored writes nothing, so the
+    /// revision stays where the first write left it (no change writes
+    /// nothing, task 2.2).
+    #[test]
+    fn same_value_replays_do_not_bump_the_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        let row = mgr.append_meeting_segment(meeting, &segment("hello", 0)).unwrap();
+        let task = {
+            let conn = mgr.conn();
+            insert_task(&conn, meeting, "k0", "send recap")
+        };
+        mgr.set_meeting_title(meeting, "Sprint").unwrap();
+        mgr.set_meeting_scratchpad(meeting, Some("notes".to_string())).unwrap();
+        let sections = &[SummarySection { title: "Decisions".into(), content: "Ship".into() }];
+        mgr.set_meeting_summary(meeting, &[], sections).unwrap();
+        mgr.set_task_status(task, true).unwrap();
+        mgr.set_segment_highlight(row, true, 1).unwrap();
+        let baseline = revision(&mgr.conn(), meeting).0;
+
+        // Every replay below must be a silent no-op.
+        mgr.set_meeting_title(meeting, "Sprint").unwrap();
+        mgr.set_meeting_scratchpad(meeting, Some("notes".to_string())).unwrap();
+        assert!(!mgr.set_meeting_summary(meeting, sections, sections).unwrap());
+        mgr.set_task_status(task, true).unwrap();
+        mgr.set_segment_highlight(row, true, 9).unwrap();
+
+        assert_eq!(revision(&mgr.conn(), meeting).0, baseline);
+    }
+
+    /// Attributing a batch of transcript lines to one speaker lands as one
+    /// revision bump, not one per line (task 2.2).
+    #[test]
+    fn a_batch_assignment_bumps_the_revision_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        let rows: Vec<i64> = ["a", "b", "c"]
+            .iter()
+            .map(|text| mgr.append_meeting_segment(meeting, &segment(text, 0)).unwrap())
+            .collect();
+        let baseline = revision(&mgr.conn(), meeting).0;
+
+        mgr.assign_segments_speaker(meeting, &rows, "Ada", None).unwrap();
+
+        assert_eq!(revision(&mgr.conn(), meeting).0, baseline + 1);
+    }
+
+    /// A failed transaction rolls the revision back with the rest of the
+    /// write: no version that never landed is ever visible.
+    #[test]
+    fn a_rolled_back_write_leaves_the_revision_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let meeting = mgr.create_active_meeting("meeting", "t", 0).unwrap();
+        mgr.set_meeting_title(meeting, "Kept").unwrap();
+        let baseline = revision(&mgr.conn(), meeting);
+
+        let error = mgr
+            .transaction(|tx| -> anyhow::Result<()> {
+                bump_meeting_revision(tx, meeting)?;
+                tx.execute(
+                    "UPDATE meetings SET title = 'Ghost' WHERE id = ?1",
+                    [meeting],
+                )?;
+                anyhow::bail!("boom")
+            })
+            .unwrap_err();
+
+        assert!(error.to_string().contains("boom"));
+        let conn = mgr.conn();
+        assert_eq!(revision(&conn, meeting), baseline, "rollback undoes the bump");
+        assert_eq!(
+            conn.query_row("SELECT title FROM meetings WHERE id = ?1", [meeting], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "Kept"
+        );
+    }
+
+    /// Folding one person into another bumps every meeting either of them
+    /// appeared in, and leaves unrelated meetings alone (cross-meeting, task
+    /// 2.2).
+    #[test]
+    fn merge_speakers_bumps_every_meeting_both_speakers_touch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open_at(&dir.path().join("listen.db")).unwrap();
+        let ada = mgr.ensure_speaker("Ada").unwrap();
+        let ben = mgr.ensure_speaker("Ben").unwrap();
+        let carol = mgr.ensure_speaker("Carol").unwrap();
+        let (first, both, unrelated) = {
+            let conn = mgr.conn();
+            let first = insert_meeting(&conn, "meeting");
+            let both = insert_meeting(&conn, "meeting");
+            let unrelated = insert_meeting(&conn, "meeting");
+            insert_segment(&conn, first, ada, "ada only here");
+            insert_segment(&conn, both, ada, "ada was here");
+            insert_segment(&conn, both, ben, "ben was here");
+            insert_segment(&conn, unrelated, carol, "carol only here");
+            (first, both, unrelated)
+        };
+        // Read the two revisions one statement at a time: each `mgr.conn()`
+        // guard lives until the end of the statement, so combining two calls
+        // in one expression would deadlock the non-reentrant mutex.
+        let before_first = revision(&mgr.conn(), first).0;
+        let before_both = revision(&mgr.conn(), both).0;
+
+        mgr.merge_speakers(ada, ben).unwrap();
+
+        let conn = mgr.conn();
+        assert_eq!(revision(&conn, first).0, before_first + 1);
+        assert_eq!(revision(&conn, both).0, before_both + 1);
+        assert_eq!(revision(&conn, unrelated).0, 1, "an untouched meeting keeps its version");
+        for id in [first, both, unrelated] {
+            let (_, _, remote) = revision(&conn, id);
+            assert_eq!(remote, None);
+        }
     }
 }

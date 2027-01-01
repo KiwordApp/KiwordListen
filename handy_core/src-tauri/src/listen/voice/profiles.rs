@@ -264,9 +264,15 @@ pub(crate) fn enroll(
                 )?;
             } else {
                 conn.execute(
-                    "INSERT INTO voice_profile_prototypes (person_id, model_id, centroid, weight, updated_at)
-                     VALUES (?1, ?2, ?3, 0, ?4)",
-                    rusqlite::params![person, PROFILE_MODEL_ID, encode_centroid(centroid), now],
+                    "INSERT INTO voice_profile_prototypes (person_id, model_id, centroid, weight, updated_at, uuid)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+                    rusqlite::params![
+                        person,
+                        PROFILE_MODEL_ID,
+                        encode_centroid(centroid),
+                        now,
+                        uuid::Uuid::new_v4().to_string()
+                    ],
                 )?;
             }
             Ok(())
@@ -309,9 +315,16 @@ pub(crate) fn enroll(
                     _ => {
                         conn.execute(
                             "INSERT INTO voice_profile_prototypes
-                             (person_id, model_id, centroid, weight, updated_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            rusqlite::params![person, PROFILE_MODEL_ID, encode_centroid(centroid), weight, now],
+                             (person_id, model_id, centroid, weight, updated_at, uuid)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            rusqlite::params![
+                                person,
+                                PROFILE_MODEL_ID,
+                                encode_centroid(centroid),
+                                weight,
+                                now,
+                                uuid::Uuid::new_v4().to_string()
+                            ],
                         )?;
                     }
                 }
@@ -816,9 +829,17 @@ mod tests {
                     ("s1", 0, 6000, true),
                 ] {
                     tx.execute(
-                        "INSERT INTO segments (meeting_id, cluster_key, start_ms, end_ms, text, is_overlapping)
-                         VALUES (?1, ?2, ?3, ?4, 'line', ?5)",
-                        rusqlite::params![meeting, key, start_ms, end_ms, is_overlapping],
+                        "INSERT INTO segments (meeting_id, cluster_key, start_ms, end_ms, text,
+                             is_overlapping, uuid, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, 'line', ?5, ?6, 1, 1)",
+                        rusqlite::params![
+                            meeting,
+                            key,
+                            start_ms,
+                            end_ms,
+                            is_overlapping,
+                            uuid::Uuid::new_v4().to_string()
+                        ],
                     )?;
                 }
                 Ok(())
@@ -856,9 +877,10 @@ mod tests {
         storage
             .transaction(|tx| {
                 tx.execute(
-                    "INSERT INTO segments (meeting_id, cluster_key, start_ms, end_ms, text, is_overlapping)
-                     VALUES (?1, 's0', 0, 6000, 'line', 0)",
-                    [meeting],
+                    "INSERT INTO segments (meeting_id, cluster_key, start_ms, end_ms, text,
+                         is_overlapping, uuid, created_at, updated_at)
+                     VALUES (?1, 's0', 0, 6000, 'line', 0, ?2, 1, 1)",
+                    rusqlite::params![meeting, uuid::Uuid::new_v4().to_string()],
                 )?;
                 save_meeting_centroids(tx, meeting, &[("s0".into(), voice.clone())])?;
                 enroll_meeting_bindings(tx, meeting)
